@@ -199,11 +199,11 @@ function page(tab: "inbox" | "spaces" | "bots" | "reports" | "", title: string, 
   badge(); listeners.add(badge);
   return $("#main")!;
 }
-function sheet(html: string) {
+function sheet(html: string, onClose?: () => void) {
   const scrim = document.createElement("div");
   scrim.className = "scrim";
   scrim.innerHTML = `<div class="sheet"><div class="grab"></div>${html}</div>`;
-  const close = () => scrim.remove();
+  const close = () => { scrim.remove(); onClose?.(); };
   scrim.addEventListener("click", (e) => { if (e.target === scrim) close(); });
   document.body.append(scrim);
   return { el: scrim.querySelector(".sheet") as HTMLElement, close };
@@ -744,7 +744,8 @@ function compose(addr: string, paste: (text: string) => void, initial = "") {
   const draft = [localStorage.getItem(dk) ?? "", initial].filter(Boolean).join(" ");
   const { el, close } = sheet(`<div class="compose"><textarea id="ta" placeholder="Message" enterkeyhint="send">${esc(draft)}</textarea>
     <div class="thumbs" id="th"></div>
-    <div class="crow">${ME.features.dictate ? `<button class="rbtn sm" id="cmic" aria-label="Dictate">${I.mic}</button>` : ""}<label class="btn ghost">Photo<input id="file" type="file" accept="image/*" multiple hidden></label><span class="grow"></span><button class="btn" id="send">Send</button></div></div>`);
+    <div class="crow">${ME.features.dictate ? `<button class="rbtn sm" id="cmic" aria-label="Dictate">${I.mic}</button>` : ""}<label class="btn ghost">Photo<input id="file" type="file" accept="image/*" multiple hidden></label><span class="grow"></span><button class="btn" id="send">Send</button></div></div>`, stopMic);
+  if (ME.features.dictate) warmMic();
   const ta = $("#ta", el) as HTMLTextAreaElement;
   if (initial) localStorage.setItem(dk, draft);
   setTimeout(() => { ta.focus(); ta.setSelectionRange(ta.value.length, ta.value.length); }, 60);
@@ -843,7 +844,24 @@ function meter(ctx: AudioContext, stream: MediaStream, btn: HTMLElement) {
   tick();
   return () => { cancelAnimationFrame(raf); ctx.close().catch(() => {}); };
 }
-function stopMic() { if (rec) { rec.mr.onstop = null; rec.mr.stop(); rec.stream.getTracks().forEach((t) => t.stop()); rec.meter(); micLook(rec.btn, "idle"); rec = null; } }
+// The phone takes about a second to start the mic. While the Write sheet is open, the mic stream stays open,
+// so a tap starts the recording at once. It opens with the sheet only when mic access is already allowed.
+let warm: MediaStream | null = null;
+const live = (st: MediaStream | null) => !!st && st.getAudioTracks().some((t) => t.readyState === "live");
+async function warmMic() {
+  if (live(warm) || !navigator.mediaDevices?.getUserMedia) return;
+  const perm = await navigator.permissions?.query({ name: "microphone" as PermissionName }).catch(() => null);
+  if (perm?.state !== "granted") return;
+  const st = await navigator.mediaDevices.getUserMedia({ audio: true }).catch(() => null);
+  if (!st) return;
+  if (!document.querySelector("#cmic")) { st.getTracks().forEach((t) => t.stop()); return; } // the sheet closed meanwhile
+  warm = st;
+}
+function coolMic() { warm?.getTracks().forEach((t) => t.stop()); warm = null; }
+function stopMic() {
+  if (rec) { rec.mr.onstop = null; rec.mr.stop(); rec.meter(); micLook(rec.btn, "idle"); rec = null; }
+  coolMic();
+}
 let micStarting = false, micCancel = false;
 async function mic(btn: HTMLElement, onText: (text: string) => void) {
   if (rec) { if (rec.mr.state === "recording") rec.mr.stop(); return; }
@@ -857,15 +875,18 @@ async function mic(btn: HTMLElement, onText: (text: string) => void) {
   let stream: MediaStream;
   micStarting = true; micCancel = false;
   micLook(btn, "rec");
-  try { stream = await navigator.mediaDevices.getUserMedia({ audio: true }); }
-  catch { micStarting = false; ctx.close().catch(() => {}); micLook(btn, "idle"); return toast("Microphone access was refused"); }
+  if (live(warm)) stream = warm!;
+  else {
+    try { stream = await navigator.mediaDevices.getUserMedia({ audio: true }); }
+    catch { micStarting = false; ctx.close().catch(() => {}); micLook(btn, "idle"); return toast("Microphone access was refused"); }
+    warm = stream; // keep it open for the next tap while the sheet is open
+  }
   micStarting = false;
-  if (micCancel || !btn.isConnected) { stream.getTracks().forEach((t) => t.stop()); ctx.close().catch(() => {}); micLook(btn, "idle"); return; }
+  if (micCancel || !btn.isConnected) { if (!btn.isConnected) coolMic(); ctx.close().catch(() => {}); micLook(btn, "idle"); return; }
   const mr = new MediaRecorder(stream);
   const chunks: Blob[] = [];
   mr.ondataavailable = (e) => { if (e.data.size) chunks.push(e.data); };
   mr.onstop = async () => {
-    stream.getTracks().forEach((t) => t.stop());
     rec?.meter();
     rec = null;
     micLook(btn, "busy");
