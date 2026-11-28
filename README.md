@@ -68,6 +68,7 @@ HM_DEMO_TICK=50 bun scripts/demo.ts    # also send the state every 50 ms, like b
 
 ```sh
 bun run check                                   # types and unit tests
+scripts/deploy.sh                               # after a merge: build, restart, check the served build
 bun test/e2e/stagehand.ts <url> <terminal> /tmp/hm-e2e
 bun scripts/screens.ts                          # docs/screens.png from the demo (needs ImageMagick)
 ```
