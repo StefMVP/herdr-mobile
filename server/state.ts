@@ -7,7 +7,12 @@ export type SlimTerminal = {
   st: string | null; msg: string | null; app: string | null; turn: number; seen: number | null; pin: boolean;
   space: string | null; tab: string | null; role: string | null; parent: string | null; lead: boolean; branch: string | null;
   cols: number; rows: number; created: number; changed: number;
+  /** Words of its in-process forks and background agents (core `records`), as the desktop tree reads sub-agents. */
+  subs: string[];
 };
+
+/** A sub-agent's word, as the desktop's kidStatus: error needs you; done is news only from its parent. */
+export const subWord = (s: unknown) => (s === "error" ? "blocked" : s === "done" ? "idle" : String(s ?? "idle"));
 
 export function slimTerminal(t: Terminal): SlimTerminal {
   const l = t.labels ?? {};
@@ -19,6 +24,7 @@ export function slimTerminal(t: Terminal): SlimTerminal {
     space: l["herdr.space"] || null, tab: l["herdr.tab"] || null, role: l["herdr.role"] ?? null, parent: t.parent ?? null,
     lead: l["herdr.role"] === "coordinator" || l["herdr.role"] === "lead" || !!l["herdr.lead.space"], branch: branchOf(t.cwd ?? ""),
     cols: t.cols ?? 80, rows: t.rows ?? 24, created: t.created_ms ?? 0, changed: t.status_ms ?? t.created_ms ?? 0,
+    subs: Object.values(t.records ?? {}).map((r: any) => subWord(r?.state)),
   };
 }
 
