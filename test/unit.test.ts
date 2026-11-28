@@ -4,7 +4,8 @@ import { check, authConfig, type AuthConfig } from "../server/auth.ts";
 import { prepareHtml, renderMarkdownPage } from "../server/render.ts";
 import { resolveUnder, pickMain, titleOf, rootsFromEnv, labelRoots } from "../server/reports.ts";
 import { lastSaid } from "../server/peek.ts";
-import { slimTerminal } from "../server/state.ts";
+import { slimTerminal, subsOf } from "../server/state.ts";
+import { screenForks } from "../server/forks.ts";
 import { kindOf, inbox, leadOf, userSpaces, userTerminals, homeLink, linkPattern, findTerm, type State, type T } from "../web/src/model.ts";
 import { mkdtempSync, mkdirSync, writeFileSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -208,4 +209,14 @@ test("forks and background agents (core records) count as the desktop tree count
   // Its own unread reply comes before working forks, as treeStatus does.
   expect(kind("done", rec("working"), "6")).toBe("done");
   expect(kind("blocked", rec("working"))).toBe("needs");
+});
+
+test("forks on a Claude Code screen count even when records drop them", () => {
+  const footer = "  ⏵⏵ bypass permissions on · 4 shells · ↓ to manage\n\n  ● main\n  ◯ fork  Waiting for seed deploy in t-72ydux     33m 58s · ↓ 169.7k tokens\n  ◯ fork  Running test_install portability test\n  ◯ fork  Polling watch.py for Runtime down\n";
+  expect(screenForks(footer)).toBe(3);
+  expect(screenForks("● main is a word in prose\n❯ \n")).toBe(0);
+  expect(screenForks("  ● main\n")).toBe(0);
+  expect(subsOf({ address: "t1", records: null }, 3)).toEqual(["working", "working", "working"]);
+  expect(subsOf({ address: "t1", records: { a: { state: "working" } } }, 3)).toEqual(["working", "working", "working"]);
+  expect(subsOf({ address: "t1", records: { a: { state: "error" } } }, 0)).toEqual(["blocked"]);
 });

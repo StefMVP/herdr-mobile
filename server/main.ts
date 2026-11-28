@@ -3,6 +3,7 @@ import { authConfig, check, sameOriginWrite } from "./auth.ts";
 import { ReportIndex, rootsFromEnv, resolveUnder, type Group } from "./reports.ts";
 import { renderMarkdownPage, prepareHtml } from "./render.ts";
 import { slimState } from "./state.ts";
+import { pollForks } from "./forks.ts";
 import { refreshBots } from "./bots.ts";
 import { lastSaid } from "./peek.ts";
 import { closeTerminal, closeSpace, newSpace, folders, dictate } from "./app.ts";
@@ -46,6 +47,7 @@ function schedulePush() {
   }, 80);
 }
 core.onChange(schedulePush);
+setInterval(() => { pollForks(core).then((c) => c && schedulePush()); }, 3000);
 refreshBots();
 setInterval(() => { if (refreshBots()) schedulePush(); }, 3000);
 setInterval(() => { for (const s of subscribers) s(`: ping\n\n`); }, 20_000);
