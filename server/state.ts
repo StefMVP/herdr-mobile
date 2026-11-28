@@ -1,6 +1,7 @@
 import type { Core, Terminal } from "./core.ts";
 import { branchOf } from "./app.ts";
 import { bots } from "./bots.ts";
+import { forks } from "./forks.ts";
 
 export type SlimTerminal = {
   a: string; name: string | null; title: string; cwd: string; live: boolean;
@@ -14,6 +15,13 @@ export type SlimTerminal = {
 /** A sub-agent's word, as the desktop's kidStatus: error needs you; done is news only from its parent. */
 export const subWord = (s: unknown) => (s === "error" ? "blocked" : s === "done" ? "idle" : String(s ?? "idle"));
 
+/** Words of records, plus the forks on its screen that records do not list as working. */
+export function subsOf(t: Terminal, onScreen = 0): string[] {
+  const subs = Object.values(t.records ?? {}).map((r: any) => subWord(r?.state));
+  const more = onScreen - subs.filter((w) => w === "working").length;
+  return more > 0 ? [...subs, ...Array(more).fill("working")] : subs;
+}
+
 export function slimTerminal(t: Terminal): SlimTerminal {
   const l = t.labels ?? {};
   const seen = l["herdr.seen"] != null && /^\d+$/.test(l["herdr.seen"]) ? Number(l["herdr.seen"]) : null;
@@ -24,7 +32,7 @@ export function slimTerminal(t: Terminal): SlimTerminal {
     space: l["herdr.space"] || null, tab: l["herdr.tab"] || null, role: l["herdr.role"] ?? null, parent: t.parent ?? null,
     lead: l["herdr.role"] === "coordinator" || l["herdr.role"] === "lead" || !!l["herdr.lead.space"], branch: branchOf(t.cwd ?? ""),
     cols: t.cols ?? 80, rows: t.rows ?? 24, created: t.created_ms ?? 0, changed: t.status_ms ?? t.created_ms ?? 0,
-    subs: Object.values(t.records ?? {}).map((r: any) => subWord(r?.state)),
+    subs: subsOf(t, forks.get(t.address) ?? 0),
   };
 }
 
