@@ -205,6 +205,7 @@ svg { display: block; }
 .rbtn.rec { background: var(--red); color: #fff; border-color: var(--red); animation: rec 1.2s ease-in-out infinite; }
 .rbtn.busy { background: color-mix(in srgb, var(--accent) 18%, var(--card2)); color: var(--accent); border-color: color-mix(in srgb, var(--accent) 45%, transparent); pointer-events: none; }
 .rbtn.busy .spin { width: 22px; height: 22px; }
+.rbtn.retry { background: var(--needs-bg); color: var(--needs); border-color: color-mix(in srgb, var(--needs) 45%, transparent); }
 @keyframes rec { 50% { box-shadow: 0 0 0 6px color-mix(in srgb, var(--red) 30%, transparent); } }
 .lv { display: flex; align-items: center; gap: 3px; height: 22px; }
 .lv i { width: 3px; height: 100%; border-radius: 2px; background: currentColor; transform: scaleY(.15); transition: transform 60ms linear; }
