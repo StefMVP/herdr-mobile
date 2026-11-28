@@ -73,6 +73,13 @@ const listeners = new Set<() => void>();
 let prevKinds = new Map<string, Kind>();
 let first = true;
 const findTerm = (key: string) => findTermIn(S, key);
+// A redraw during a touch removes the touched row, so its touchend is lost and a tap becomes a hold.
+// While a finger is down, keep the state and draw when the finger lifts.
+let touching = false, pending = false;
+function redraw() { if (touching) { pending = true; return; } pending = false; for (const fn of listeners) fn(); }
+const lift = () => { if (!touching) return; touching = false; if (pending) setTimeout(redraw, 0); };
+document.addEventListener("touchend", lift, { passive: true, capture: true });
+document.addEventListener("touchcancel", lift, { passive: true, capture: true });
 
 function connect() {
   const es = new EventSource("/api/events");
@@ -82,7 +89,7 @@ function connect() {
     S = next;
     const c = counts(S);
     (navigator as any).setAppBadge?.(c.needs + c.done)?.catch?.(() => {});
-    for (const fn of listeners) fn();
+    redraw();
   };
   es.onerror = () => { S = { ...S, up: false }; for (const fn of listeners) fn(); };
 }
@@ -198,23 +205,30 @@ function spaceSheet() {
     if (g) { close(); go(`/spaces/${g.dataset.go}`); }
   });
 }
-/** New space: pick a folder (repos in HM_PROJECT_DIRS), then the agent to start in it. */
-async function newSpaceSheet() {
-  const { el, close } = sheet(`<h2>New space</h2><label class="search">${I.search}<input id="fq" type="search" placeholder="Folder" autocomplete="off"></label><div id="fl" class="group scroll" style="margin-top:10px"><div class="empty">Loading…</div></div>`);
-  const list: { path: string; name: string }[] = await fetch("/api/folders").then((r) => r.json()).catch(() => []);
+/** New space: Next uses the home folder (or a typed path); or pick a recent repo in HM_PROJECT_DIRS. Then pick the agent. */
+function newSpaceSheet() {
+  const { el, close } = sheet(`<h2>New space</h2><label class="search">${I.search}<input id="fq" type="search" placeholder="Folder (default ~)" autocomplete="off" enterkeyhint="next"></label>
+    <button class="btn wide" id="fnext" data-f="~">Next in ~</button>
+    <div class="label">Recent</div><div id="fl" class="group scroll"><div class="empty">Loading…</div></div>`);
+  const next = $("#fnext", el)!;
+  let list: { path: string; name: string }[] | null = null;
   const draw = (q: string) => {
     const ql = q.toLowerCase();
+    const path = q.startsWith("~/") || q.startsWith("/") ? q : "~";
+    next.dataset.f = path; next.textContent = `Next in ${path}`;
+    if (!list) return;
     const hits = list.filter((f) => !ql || f.name.toLowerCase().includes(ql)).slice(0, 40);
-    const typed = q.startsWith("~/") || q.startsWith("/") ? `<button class="act" data-f="${esc(q)}"><span class="grow">Use ${esc(q)}</span></button>` : "";
-    $("#fl", el)!.innerHTML = typed + hits.map((f) => `<button class="act" data-f="${esc(f.path)}"><span class="grow">${esc(f.name.split("/").pop())}<small>~/${esc(f.name)}</small></span></button>`).join("") || `<div class="empty">No folder matches. Type a path that starts with ~/</div>`;
+    $("#fl", el)!.innerHTML = hits.map((f) => `<button class="act" data-f="${esc(f.path)}"><span class="grow">${esc(f.name.split("/").pop())}<small>~/${esc(f.name)}</small></span></button>`).join("") || `<div class="empty">${q ? "No folder matches. Type a path that starts with ~/" : "No recent folders."}</div>`;
   };
-  draw("");
-  ($("#fq", el) as HTMLInputElement).oninput = (e) => draw((e.target as HTMLInputElement).value.trim());
+  const fq = $("#fq", el) as HTMLInputElement;
+  fetch("/api/folders").then((r) => r.json()).catch(() => []).then((l) => { list = l; draw(fq.value.trim()); });
+  fq.oninput = () => draw(fq.value.trim());
+  fq.onkeydown = (e) => { if (e.key === "Enter") { e.preventDefault(); next.click(); } };
   el.addEventListener("click", (e) => {
     const f = ((e.target as HTMLElement).closest("[data-f]") as HTMLElement | null)?.dataset.f;
     if (!f) return;
     close();
-    const name = f.split("/").pop()!;
+    const name = f === "~" ? "home folder" : f.split("/").pop()!;
     const s2 = sheet(`<h2>Start in ${esc(name)}</h2><div class="group">${AGENTS.map((a) => `<button class="act" data-agent="${a.cmd || "shell"}"><span class="grow">${a.label}<small>${esc(a.cmd || "login shell")} · ${esc(home(f))}</small></span></button>`).join("")}</div>`);
     s2.el.addEventListener("click", async (ev) => {
       const agent = ((ev.target as HTMLElement).closest("[data-agent]") as HTMLElement | null)?.dataset.agent;
@@ -256,6 +270,7 @@ function viewInbox() {
   main.innerHTML = `<label class="search ${q ? "" : "hide"}" id="sl">${I.search}<input id="q" type="search" placeholder="Jump to a terminal…" autocomplete="off" value="${esc(q)}"></label>
     <div class="seg full" id="mode"><button data-v="leads" class="${mode === "leads" ? "on" : ""}">Leads</button><button data-v="all" class="${mode === "all" ? "on" : ""}">All agents</button></div><div id="rows"></div>`;
   const rows = $("#rows", main)!;
+  let drawn = "";
   $("#mode", main)!.addEventListener("click", (e) => {
     const b = (e.target as HTMLElement).closest("[data-v]") as HTMLElement | null;
     if (!b) return;
@@ -266,14 +281,15 @@ function viewInbox() {
   const draw = () => {
     const items = inbox(S, q, mode);
     const leads = leadSet();
-    if (!items.length) { rows.innerHTML = `<div class="empty">${S.up ? (q ? "No match." : "No agents report status yet.") : "Connecting to the server…"}</div>`; return; }
+    if (!items.length) { drawn = ""; rows.innerHTML = `<div class="empty">${S.up ? (q ? "No match." : "No agents report status yet.") : "Connecting to the server…"}</div>`; return; }
     let html = "", sec = "";
     for (const { t, kind, kids } of items) {
       const s = t.pin ? "Pinned" : KIND_LABEL[kind];
       if (s !== sec) { html += `${sec ? "</div>" : ""}<div class="label">${s}</div><div class="group">`; sec = s; }
       html += mode === "leads" ? rowHtml(t, kind, kids) : rowHtml(t, kind, kids, { lead: leads.has(t.a) });
     }
-    rows.innerHTML = html + "</div>";
+    html += "</div>";
+    if (html !== drawn) rows.innerHTML = drawn = html;
   };
   draw(); listeners.add(draw);
   $("#q", main)!.addEventListener("input", (e) => { q = (e.target as HTMLInputElement).value; sessionStorage.setItem("q", q); draw(); });
@@ -294,6 +310,7 @@ function bindRows(root: HTMLElement) {
   root.addEventListener("touchstart", (e) => {
     w = (e.target as HTMLElement).closest(".sw");
     if (!w) return;
+    touching = true;
     sx = e.touches[0].clientX; sy = e.touches[0].clientY; dx = 0; lock = null; held = false;
     clearTimeout(timer);
     timer = window.setTimeout(() => { if (w && !lock) { held = true; actions(w.dataset.a!); } }, 500);
@@ -312,9 +329,15 @@ function bindRows(root: HTMLElement) {
     bg.style.background = dx > 0 ? "var(--done)" : "var(--red)";
     bg.innerHTML = dx > 0 ? `<span>${t && kindOf(t) === "done" ? "Read" : "Unread"}</span><span></span>` : `<span></span><span>Esc</span>`;
   }, { passive: false });
-  root.addEventListener("touchend", async () => {
+  root.addEventListener("touchcancel", () => {
+    clearTimeout(timer);
+    if (w) { w.classList.remove("drag"); (w.querySelector(".row") as HTMLElement).style.transform = ""; }
+    w = null;
+  });
+  root.addEventListener("touchend", async (e) => {
     clearTimeout(timer);
     if (!w) return;
+    if (held) e.preventDefault(); // no click after a hold, so the click does not close the actions sheet
     const el = w; w = null;
     el.classList.remove("drag");
     (el.querySelector(".row") as HTMLElement).style.transform = "";
@@ -492,7 +515,7 @@ function viewSpace(r: Route) {
     const ts = spaceTerminals(S, sp).map((t) => t.a);
     const got = await fetch(`/api/peek?t=${ts.map(encodeURIComponent).join(",")}`).then((x) => x.json()).catch(() => ({}));
     for (const [a, v] of Object.entries(got)) peeks.set(a, String(v));
-    draw();
+    redraw();
   };
   let closedView = false;
   peek();
@@ -676,13 +699,16 @@ function compose(addr: string, paste: (text: string) => void, initial = "") {
   if (initial) localStorage.setItem(dk, draft);
   setTimeout(() => { ta.focus(); ta.setSelectionRange(ta.value.length, ta.value.length); }, 60);
   ta.oninput = () => localStorage.setItem(dk, ta.value);
+  const send = $("#send", el) as HTMLButtonElement;
+  $("#cmic", el)?.addEventListener("micstate", (e) => { send.disabled = (e as CustomEvent).detail !== "idle"; });
   if ($("#cmic", el)) $("#cmic", el)!.onclick = () => mic($("#cmic", el)!, (text) => { ta.value = [ta.value.trim(), text].filter(Boolean).join(" "); localStorage.setItem(dk, ta.value); });
   ($("#file", el) as HTMLInputElement).onchange = async (e) => {
     for (const f of Array.from((e.target as HTMLInputElement).files ?? [])) files.push({ name: f.name.replace(/\.(heic|heif)$/i, ".jpg") || "photo.jpg", data: await shrink(f), url: URL.createObjectURL(f) });
     $("#th", el)!.innerHTML = files.map((f) => `<img src="${f.url}">`).join("");
   };
-  $("#send", el)!.onclick = async () => {
-    const btn = $("#send", el) as HTMLButtonElement;
+  send.onclick = async () => {
+    const btn = send;
+    if (btn.disabled) return;
     btn.disabled = true; btn.textContent = "Sending…";
     try {
       const paths: string[] = [];
@@ -700,8 +726,9 @@ function compose(addr: string, paste: (text: string) => void, initial = "") {
 let rec: { mr: MediaRecorder; stream: MediaStream; btn: HTMLElement; meter: () => void } | null = null;
 function micLook(btn: HTMLElement, state: "idle" | "rec" | "busy") {
   btn.classList.toggle("rec", state === "rec"); btn.classList.toggle("busy", state === "busy");
-  btn.innerHTML = state === "rec" ? `<span class="lv">${"<i></i>".repeat(5)}</span>` : state === "busy" ? `${I.spin}<span>Transcribing</span>` : I.mic;
+  btn.innerHTML = state === "rec" ? `<span class="lv">${"<i></i>".repeat(5)}</span>` : state === "busy" ? I.spin : I.mic;
   btn.setAttribute("aria-label", state === "rec" ? "Stop dictation" : state === "busy" ? "Transcribing" : "Dictate");
+  btn.dispatchEvent(new CustomEvent("micstate", { detail: state }));
 }
 /** Moves the level bars in the button with the voice. Returns a stop function. */
 function meter(ctx: AudioContext, stream: MediaStream, btn: HTMLElement) {

@@ -64,7 +64,16 @@ Bun.serve({
     const p = new URL(req.url).pathname;
     if (p === "/ws/term") return server.upgrade(req) ? undefined : new Response("upgrade", { status: 400 });
     if (p === "/api/events") {
-      return new Response(new ReadableStream({ start(c) { c.enqueue(`data: ${JSON.stringify(state)}\n\n`); } }), { headers: { "content-type": "text/event-stream" } });
+      // HM_DEMO_TICK=ms sends the state again at that interval, like busy agents do.
+      const tick = Number(process.env.HM_DEMO_TICK ?? 0);
+      let timer: Timer | undefined;
+      return new Response(new ReadableStream({
+        start(c) {
+          c.enqueue(`data: ${JSON.stringify(state)}\n\n`);
+          if (tick) timer = setInterval(() => { try { c.enqueue(`data: ${JSON.stringify({ ...state, at: Date.now() })}\n\n`); } catch { clearInterval(timer); } }, tick);
+        },
+        cancel() { clearInterval(timer); },
+      }), { headers: { "content-type": "text/event-stream" } });
     }
     if (p === "/api/state") return json(state);
     if (p === "/api/me") return json({ login: "demo@example.com", device: "phone", core: "devbox", up: true, home: null, links: [], features: { app: true, dictate: true } });
