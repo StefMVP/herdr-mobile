@@ -4,6 +4,7 @@ import { check, authConfig, type AuthConfig } from "../server/auth.ts";
 import { prepareHtml, renderMarkdownPage } from "../server/render.ts";
 import { resolveUnder, pickMain, titleOf, rootsFromEnv, labelRoots } from "../server/reports.ts";
 import { lastSaid } from "../server/peek.ts";
+import { slimTerminal } from "../server/state.ts";
 import { kindOf, inbox, leadOf, userSpaces, userTerminals, homeLink, linkPattern, findTerm, type State, type T } from "../web/src/model.ts";
 import { mkdtempSync, mkdirSync, writeFileSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -192,4 +193,19 @@ test("bots come from herdr-bot state; a broken file gives none", async () => {
   expect(parseBots("{")).toEqual([]);
   expect(parseBots(JSON.stringify({ bots: { z: { space_id: "s2", unread: true, summary: "hi", last_run_at: "2026-11-28T10:00:00-06:00", last_outcome: "notify" }, a: { unread: false } } })))
     .toEqual([{ name: "z", space: "s2", unread: true, summary: "hi", at: Date.parse("2026-11-28T16:00:00Z"), outcome: "notify" }]);
+});
+
+test("forks and background agents (core records) count as the desktop tree counts sub-agents", () => {
+  const base = { address: "t9", state: "live", turn: 7, labels: { "herdr.seen": "7" } };
+  const rec = (...states: string[]) => Object.fromEntries(states.map((state, i) => [`a${i}`, { app: "claude-code", state }]));
+  const kind = (st: string, records: any, seen = "7") => kindOf(slimTerminal({ ...base, labels: { "herdr.seen": seen }, status: { app: "claude-code", state: st }, records }) as T);
+  // gd-prod on Nov 28: own word done and already seen, five forks working.
+  expect(kind("done", rec("working", "working", "working", "working", "working"))).toBe("working");
+  expect(kind("idle", rec("working", "done"))).toBe("working");
+  expect(kind("idle", rec("done", "idle"))).toBe("idle");
+  expect(kind("idle", rec("working", "error"))).toBe("needs");
+  expect(kind("idle", {})).toBe("idle");
+  // Its own unread reply comes before working forks, as treeStatus does.
+  expect(kind("done", rec("working"), "6")).toBe("done");
+  expect(kind("blocked", rec("working"))).toBe("needs");
 });

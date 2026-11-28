@@ -3,7 +3,7 @@ export type T = {
   a: string; name: string | null; title: string; cwd: string; live: boolean;
   st: string | null; msg: string | null; app: string | null; turn: number; seen: number | null; pin: boolean;
   space: string | null; tab: string | null; role: string | null; parent: string | null; lead?: boolean; branch?: string | null;
-  cols: number; rows: number; created: number; changed: number;
+  cols: number; rows: number; created: number; changed: number; subs?: string[];
 };
 export type Node = { d?: "row" | "column"; c?: Node[]; t?: string; w?: number };
 export type Space = { id: string; name: string; folder: string; tabs: { id: string; name: string; root: Node }[] };
@@ -11,12 +11,17 @@ export type Bot = { name: string; space: string; unread: boolean; summary: strin
 export type State = { up: boolean; core: string | null; at: number; spaces: Space[]; terminals: T[]; bots?: Bot[] };
 export type Kind = "needs" | "done" | "working" | "idle";
 
-/** Herdr status labels: blocked or error need you; working; else done when turn > seen. */
+/**
+ * Herdr status labels, with forks and background agents (subs) read as the desktop's treeStatus:
+ * blocked anywhere needs you; then its own unread reply; then working, its own or a sub's.
+ */
 export function kindOf(t: T): Kind {
-  if (t.st === "blocked" || t.st === "error") return "needs";
+  const subs = t.subs ?? [];
+  if (t.st === "blocked" || t.st === "error" || subs.includes("blocked")) return "needs";
   if (t.st === "working") return "working";
-  if (t.seen == null) return t.st === "done" ? "done" : "idle";
-  return t.turn > t.seen ? "done" : "idle";
+  const done = t.seen == null ? t.st === "done" : t.turn > t.seen;
+  if (done) return "done";
+  return subs.includes("working") ? "working" : "idle";
 }
 
 export function isAgent(t: T) { return t.st != null; }
