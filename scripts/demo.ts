@@ -17,6 +17,7 @@ const terminals = [
   t("t3", { space: "s1", st: "idle", turn: 6, seen: 5, app: "opencode", cwd: "/home/user/code/shop/.worktrees/fix-coupon", branch: "fix/coupon-rounding", changed: now - 7 * min }),
   t("t4", { space: "s2", lead: true, st: "blocked", msg: "Approve the database migration?", cwd: "/home/user/code/api", branch: "feat/invoices", changed: now - 1 * min }),
   t("t5", { space: "s3", lead: true, st: "idle", turn: 9, seen: 8, msg: "Docs site deployed to staging", cwd: "/home/user/code/docs", branch: "main", changed: now - 12 * min }),
+  t("t7", { space: "s5", lead: true, st: "idle", turn: 2, seen: 1, app: "codex", msg: "Nightly checks done", cwd: "/home/user/code/ops", changed: now - 40 * min }),
   t("t6", { space: "s4", lead: true, st: "idle", turn: 3, seen: 3, app: "codex", msg: "Benchmarks finished", cwd: "/home/user/code/bench", branch: "main", changed: now - 3 * 3600_000 }),
 ];
 const tab = (id: string, name: string, ...ts: string[]) => ({ id, name, root: { d: "row", c: ts.map((x) => ({ t: x })) } });
@@ -27,6 +28,11 @@ const state = {
     { id: "s2", name: "api", folder: "/home/user/code/api", tabs: [tab("d", "Invoices", "t4")] },
     { id: "s3", name: "docs", folder: "/home/user/code/docs", tabs: [tab("e", "Release notes", "t5")] },
     { id: "s4", name: "bench", folder: "/home/user/code/bench", tabs: [tab("f", "1", "t6")] },
+    { id: "s5", name: "nightly", folder: "/home/user/code/ops", tabs: [tab("g", "Lead", "t7")] },
+  ],
+  bots: [
+    { name: "nightly", space: "s5", unread: true, summary: "All checks pass. The API error rate is back under 0.1%.", at: now - 40 * min, outcome: "notify" },
+    { name: "deps", space: "s9", unread: false, summary: "", at: 0, outcome: null },
   ],
 };
 const peek: Record<string, string> = {
@@ -76,7 +82,7 @@ Bun.serve({
       }), { headers: { "content-type": "text/event-stream" } });
     }
     if (p === "/api/state") return json(state);
-    if (p === "/api/me") return json({ login: "demo@example.com", device: "phone", core: "devbox", up: true, home: null, links: [], features: { app: true, dictate: true } });
+    if (p === "/api/me") return json({ login: "demo@example.com", device: "phone", core: "devbox", up: true, home: null, links: [], features: { app: true, dictate: true, botRead: true } });
     if (p === "/api/reports") return json(reports);
     if (p === "/api/peek") return json(peek);
     if (p === "/api/folders") return json([]);

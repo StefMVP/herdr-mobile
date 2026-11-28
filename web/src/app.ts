@@ -1,6 +1,6 @@
 import "@xterm/xterm/css/xterm.css";
 import "./styles.css";
-import { type State, type T, type Space, type Node, type Kind, inbox, kindOf, counts, spaceTerminals, ago, placeOf, homeLink, findTerm as findTermIn, linkPattern, type Me, rowTitle, terminalsIn, leadOf } from "./model.ts";
+import { type State, type T, type Space, type Node, type Kind, inbox, kindOf, counts, spaceTerminals, ago, placeOf, homeLink, findTerm as findTermIn, linkPattern, type Me, rowTitle, terminalsIn, leadOf, type Bot, userSpaces, userTerminals } from "./model.ts";
 
 // ---------- helpers ----------
 const $ = <E extends Element = HTMLElement>(sel: string, root: ParentNode = document) => root.querySelector(sel) as E | null;
@@ -26,6 +26,7 @@ const I = {
   mic: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg>',
   branch: '<svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="6" cy="5" r="2"/><circle cx="6" cy="19" r="2"/><circle cx="18" cy="7" r="2"/><path d="M6 7v10M18 9c0 5-6 4-12 8"/></svg>',
   trash: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 12a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-12M9 7V4h6v3"/></svg>',
+  bot: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="8" width="16" height="12" rx="3"/><path d="M12 4v4M9 13h.01M15 13h.01M9.5 17h5"/></svg>',
   retry: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 11a8 8 0 1 0-2.3 5.7"/><path d="M20 4v7h-7"/></svg>',
   text: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 6h16M4 12h16M4 18h10"/></svg>',
 };
@@ -65,7 +66,7 @@ applyTheme();
 matchMedia("(prefers-color-scheme: light)").addEventListener("change", applyTheme);
 
 // ---------- this server: home folder for links, optional tools ----------
-let ME: Me & { features: { app: boolean; dictate: boolean } } = { home: null, links: [], features: { app: false, dictate: false } };
+let ME: Me & { features: { app: boolean; dictate: boolean; botRead: boolean } } = { home: null, links: [], features: { app: false, dictate: false, botRead: false } };
 const meReady = fetch("/api/me").then((r) => r.json()).then((j) => { ME = { ...ME, ...j }; }).catch(() => {});
 
 // ---------- live state ----------
@@ -79,6 +80,7 @@ const findTerm = (key: string) => findTermIn(S, key);
 let touching = false, pending = false;
 function redraw() { if (touching) { pending = true; return; } pending = false; for (const fn of listeners) fn(); }
 const lift = () => { if (!touching) return; touching = false; if (pending) setTimeout(redraw, 0); };
+document.addEventListener("touchstart", () => { touching = true; }, { passive: true, capture: true });
 document.addEventListener("touchend", lift, { passive: true, capture: true });
 document.addEventListener("touchcancel", lift, { passive: true, capture: true });
 
@@ -88,16 +90,19 @@ function connect() {
     const next = JSON.parse(e.data) as State;
     notice(next);
     S = next;
-    const c = counts(S);
-    (navigator as any).setAppBadge?.(c.needs + c.done)?.catch?.(() => {});
+    const c = counts(S, userTerminals(S));
+    (navigator as any).setAppBadge?.(c.needs + c.done + unreadBots().length)?.catch?.(() => {});
     redraw();
   };
   es.onerror = () => { S = { ...S, up: false }; for (const fn of listeners) fn(); };
 }
+const unreadBots = (s = S) => (s.bots ?? []).filter((b) => b.unread);
 function notice(next: State) {
   const kinds = new Map(next.terminals.map((t) => [t.a, kindOf(t)] as const));
   if (!first && settings().banners) {
-    for (const t of next.terminals) {
+    const was = new Set(unreadBots().map((b) => b.name));
+    for (const b of unreadBots(next)) if (!was.has(b.name)) botBanner(b);
+    for (const t of userTerminals(next)) {
       const k = kinds.get(t.a)!;
       if (t.st == null || prevKinds.get(t.a) === k || (k !== "needs" && k !== "done")) continue;
       if (route().name === "term" && findTerm(route().arg)?.a === t.a) continue;
@@ -117,6 +122,16 @@ function banner(s: State, t: T, k: Kind) {
   setTimeout(() => el.remove(), 5000);
 }
 
+function botBanner(b: Bot) {
+  document.querySelectorAll(".banner").forEach((e) => e.remove());
+  const el = document.createElement("button");
+  el.className = "banner";
+  el.innerHTML = `<div class="rb"><div class="l1"><b>${esc(b.name)}</b><span>bot</span></div><small>${esc(b.summary)}</small></div>`;
+  el.onclick = () => { el.remove(); go("/bots"); };
+  document.body.append(el);
+  setTimeout(() => el.remove(), 5000);
+}
+
 // ---------- router ----------
 type Route = { name: string; arg: string; q: URLSearchParams };
 function route(): Route {
@@ -125,6 +140,7 @@ function route(): Route {
   if (p[0] === "t" && p[1]) return { name: "term", arg: p.slice(1).join("/"), q };
   if (p[0] === "spaces" && p[1]) return { name: "space", arg: p[1], q };
   if (p[0] === "spaces") return { name: "spaces", arg: "", q };
+  if (p[0] === "bots") return { name: "bots", arg: "", q };
   if (p[0] === "reports" && p[1] === "g") return { name: "group", arg: q.get("k") ?? "", q };
   if (p[0] === "reports") return { name: "reports", arg: "", q };
   if (p[0] === "view") return { name: "view", arg: "", q };
@@ -156,11 +172,11 @@ function render() {
   teardown = (VIEWS[r.name] ?? VIEWS.inbox)(r) ?? null;
 }
 const VIEWS: Record<string, (r: Route) => (() => void) | void> = {
-  inbox: viewInbox, spaces: viewSpaces, space: viewSpace, term: viewTerm, reports: viewReports, group: viewGroup, view: viewFile, settings: viewSettings,
+  inbox: viewInbox, spaces: viewSpaces, bots: viewBots, space: viewSpace, term: viewTerm, reports: viewReports, group: viewGroup, view: viewFile, settings: viewSettings,
 };
 
 // ---------- chrome ----------
-function page(tab: "inbox" | "spaces" | "reports" | "", title: string, sub = "", leftBack = "") {
+function page(tab: "inbox" | "spaces" | "bots" | "reports" | "", title: string, sub = "", leftBack = "") {
   app.innerHTML = `<div class="page" id="pg">
     <div class="bar">${leftBack ? `<button class="round left" id="bk" aria-label="Back">${I.back}</button>` : ""}
       ${tab === "inbox" || tab === "spaces" ? `<button class="round" id="plus" aria-label="New">${I.plus}</button>` : ""}
@@ -170,10 +186,16 @@ function page(tab: "inbox" | "spaces" | "reports" | "", title: string, sub = "",
     ${tab ? `<nav class="tabs">
       <a href="/inbox" class="${tab === "inbox" ? "on" : ""}">${I.inbox}Inbox<span id="ib"></span></a>
       <a href="/spaces" class="${tab === "spaces" ? "on" : ""}">${I.spaces}Spaces</a>
+      <a href="/bots" id="bt" class="${tab === "bots" ? "on" : ""}" hidden>${I.bot}Bots<span id="bb"></span></a>
       <a href="/reports" class="${tab === "reports" ? "on" : ""}">${I.reports}Reports</a></nav>` : ""}`;
   $("#plus")?.addEventListener("click", spaceSheet);
   if (leftBack) $("#bk")!.onclick = () => back(leftBack);
-  const badge = () => { const c = counts(S); const el = $("#ib"); if (el) el.innerHTML = c.needs ? `<span class="badge">${c.needs}</span>` : ""; };
+  const badge = () => {
+    const c = counts(S, userTerminals(S)), n = unreadBots().length;
+    const el = $("#ib"); if (el) el.innerHTML = c.needs ? `<span class="badge">${c.needs}</span>` : "";
+    const bt = $("#bt"); if (bt) bt.hidden = !S.bots?.length && tab !== "bots";
+    const bb = $("#bb"); if (bb) bb.innerHTML = n ? `<span class="badge">${n}</span>` : "";
+  };
   badge(); listeners.add(badge);
   return $("#main")!;
 }
@@ -191,7 +213,7 @@ function sheet(html: string) {
 const AGENTS = [{ label: "Claude Code", cmd: "claude" }, { label: "Codex", cmd: "codex" }, { label: "OpenCode", cmd: "opencode" }, { label: "Antigravity", cmd: "agy" }, { label: "Shell", cmd: "" }];
 function recentSpaces(): Space[] {
   const last = (sp: Space) => Math.max(0, ...spaceTerminals(S, sp).map((t) => t.changed));
-  return [...S.spaces].sort((a, b) => last(b) - last(a));
+  return [...userSpaces(S)].sort((a, b) => last(b) - last(a));
 }
 function spaceSheet() {
   const { el, close } = sheet(`<h2>Go to a space</h2>${ME.features.app ? `<div class="group"><button class="act" data-x="newspace"><span class="grow" style="color:var(--accent);font-weight:600">+ New space</span></button></div>` : ""}
@@ -311,7 +333,6 @@ function bindRows(root: HTMLElement) {
   root.addEventListener("touchstart", (e) => {
     w = (e.target as HTMLElement).closest(".sw");
     if (!w) return;
-    touching = true;
     sx = e.touches[0].clientX; sy = e.touches[0].clientY; dx = 0; lock = null; held = false;
     clearTimeout(timer);
     timer = window.setTimeout(() => { if (w && !lock) { held = true; actions(w.dataset.a!); } }, 500);
@@ -420,6 +441,34 @@ async function closeSpaceFlow(id: string) {
   if (!(await confirmSheet(`Close ${sp.name}?`, `${n} terminal${n === 1 ? "" : "s"} end. You can open the space again from the Herdr app.`, "Close space"))) return;
   try { await post("space/close", { id }); toast("Space closed"); if (route().name === "space") go("/spaces", true); }
   catch (err) { toast((err as Error).message); }
+}
+
+// ---------- bots: herdr-bot spaces, apart from the other spaces (like the Herdr app) ----------
+function viewBots() {
+  const main = page("bots", "Bots");
+  let drawn = "";
+  const draw = () => {
+    const bots = S.bots ?? [];
+    const html = bots.length ? `<div class="group">${bots.map((b) => {
+      const sp = S.spaces.find((s) => s.id === b.space);
+      const c = sp ? counts(S, spaceTerminals(S, sp)) : null;
+      const mark = c?.needs ? `<span class="pill">Needs you</span>` : b.unread ? `<span class="blue"></span>` : c?.working ? I.spin : "";
+      return `<button class="row srow ${b.unread ? "" : "read"}" data-bot="${esc(b.name)}">${badge(c?.working ?? 0)}<div class="rb"><div class="l1"><b>${esc(b.name)}</b></div>
+        ${b.summary ? `<div class="recent">${esc(b.summary)}</div>` : ""}<div class="l2">${sp ? "" : "no space · "}${esc(({ notify: "Notified", quiet: "Quiet" } as Record<string, string>)[b.outcome ?? ""] ?? b.outcome ?? "Not run yet")}</div></div>
+        <div class="end">${mark}<span>${ago(b.at)}</span></div></button>`;
+    }).join("")}</div>` : `<div class="empty">${S.up ? "No bots. herdr-bot makes them." : "Connecting to the server…"}</div>`;
+    if (html !== drawn) main.innerHTML = drawn = html;
+  };
+  draw(); listeners.add(draw);
+  main.addEventListener("click", (e) => {
+    const name = ((e.target as HTMLElement).closest("[data-bot]") as HTMLElement | null)?.dataset.bot;
+    const b = S.bots?.find((x) => x.name === name);
+    if (!b) return;
+    if (b.unread && ME.features.botRead) post("bot/read", { name: b.name }).catch((err) => toast(err.message));
+    const sp = S.spaces.find((s) => s.id === b.space);
+    const lead = sp && leadOf(S, sp);
+    if (lead) go(`/t/${lead.a}`); else if (sp) go(`/spaces/${sp.id}`); else toast("This bot has no space open");
+  });
 }
 
 // ---------- spaces ----------

@@ -4,7 +4,7 @@ import { check, authConfig, type AuthConfig } from "../server/auth.ts";
 import { prepareHtml, renderMarkdownPage } from "../server/render.ts";
 import { resolveUnder, pickMain, titleOf, rootsFromEnv, labelRoots } from "../server/reports.ts";
 import { lastSaid } from "../server/peek.ts";
-import { kindOf, inbox, leadOf, homeLink, linkPattern, findTerm, type State, type T } from "../web/src/model.ts";
+import { kindOf, inbox, leadOf, userSpaces, userTerminals, homeLink, linkPattern, findTerm, type State, type T } from "../web/src/model.ts";
 import { mkdtempSync, mkdirSync, writeFileSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -172,4 +172,24 @@ test("a terminal route finds its terminal by address or by name", () => {
   expect(findTerm(s, "t9")?.a).toBe("t9");
   expect(findTerm(s, "hm-e2e")?.a).toBe("t9");
   expect(findTerm(s, "nope")).toBeUndefined();
+});
+
+test("bot spaces stay out of the inbox and the spaces list", () => {
+  const mk = (a: string, space: string) => ({ a, name: null, title: "", cwd: "/x", live: true, st: "done", msg: null, app: "codex", turn: 2, seen: 1, pin: false,
+    space, tab: null, role: null, parent: null, cols: 80, rows: 24, created: 1, changed: 1 }) as T;
+  const node = (t: string) => ({ d: "row" as const, c: [{ t }] });
+  const s: State = { up: true, core: "c", at: 0, terminals: [mk("u1", "s1"), mk("b1", "s2")],
+    spaces: [{ id: "s1", name: "work", folder: "/x", tabs: [{ id: "a", name: "1", root: node("u1") }] }, { id: "s2", name: "bot", folder: "/x", tabs: [{ id: "b", name: "1", root: node("b1") }] }],
+    bots: [{ name: "bot", space: "s2", unread: true, summary: "", at: 0, outcome: null }] };
+  for (const mode of ["leads", "all"] as const) expect(inbox(s, "", mode).map((r) => r.t.a)).toEqual(["u1"]);
+  expect(userSpaces(s).map((x) => x.id)).toEqual(["s1"]);
+  expect(userTerminals(s).map((t) => t.a)).toEqual(["u1"]);
+  expect(inbox({ ...s, bots: [] }, "", "leads").map((r) => r.t.a).sort()).toEqual(["b1", "u1"]);
+});
+
+test("bots come from herdr-bot state; a broken file gives none", async () => {
+  const { parseBots } = await import("../server/bots.ts");
+  expect(parseBots("{")).toEqual([]);
+  expect(parseBots(JSON.stringify({ bots: { z: { space_id: "s2", unread: true, summary: "hi", last_run_at: "2026-11-28T10:00:00-06:00", last_outcome: "notify" }, a: { unread: false } } })))
+    .toEqual([{ name: "z", space: "s2", unread: true, summary: "hi", at: Date.parse("2026-11-28T16:00:00Z"), outcome: "notify" }]);
 });
