@@ -1043,7 +1043,13 @@ function viewSettings() {
 }
 
 // ---------- boot ----------
-if ("serviceWorker" in navigator) navigator.serviceWorker.register("/sw.js").catch(() => {});
+if ("serviceWorker" in navigator) {
+  // A new build takes over from the old one: reload once so the page and its code match.
+  const had = !!navigator.serviceWorker.controller;
+  let reloaded = false;
+  navigator.serviceWorker.addEventListener("controllerchange", () => { if (had && !reloaded) { reloaded = true; location.reload(); } });
+  navigator.serviceWorker.register("/sw.js").then((r) => r.update()).catch(() => {});
+}
 connect();
 render();
 (window.requestIdleCallback ?? ((f: () => void) => setTimeout(f, 1500)))(() => { import("./term.ts"); });
