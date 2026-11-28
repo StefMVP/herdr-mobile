@@ -10,7 +10,7 @@ A mobile web app for [Herdr](https://herdr.dev) agents. It shows your agents on 
 - **Spaces.** The lead first, then the other terminals. Each row shows the newest text from the agent, the git branch, and a spinner or the time of the last change. The bottom tabs show **Terminals** or **Reports**.
 - **Terminal.** The live terminal (xterm.js) with a key bar: esc, ctrl, alt, tab, an arrow pad and ^C. **Write** sends text and photos as one paste. A mic button in **Write** dictates text.
 - **Reports.** HTML, Markdown, PDF and image files under the report folders, newest first. Search, or show the last 2 hours, 24 hours or all. Pull down to scan again.
-- **New and close.** Make a space (a folder and an agent), close a terminal, or close a space. Closing the last terminal of a space closes the space.
+- **New and close.** Make a space (a folder and an agent; the folder is your home folder unless you pick or type one), close a terminal, or close a space. Closing the last terminal of a space closes the space.
 
 Seen and pinned state use the `herdr.seen` and `herdr.pinned` labels, so the desktop app and this app agree.
 
@@ -60,6 +60,7 @@ The server does not start without `HM_ALLOWED_LOGINS` and `HM_ALLOWED_DEVICES`.
 
 ```sh
 bun run build && bun scripts/demo.ts   # sample data on http://127.0.0.1:7799
+HM_DEMO_TICK=50 bun scripts/demo.ts    # also send the state every 50 ms, like busy agents
 ```
 
 ## Check
