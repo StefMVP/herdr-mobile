@@ -26,6 +26,7 @@ const I = {
   mic: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg>',
   branch: '<svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="6" cy="5" r="2"/><circle cx="6" cy="19" r="2"/><circle cx="18" cy="7" r="2"/><path d="M6 7v10M18 9c0 5-6 4-12 8"/></svg>',
   trash: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 12a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-12M9 7V4h6v3"/></svg>',
+  retry: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 11a8 8 0 1 0-2.3 5.7"/><path d="M20 4v7h-7"/></svg>',
   text: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 6h16M4 12h16M4 18h10"/></svg>',
 };
 /** Like the Herdr desktop sidebar: green with the number of agents at work, gray at 0. */
@@ -700,8 +701,10 @@ function compose(addr: string, paste: (text: string) => void, initial = "") {
   setTimeout(() => { ta.focus(); ta.setSelectionRange(ta.value.length, ta.value.length); }, 60);
   ta.oninput = () => localStorage.setItem(dk, ta.value);
   const send = $("#send", el) as HTMLButtonElement;
-  $("#cmic", el)?.addEventListener("micstate", (e) => { send.disabled = (e as CustomEvent).detail !== "idle"; });
-  if ($("#cmic", el)) $("#cmic", el)!.onclick = () => mic($("#cmic", el)!, (text) => { ta.value = [ta.value.trim(), text].filter(Boolean).join(" "); localStorage.setItem(dk, ta.value); });
+  const cmic = $("#cmic", el);
+  cmic?.addEventListener("micstate", (e) => { const st = (e as CustomEvent).detail; send.disabled = st === "rec" || st === "busy"; });
+  const onText = (text: string) => { ta.value = [ta.value.trim(), text].filter(Boolean).join(" "); localStorage.setItem(dk, ta.value); };
+  if (cmic) { cmic.onclick = () => mic(cmic, onText); pendingAudio().then((b) => { if (b && cmic.isConnected && !rec) micLook(cmic, "retry"); }); }
   ($("#file", el) as HTMLInputElement).onchange = async (e) => {
     for (const f of Array.from((e.target as HTMLInputElement).files ?? [])) files.push({ name: f.name.replace(/\.(heic|heif)$/i, ".jpg") || "photo.jpg", data: await shrink(f), url: URL.createObjectURL(f) });
     $("#th", el)!.innerHTML = files.map((f) => `<img src="${f.url}">`).join("");
@@ -722,13 +725,54 @@ function compose(addr: string, paste: (text: string) => void, initial = "") {
 }
 
 // ---------- dictation: record on the phone, transcribe on the server with the model selected in Hex ----------
-// The mic button shows the state: live voice level bars while it records, a spinner while the server transcribes.
+// The mic button shows the state: live voice level bars while it records, a spinner while the server transcribes,
+// and a retry arrow when the transcription failed. The recording stays on the phone (IndexedDB) until it transcribes.
 let rec: { mr: MediaRecorder; stream: MediaStream; btn: HTMLElement; meter: () => void } | null = null;
-function micLook(btn: HTMLElement, state: "idle" | "rec" | "busy") {
-  btn.classList.toggle("rec", state === "rec"); btn.classList.toggle("busy", state === "busy");
-  btn.innerHTML = state === "rec" ? `<span class="lv">${"<i></i>".repeat(5)}</span>` : state === "busy" ? I.spin : I.mic;
-  btn.setAttribute("aria-label", state === "rec" ? "Stop dictation" : state === "busy" ? "Transcribing" : "Dictate");
+type MicState = "idle" | "rec" | "busy" | "retry";
+function micLook(btn: HTMLElement, state: MicState) {
+  for (const s of ["rec", "busy", "retry"]) btn.classList.toggle(s, state === s);
+  btn.innerHTML = state === "rec" ? `<span class="lv">${"<i></i>".repeat(5)}</span>` : state === "busy" ? I.spin : state === "retry" ? I.retry : I.mic;
+  btn.setAttribute("aria-label", { idle: "Dictate", rec: "Stop dictation", busy: "Transcribing", retry: "Try the transcription again" }[state]);
+  btn.nextElementSibling?.classList.contains("discard") && btn.nextElementSibling.remove();
+  if (state === "retry") {
+    btn.insertAdjacentHTML("afterend", `<button class="btn ghost discard">Discard</button>`);
+    (btn.nextElementSibling as HTMLElement).onclick = () => { clearAudio(); micLook(btn, "idle"); toast("Recording discarded"); };
+  }
   btn.dispatchEvent(new CustomEvent("micstate", { detail: state }));
+}
+const audioDb = () => new Promise<IDBDatabase>((res, rej) => {
+  const r = indexedDB.open("hm-dictation", 1);
+  r.onupgradeneeded = () => r.result.createObjectStore("audio");
+  r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error);
+});
+async function audioTx<T>(mode: IDBTransactionMode, fn: (s: IDBObjectStore) => IDBRequest): Promise<T | undefined> {
+  try {
+    const db = await audioDb();
+    return await new Promise<T>((res, rej) => { const r = fn(db.transaction("audio", mode).objectStore("audio")); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });
+  } catch { return undefined; }
+}
+const keepAudio = (b: Blob) => audioTx("readwrite", (s) => s.put(b, "pending"));
+const pendingAudio = () => audioTx<Blob>("readonly", (s) => s.get("pending"));
+const clearAudio = () => audioTx("readwrite", (s) => s.delete("pending"));
+/** Sends the kept recording; tries twice. On failure the recording stays and the button offers a retry. */
+async function transcribe(btn: HTMLElement, onText: (text: string) => void, fresh?: Blob) {
+  const blob = (await pendingAudio()) ?? fresh;
+  if (!blob) return micLook(btn, "idle");
+  micLook(btn, "busy");
+  let last = "";
+  for (let i = 0; i < 2; i++) {
+    if (i) await new Promise((r) => setTimeout(r, 1500));
+    try {
+      const r = await fetch("/api/dictate", { method: "POST", headers: { "x-hm": "1", "content-type": blob.type || "audio/mp4" }, body: blob });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(j.error ?? `HTTP ${r.status}`);
+      await clearAudio();
+      if (j.text) onText(j.text); else toast("No speech heard");
+      return micLook(btn, "idle");
+    } catch (err) { last = (err as Error).message; }
+  }
+  micLook(btn, "retry");
+  toast(`Transcription failed: ${last}. Tap the orange button to try again.`);
 }
 /** Moves the level bars in the button with the voice. Returns a stop function. */
 function meter(ctx: AudioContext, stream: MediaStream, btn: HTMLElement) {
@@ -755,6 +799,7 @@ let micStarting = false, micCancel = false;
 async function mic(btn: HTMLElement, onText: (text: string) => void) {
   if (rec) { if (rec.mr.state === "recording") rec.mr.stop(); return; }
   if (btn.classList.contains("busy")) return;
+  if (btn.classList.contains("retry")) return transcribe(btn, onText);
   if (micStarting) { micCancel = true; micLook(btn, "idle"); return; } // tapped again before the mic was ready
   if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined") return toast("This browser cannot record audio");
   // Make the audio context inside the tap: iOS starts audio only from a user gesture.
@@ -775,14 +820,9 @@ async function mic(btn: HTMLElement, onText: (text: string) => void) {
     rec?.meter();
     rec = null;
     micLook(btn, "busy");
-    try {
-      const blob = new Blob(chunks, { type: mr.mimeType || "audio/mp4" });
-      const r = await fetch("/api/dictate", { method: "POST", headers: { "x-hm": "1", "content-type": blob.type }, body: blob });
-      const j = await r.json().catch(() => ({}));
-      if (!r.ok) throw new Error(j.error ?? `HTTP ${r.status}`);
-      if (j.text) onText(j.text); else toast("No speech heard");
-    } catch (err) { toast((err as Error).message); }
-    micLook(btn, "idle");
+    const blob = new Blob(chunks, { type: mr.mimeType || "audio/mp4" });
+    await keepAudio(blob);
+    await transcribe(btn, onText, blob);
   };
   mr.start();
   rec = { mr, stream, btn, meter: meter(ctx, stream, btn) };

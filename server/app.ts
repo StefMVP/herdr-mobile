@@ -1,5 +1,5 @@
 // Herdr desktop app actions (`herdr-app do`), Hex dictation, and folders for a new space.
-import { readdir, stat, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { readdir, stat, mkdtemp, rm, writeFile, mkdir } from "node:fs/promises";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { homedir, tmpdir } from "node:os";
@@ -104,16 +104,30 @@ export function branchOf(cwd: string): string | null {
   return b;
 }
 
+/** Failed dictation audio stays here, so a recording is never lost on the server. */
+export const DICTATION_DIR = process.env.HM_DICTATION_DIR ?? join(homedir(), ".cache/herdr-mobile/dictation");
+
 /** Phone audio (webm or mp4) → 16 kHz WAV → the model selected in Hex. */
 export async function dictate(audio: Uint8Array): Promise<string> {
+  try { return await transcribe(audio); }
+  catch (e) {
+    const keep = join(DICTATION_DIR, `${new Date().toISOString().replace(/[:.]/g, "-")}.audio`);
+    await mkdir(DICTATION_DIR, { recursive: true }).then(() => writeFile(keep, audio)).catch(() => {});
+    console.error(`dictate: ${(e as Error).message} (${audio.length} bytes, kept ${keep})`);
+    throw e;
+  }
+}
+async function transcribe(audio: Uint8Array): Promise<string> {
   const dir = await mkdtemp(join(tmpdir(), "hm-dictate-"));
   try {
     const src = join(dir, "in"), wav = join(dir, "in.wav");
     await writeFile(src, audio);
     const f = await exec(["ffmpeg", "-loglevel", "error", "-y", "-i", src, "-ar", "16000", "-ac", "1", wav], 30_000);
     if (f.code) throw new Error("could not read the audio");
-    const r = await exec([HEX, "transcribe", "--json", wav], 60_000);
-    const j = JSON.parse(r.out || "{}");
+    // Long recordings take longer; a timeout must be an error, not "no speech".
+    const r = await exec([HEX, "transcribe", "--json", wav], Math.max(120_000, audio.length / 1000 * 60));
+    let j: any;
+    try { j = JSON.parse(r.out); } catch { throw new Error(r.code ? `transcription failed (Hex exit ${r.code}${r.err ? `: ${r.err.trim().slice(0, 120)}` : ""})` : "transcription gave no result"); }
     if (j.status === "error") { if (j.code === "no-speech") return ""; throw new Error(j.message ?? "Hex failed"); }
     return String(j.text ?? j.transcript ?? j.result?.text ?? "").trim();
   } finally {
