@@ -7,7 +7,8 @@ export type T = {
 };
 export type Node = { d?: "row" | "column"; c?: Node[]; t?: string; w?: number };
 export type Space = { id: string; name: string; folder: string; tabs: { id: string; name: string; root: Node }[] };
-export type State = { up: boolean; core: string | null; at: number; spaces: Space[]; terminals: T[] };
+export type Bot = { name: string; space: string; unread: boolean; summary: string; at: number; outcome: string | null };
+export type State = { up: boolean; core: string | null; at: number; spaces: Space[]; terminals: T[]; bots?: Bot[] };
 export type Kind = "needs" | "done" | "working" | "idle";
 
 /** Herdr status labels: blocked or error need you; working; else done when turn > seen. */
@@ -19,6 +20,17 @@ export function kindOf(t: T): Kind {
 }
 
 export function isAgent(t: T) { return t.st != null; }
+
+/** Bot spaces (herdr-bot) stay out of the inbox and the spaces list; the Bots tab shows them. */
+export function botSpaceIds(s: State): Set<string> { return new Set((s.bots ?? []).map((b) => b.space)); }
+export function userSpaces(s: State): Space[] { const b = botSpaceIds(s); return s.spaces.filter((sp) => !b.has(sp.id)); }
+/** Terminals outside bot spaces. */
+export function userTerminals(s: State): T[] {
+  const b = botSpaceIds(s);
+  if (!b.size) return s.terminals;
+  const out = new Set(s.spaces.filter((sp) => b.has(sp.id)).flatMap((sp) => spaceTerminals(s, sp).map((t) => t.a)));
+  return s.terminals.filter((t) => !out.has(t.a));
+}
 
 export function terminalsIn(n: Node, out: string[] = []): string[] {
   if (n.t) out.push(n.t);
@@ -60,7 +72,7 @@ export function leadOf(s: State, sp: Space): T | undefined {
  * A row takes the most urgent kind of its group.
  */
 export function inbox(s: State, q = "", mode: "all" | "leads" = "all"): Row[] {
-  const agents = s.terminals.filter(isAgent);
+  const agents = userTerminals(s).filter(isAgent);
   const ql = q.trim().toLowerCase();
   const match = (t: T) => !ql || [labelOf(s, t), t.msg, t.app, t.cwd, t.a, t.title, t.name, t.branch].some((x) => x?.toLowerCase().includes(ql));
   const byAddr = new Map(agents.map((t) => [t.a, t]));
@@ -68,7 +80,7 @@ export function inbox(s: State, q = "", mode: "all" | "leads" = "all"): Row[] {
   const groups: { t: T; kids: T[] }[] = [];
   const taken = new Set<string>();
   if (mode === "leads") {
-    for (const sp of s.spaces) {
+    for (const sp of userSpaces(s)) {
       const lead = leadOf(s, sp);
       const members = spaceTerminals(s, sp).filter(isAgent);
       if (!lead || !members.length) continue;

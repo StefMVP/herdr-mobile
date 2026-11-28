@@ -7,6 +7,7 @@ A mobile web app for [Herdr](https://herdr.dev) agents. It shows your agents on 
 ## What it does
 
 - **Inbox.** Agents that report status, in this order: pinned, needs you, done, working, idle. **Leads** (the default) shows one row for each space. The green number counts the agents at work in the space. **All agents** shows every agent. The lead of a space has the `herdr.role=coordinator` label; without it, the lead is the first pane of the first tab. Swipe right to mark read or unread, swipe left to send Esc, hold for more actions.
+- **Bots.** Bot spaces (made by `herdr-bot`) are not in the inbox or the spaces list. The **Bots** tab shows each bot with its newest summary; a tap opens its lead and marks it read. The app reads `~/.local/share/herdr-bots/state.json` (`HM_BOTS_STATE`).
 - **Spaces.** The lead first, then the other terminals. Each row shows the newest text from the agent, the git branch, and a spinner or the time of the last change. The bottom tabs show **Terminals** or **Reports**.
 - **Terminal.** The live terminal (xterm.js) with a key bar: esc, ctrl, alt, tab, an arrow pad and ^C. **Write** sends text and photos as one paste. A mic button in **Write** dictates text.
 - **Reports.** HTML, Markdown, PDF and image files under the report folders, newest first. Search, or show the last 2 hours, 24 hours or all. Pull down to scan again.

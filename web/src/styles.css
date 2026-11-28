@@ -222,3 +222,5 @@ svg { display: block; }
 .ptr svg { width: 22px; height: 22px; animation: none; }
 .ptr.ready svg, .ptr.busy svg { color: var(--accent); }
 .ptr.busy svg { animation: spin 1s steps(8) infinite; }
+.tabs [hidden] { display: none; }
+button.row { width: 100%; text-align: left; }

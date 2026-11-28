@@ -3,6 +3,7 @@ import { authConfig, check, sameOriginWrite } from "./auth.ts";
 import { ReportIndex, rootsFromEnv, resolveUnder, type Group } from "./reports.ts";
 import { renderMarkdownPage, prepareHtml } from "./render.ts";
 import { slimState } from "./state.ts";
+import { refreshBots } from "./bots.ts";
 import { lastSaid } from "./peek.ts";
 import { closeTerminal, closeSpace, newSpace, folders, dictate } from "./app.ts";
 import { join, extname, basename } from "node:path";
@@ -16,7 +17,8 @@ const HOME_FILES = process.env.HM_HOME_FILES === "1";
 // URL prefixes that agents print for files in the home folder (for example a local file server).
 const LINK_PREFIXES = (process.env.HM_LINK_PREFIXES ?? "").split(",").map((s) => s.trim()).filter(Boolean);
 // Optional tools: the Herdr app (new and close space) and Hex with ffmpeg (dictation).
-const FEATURES = { app: !!Bun.which(process.env.HM_APP ?? "herdr-app"), dictate: !!Bun.which(process.env.HM_HEX ?? "hex") && !!Bun.which("ffmpeg") };
+const HERDR_BOT = process.env.HM_HERDR_BOT ?? "herdr-bot";
+const FEATURES = { app: !!Bun.which(process.env.HM_APP ?? "herdr-app"), dictate: !!Bun.which(process.env.HM_HEX ?? "hex") && !!Bun.which("ffmpeg"), botRead: !!Bun.which(HERDR_BOT) };
 
 const PORT = Number(process.env.HM_PORT ?? 7791);
 const DIST = join(import.meta.dir, "../web/dist");
@@ -44,6 +46,8 @@ function schedulePush() {
   }, 80);
 }
 core.onChange(schedulePush);
+refreshBots();
+setInterval(() => { if (refreshBots()) schedulePush(); }, 3000);
 setInterval(() => { for (const s of subscribers) s(`: ping\n\n`); }, 20_000);
 
 // ---- small gzip cache for text bodies ----
@@ -251,6 +255,15 @@ async function handleAction(action: string, b: any, req: Request): Promise<Respo
       case "close": return json(req, await closeTerminal(t, (x) => core.call("terminal.kill", { terminal: x })));
       case "space/close": if (!FEATURES.app) return json(req, { error: "needs the Herdr app (herdr-app)" }, 501);
         return json(req, await closeSpace(String(b.id ?? "")));
+      case "bot/read": {
+        if (!FEATURES.botRead) return json(req, { error: "needs herdr-bot" }, 501);
+        const name = String(b.name ?? "");
+        if (!/^[\w.-]{1,60}$/.test(name)) return json(req, { error: "bad bot name" }, 400);
+        const r = Bun.spawnSync([HERDR_BOT, "mark-read", name], { timeout: 15_000 });
+        if (r.exitCode) return json(req, { error: r.stderr.toString().trim() || "herdr-bot failed" }, 502);
+        if (refreshBots()) schedulePush();
+        return json(req, { ok: true });
+      }
       case "space/new": if (!FEATURES.app) return json(req, { error: "needs the Herdr app (herdr-app)" }, 501);
         return json(req, await newSpace(b));
       case "run": {

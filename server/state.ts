@@ -1,5 +1,6 @@
 import type { Core, Terminal } from "./core.ts";
 import { branchOf } from "./app.ts";
+import { bots } from "./bots.ts";
 
 export type SlimTerminal = {
   a: string; name: string | null; title: string; cwd: string; live: boolean;
@@ -36,5 +37,5 @@ export function slimState(core: Core) {
     tabs: (s.tabs ?? []).map((t: any, i: number) => ({ id: t.id, name: t.name || String(i + 1), root: slimNode(t.root ?? { type: "row" }) })),
   }));
   const terminals = [...core.terminals.values()].filter((t) => t.state === "live").map(slimTerminal);
-  return { up: core.up, core: core.hello?.core?.name ?? null, at: Date.now(), spaces, terminals };
+  return { up: core.up, core: core.hello?.core?.name ?? null, at: Date.now(), spaces, terminals, bots: bots() };
 }
