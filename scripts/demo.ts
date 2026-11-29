@@ -85,7 +85,10 @@ Bun.serve({
     if (p === "/api/me") return json({ login: "demo@example.com", device: "phone", core: "devbox", up: true, home: null, links: [], features: { app: true, dictate: true, botRead: true } });
     if (p === "/api/reports") return json(reports);
     if (p === "/api/peek") return json(peek);
-    if (p === "/api/folders") return json([]);
+    if (p === "/api/folders") return json({
+      recent: [{ path: "/home/user/code/shop", name: "shop" }, { path: "/home/user/Work/localexile", name: "localexile" }],
+      projects: [{ path: "/home/user/code/api", name: "api" }, { path: "/home/user/Work/localexile", name: "localexile" }],
+    });
     if (p === "/api/read") return json({ text: TRANSCRIPT.replace(/\x1b\[[0-9;]*m/g, "") });
     if (req.method === "POST") return json({ ok: true });
     if (p.startsWith("/f/")) return new Response("<h1>Sample report</h1>", { headers: { "content-type": "text/html" } });

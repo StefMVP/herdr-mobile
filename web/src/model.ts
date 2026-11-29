@@ -166,3 +166,19 @@ export function linkPattern(me: Me): RegExp {
 export function findTerm(s: State, key: string): T | undefined {
   return s.terminals.find((x) => x.a === key || x.name === key);
 }
+export type FolderList = {
+  recent: { path: string; name: string }[];
+  projects: { path: string; name: string }[];
+};
+
+export function matchFolders(list: FolderList, query: string) {
+  const normalize = (value: string) => value.toLowerCase().replace(/[\s_-]+/g, "");
+  const q = normalize(query);
+  if (!q) return list.recent.length ? list.recent : list.projects;
+  const seen = new Set<string>();
+  return [...list.recent, ...list.projects].filter(({ path, name }) => {
+    if (seen.has(path)) return false;
+    seen.add(path);
+    return normalize(name).includes(q) || (query.includes("/") && normalize(path).includes(q.replace(/^~/, "")));
+  });
+}
