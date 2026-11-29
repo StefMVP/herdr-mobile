@@ -1,6 +1,6 @@
 import "@xterm/xterm/css/xterm.css";
 import "./styles.css";
-import { type State, type T, type Space, type Node, type Kind, inbox, kindOf, counts, spaceTerminals, ago, placeOf, homeLink, findTerm as findTermIn, linkPattern, type Me, rowTitle, terminalsIn, leadOf, type Bot, userSpaces, userTerminals, matchFolders, type FolderList } from "./model.ts";
+import { type State, type T, type Space, type Node, type Kind, inbox, kindOf, counts, activeInSpace, spaceTerminals, ago, placeOf, homeLink, findTerm as findTermIn, linkPattern, type Me, rowTitle, terminalsIn, leadOf, type Bot, userSpaces, userTerminals, matchFolders, type FolderList } from "./model.ts";
 
 // ---------- helpers ----------
 const $ = <E extends Element = HTMLElement>(sel: string, root: ParentNode = document) => root.querySelector(sel) as E | null;
@@ -31,7 +31,6 @@ const I = {
   text: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 6h16M4 12h16M4 18h10"/></svg>',
 };
 /** Like the Herdr desktop sidebar: green with the number of agents at work, gray at 0. */
-const working = (ts: T[]) => ts.filter((t) => kindOf(t) === "working").length;
 const badge = (n: number) => `<span class="wk ${n ? "on" : ""}">${n}</span>`;
 
 async function post(action: string, body: unknown) {
@@ -218,7 +217,7 @@ function recentSpaces(): Space[] {
 function spaceSheet() {
   const { el, close } = sheet(`<h2>Go to a space</h2>${ME.features.app ? `<div class="group"><button class="act" data-x="newspace"><span class="grow" style="color:var(--accent);font-weight:600">+ New space</span></button></div>` : ""}
     <div class="group" style="margin-top:12px">${recentSpaces().map((sp) =>
-    `<button class="act" data-go="${esc(sp.id)}">${badge(working(spaceTerminals(S, sp)))}<span class="grow">${esc(sp.name)}<small>${esc(home(sp.folder))}</small></span><span class="mini" data-new="${esc(sp.id)}">New</span></button>`).join("") || '<div class="empty">No spaces yet.</div>'}</div>`);
+    `<button class="act" data-go="${esc(sp.id)}">${badge(activeInSpace(S, sp.id))}<span class="grow">${esc(sp.name)}<small>${esc(home(sp.folder))}</small></span><span class="mini" data-new="${esc(sp.id)}">New</span></button>`).join("") || '<div class="empty">No spaces yet.</div>'}</div>`);
   el.addEventListener("click", (e) => {
     const t = e.target as HTMLElement;
     if (t.closest('[data-x="newspace"]')) { close(); return newSpaceSheet(); }
@@ -288,7 +287,7 @@ const leadSet = () => new Set(S.spaces.map((sp) => leadOf(S, sp)?.a).filter(Bool
 function rowHtml(t: T, kind: Kind, kids: T[] = [], opt: { lead?: boolean } = {}) {
   const { project, task } = rowTitle(S, t);
   const mark = kind === "needs" ? `<span class="pill">Needs you</span>` : kind === "done" ? `<span class="blue"></span>` : kind === "working" ? I.spin : "";
-  return `<div class="sw" data-a="${esc(t.a)}"><div class="swbg"></div><div class="row ${kind === "idle" ? "read" : ""}">${badge(working([t, ...kids]))}
+  return `<div class="sw" data-a="${esc(t.a)}"><div class="swbg"></div><div class="row ${kind === "idle" ? "read" : ""}">${badge([t, ...kids].reduce((active, agent) => active + (agent.active ?? 0), 0))}
     <div class="rb"><div class="l1"><b>${t.pin ? '<span class="pinmark">●</span>' : ""}${esc(project)}</b>${opt.lead ? '<i class="tag">Lead</i>' : ""}<span>${esc(task)}</span></div>
     <div class="l2">${esc(t.app ?? "shell")} · ${esc(S.core ?? "")}</div></div>
     <div class="end">${mark}<span>${ago(t.changed)}</span></div></div></div>`;
@@ -459,8 +458,9 @@ function viewBots() {
     const html = bots.length ? `<div class="group">${bots.map((b) => {
       const sp = S.spaces.find((s) => s.id === b.space);
       const c = sp ? counts(S, spaceTerminals(S, sp)) : null;
-      const mark = c?.needs ? `<span class="pill">Needs you</span>` : b.unread ? `<span class="blue"></span>` : c?.working ? I.spin : "";
-      return `<button class="row srow ${b.unread ? "" : "read"}" data-bot="${esc(b.name)}">${badge(c?.working ?? 0)}<div class="rb"><div class="l1"><b>${esc(b.name)}</b></div>
+      const active = activeInSpace(S, b.space);
+      const mark = c?.needs ? `<span class="pill">Needs you</span>` : b.unread ? `<span class="blue"></span>` : active ? I.spin : "";
+      return `<button class="row srow ${b.unread ? "" : "read"}" data-bot="${esc(b.name)}">${badge(active)}<div class="rb"><div class="l1"><b>${esc(b.name)}</b></div>
         ${b.summary ? `<div class="recent">${esc(b.summary)}</div>` : ""}<div class="l2">${sp ? "" : "no space · "}${esc(({ notify: "Notified", quiet: "Quiet" } as Record<string, string>)[b.outcome ?? ""] ?? b.outcome ?? "Not run yet")}</div></div>
         <div class="end">${mark}<span>${ago(b.at)}</span></div></button>`;
     }).join("")}</div>` : `<div class="empty">${S.up ? "No bots. herdr-bot makes them." : "Connecting to the server…"}</div>`;
@@ -485,8 +485,9 @@ function viewSpaces() {
     const sps = recentSpaces();
     main.innerHTML = sps.length ? `<div class="label">${esc(S.core ?? "")}</div><div class="group">${sps.map((sp) => {
       const c = counts(S, spaceTerminals(S, sp));
-      const mark = c.needs ? `<span class="pill">${c.needs}</span>` : c.done ? `<span class="blue"></span>` : c.working ? I.spin : "";
-      return `<a class="row" href="/spaces/${esc(sp.id)}">${badge(c.working)}<div class="rb"><div class="l1"><b>${esc(sp.name)}</b><span>${sp.tabs.length} tab${sp.tabs.length === 1 ? "" : "s"}</span></div>
+      const active = activeInSpace(S, sp.id);
+      const mark = c.needs ? `<span class="pill">${c.needs}</span>` : c.done ? `<span class="blue"></span>` : active ? I.spin : "";
+      return `<a class="row" href="/spaces/${esc(sp.id)}">${badge(active)}<div class="rb"><div class="l1"><b>${esc(sp.name)}</b><span>${sp.tabs.length} tab${sp.tabs.length === 1 ? "" : "s"}</span></div>
         <div class="l2">${esc(home(sp.folder))}</div></div><div class="end">${mark}<span class="chev">›</span></div></a>`;
     }).join("")}</div>` : `<div class="empty">${S.up ? "No spaces. Spaces come from the Herdr app." : "Connecting to the server…"}</div>`;
   };

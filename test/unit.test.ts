@@ -5,7 +5,7 @@ import { prepareHtml, renderMarkdownPage } from "../server/render.ts";
 import { resolveUnder, pickMain, titleOf, rootsFromEnv, labelRoots } from "../server/reports.ts";
 import { lastSaid } from "../server/peek.ts";
 import { slimTerminal, subsOf } from "../server/state.ts";
-import { screenForks } from "../server/forks.ts";
+import { observeScreen, screenForks } from "../shared/activity.js";
 import { kindOf, inbox, leadOf, userSpaces, userTerminals, homeLink, linkPattern, findTerm, type State, type T } from "../web/src/model.ts";
 import { mkdtempSync, mkdirSync, writeFileSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -219,4 +219,23 @@ test("forks on a Claude Code screen count even when records drop them", () => {
   expect(subsOf({ address: "t1", records: null }, 3)).toEqual(["working", "working", "working"]);
   expect(subsOf({ address: "t1", records: { a: { state: "working" } } }, 3)).toEqual(["working", "working", "working"]);
   expect(subsOf({ address: "t1", records: { a: { state: "error" } } }, 0)).toEqual(["blocked"]);
+});
+
+test("a Claude main turn counts when the report calls it Codex/done", () => {
+  const screen = [
+    "› Message from another terminal (ctrl+o to expand)",
+    "✶ Ebbing… (20m 9s · ↓ 38.4k tokens)",
+    "  ⎿  Tip: Use /btw to ask a quick side question",
+    "──────────────────────────────────────────────────",
+    "❯ ",
+    "──────────────────────────────────────────────────",
+    "  ⏵⏵ bypass permissions on (shift+tab to cycle) · esc to interrupt",
+  ].join("\n");
+  const observed = observeScreen(screen);
+  const projected = slimTerminal({
+    address: "t9", state: "live", status: { app: "codex", state: "done" },
+    foreground: { name: "claude" }, labels: { "herdr.seen": "1" }, turn: 1,
+  }, observed);
+  expect(projected.app).toBe("claude-code");
+  expect(kindOf(projected)).toBe("working");
 });
