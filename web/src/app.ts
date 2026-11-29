@@ -1,6 +1,6 @@
 import "@xterm/xterm/css/xterm.css";
 import "./styles.css";
-import { type State, type T, type Space, type Node, type Kind, inbox, kindOf, counts, activeInSpace, spaceTerminals, ago, placeOf, homeLink, findTerm as findTermIn, linkPattern, type Me, rowTitle, terminalsIn, leadOf, type Bot, userSpaces, userTerminals, matchFolders, type FolderList } from "./model.ts";
+import { type State, type T, type Space, type Node, type Kind, inbox, kindOf, disconnectedState, counts, activeInSpace, spaceTerminals, ago, placeOf, homeLink, findTerm as findTermIn, linkPattern, type Me, rowTitle, terminalsIn, leadOf, type Bot, userSpaces, userTerminals, matchFolders, type FolderList } from "./model.ts";
 
 // ---------- helpers ----------
 const $ = <E extends Element = HTMLElement>(sel: string, root: ParentNode = document) => root.querySelector(sel) as E | null;
@@ -93,7 +93,7 @@ function connect() {
     (navigator as any).setAppBadge?.(c.needs + c.done + unreadBots().length)?.catch?.(() => {});
     redraw();
   };
-  es.onerror = () => { S = { ...S, up: false }; for (const fn of listeners) fn(); };
+  es.onerror = () => { S = disconnectedState(S); for (const fn of listeners) fn(); };
 }
 const unreadBots = (s = S) => (s.bots ?? []).filter((b) => b.unread);
 function notice(next: State) {

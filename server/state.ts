@@ -2,8 +2,8 @@ import type { Core, Terminal } from "./core.ts";
 import { branchOf } from "./app.ts";
 import { bots } from "./bots.ts";
 import { activityScreens, screenTarget } from "./activity.ts";
-import { countBySpace, effectiveStatus, interactiveApp, workingRecords, workingUnits } from "../shared/activity.js";
-import type { Observation } from "../shared/activity.js";
+import { countBySpace, displayStatus, interactiveApp, threadActivity, workingRecords, workingUnits } from "../shared/activity.js";
+import type { Observation, ThreadPhase } from "../shared/activity.js";
 
 export type SlimTerminal = {
   a: string; name: string | null; title: string; cwd: string; live: boolean;
@@ -11,7 +11,7 @@ export type SlimTerminal = {
   space: string | null; tab: string | null; role: string | null; parent: string | null; lead: boolean; branch: string | null;
   cols: number; rows: number; created: number; changed: number;
   /** Words of its in-process forks and background agents (core `records`), as the desktop tree reads sub-agents. */
-  subs: string[]; active: number;
+  subs: string[]; active: number; phase: ThreadPhase;
 };
 
 /** A sub-agent's word, as the desktop's kidStatus: error needs you; done is news only from its parent. */
@@ -24,23 +24,25 @@ export function subsOf(t: Terminal, onScreen = 0): string[] {
   return more > 0 ? [...subs, ...Array(more).fill("working")] : subs;
 }
 
-export function slimTerminal(t: Terminal, screen: Observation | null = null): SlimTerminal {
+export function slimTerminal(t: Terminal, screen: Observation | null = null, connected = true): SlimTerminal {
+  const live = screenTarget(t).live;
+  const thread = threadActivity({
+    live: connected && live, agent: !!(t.status || interactiveApp(t.foreground?.name)),
+    reported: t.status?.state, records: t.records,
+  }, screen);
   const l = t.labels ?? {};
   const seen = l["herdr.seen"] != null && /^\d+$/.test(l["herdr.seen"]) ? Number(l["herdr.seen"]) : null;
   return {
-    a: t.address, name: t.name ?? null, title: t.title ?? "", cwd: t.cwd ?? "", live: t.state === "live",
-    st: effectiveStatus(null, t.status?.state, screen?.activity ?? "unknown"),
+    a: t.address, name: t.name ?? null, title: t.title ?? "", cwd: t.cwd ?? "", live,
+    st: displayStatus(thread.phase), phase: thread.phase,
     msg: t.status?.msg ?? null,
     app: screen?.app ?? interactiveApp(t.foreground?.name) ?? t.status?.app ?? t.foreground?.name ?? null,
     turn: t.turn ?? 0, seen, pin: !!l["herdr.pinned"],
     space: l["herdr.space"] || null, tab: l["herdr.tab"] || null, role: l["herdr.role"] ?? null, parent: t.parent ?? null,
     lead: l["herdr.role"] === "coordinator" || l["herdr.role"] === "lead" || !!l["herdr.lead.space"], branch: branchOf(t.cwd ?? ""),
     cols: t.cols ?? 80, rows: t.rows ?? 24, created: t.created_ms ?? 0, changed: t.status_ms ?? t.created_ms ?? 0,
-    subs: subsOf(t, screen?.forks ?? 0),
-    active: workingUnits({
-      live: t.state === "live", agent: !!(t.status || screen?.app || interactiveApp(t.foreground?.name)),
-      reported: t.status?.state, records: t.records,
-    }, screen),
+    subs: thread.phase === "unavailable" ? [] : subsOf(t, screen?.forks ?? 0),
+    active: workingUnits(thread),
   };
 }
 
@@ -71,13 +73,13 @@ export function slimState(core: Core) {
   const terminals = [];
   const at = Date.now();
   for (const t of core.terminals.values()) {
-    const terminal = t.state === "live" ? slimTerminal(t, core.up ? activityScreens.get(screenTarget(t), at) : null) : null;
-    if (terminal) terminals.push(core.up ? terminal : { ...terminal, active: 0 });
+    const terminal = t.state === "live" ? slimTerminal(t, core.up ? activityScreens.get(screenTarget(t), at) : null, core.up) : null;
+    if (terminal) terminals.push(terminal);
     const address = localAddress(t.address);
     counts.push({
       address, parent: t.parent ? localAddress(t.parent) : null, paneSpace: paneOwners.get(address),
       labelSpace: t.labels?.["herdr.space"] ?? t.labels?.["herdr.task.space"] ?? t.labels?.["herdr.lead.space"],
-      units: core.up ? terminal?.active ?? 0 : 0,
+      units: terminal?.active ?? 0,
     });
   }
   return { up: core.up, core: name, at, spaces, terminals, bots: bots(),
