@@ -23,4 +23,11 @@ for _ in $(seq 100); do curl -s -o /dev/null "http://127.0.0.1:$port/" && break;
 started=$(systemctl --user show herdr-mobile -p ExecMainStartTimestamp --value)
 [ "$(date -d "$started" +%s)" -ge "$(stat -c %Y web/dist/index.html)" ] || { echo "deploy: the service started before the build" >&2; exit 1; }
 systemctl --user is-active -q herdr-mobile || { echo "deploy: the service is not active" >&2; exit 1; }
+if [ -f "$app_home/mods/t3-tabs/main.js" ]; then
+  tabs_patch="$PWD/scripts/t3-tabs-activity.patch"
+  (
+    cd "$app_home/mods/t3-tabs"
+    git apply --no-index --check --reverse "$tabs_patch" 2>/dev/null || git apply --no-index "$tabs_patch"
+  )
+fi
 echo "deployed $(git log -1 --format='%h %s') ($(grep -o 'app\.[a-z0-9]*\.js' web/dist/index.html), sw $(grep -o 'VERSION = "[^"]*"' web/dist/sw.js))"

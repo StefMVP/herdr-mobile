@@ -1,0 +1,28 @@
+--- a/main.js
++++ b/main.js
+@@ -4,4 +4,5 @@
+ import { namer } from "./name.js";
+ import { ownStatus, subAgents, treeStatus } from "./tree.js";
++import { tabMarks } from "./activity.js";
+
+ // With the inbox showing (t3-inbox), an agent settled there isn't news: its done is left out.
+@@ -65,9 +66,7 @@
+       const program = lead?.program;
+       const name = c.named ? c.name : lead ? title(lead) : "Terminal";
+-      // The tab's most urgent agent, ranked as the app ranks tabs; a done one only while it's still news.
+-      const words = every.filter(a => a.tab === c.id).map(st);
+-      const status = words.includes("blocked") ? "blocked"
+-        : live.some(a => a.tab === c.id && st(a) === "done") ? "done"
+-        : words.includes("working") ? "working" : null;
++      const words = mine.flatMap(p => p.terminal
++        ? [ownStatus(p.status, p.terminal, all), ...under(p.terminal)] : []);
++      const marks = tabMarks(words, live.some(a => a.tab === c.id && a.status === "done"));
+       return h_flex().id(`tab-${c.id}`).h(28).px(8).gap(8).rounded(6).items_center().flex_none().text_size(13)
+         .bg(c.active ? t.selected : t.chrome).text_color(c.active ? t.foreground : t.muted)
+@@ -82,5 +81,5 @@
+         .when(Boolean(program?.icon), el => el.child(program.tint ? svg(program.icon).size(14).text_color(t.muted) : image(program.icon).size(14)))
+         .child(div().max_w(170).truncate().child(c.zoomed ? `${name} Z` : name))
+-        .when(status != null, el => el.child(mark(t, status)))
++        .children(marks.map(status => mark(t, status)))
+         .when(c.active, el => el.child(div().id(`close-${c.id}`).text_color(t.dim).on_mouse_down("left", stop).on_click((_e, cx) => { cx.stop_propagation(); run("tab.close", { id: c.id }); }).child(svg("mods/pane/close.svg").size(12))));
+     };

@@ -108,8 +108,8 @@ export function workingRecords(records) {
 export function threadActivity(terminal, screen) {
   const { live, agent, shown, reported, report, records } = terminal;
   if (!live) return { phase: "unavailable", forks: 0 };
-  if (!agent && !screen?.app) return { phase: "not-agent", forks: 0 };
   const forks = Math.max(workingRecords(records), screen?.forks ?? 0);
+  if (!agent && !screen?.app) return { phase: "not-agent", forks };
   const activity = screen?.activity;
   if (shown === "error" || reported === "error") return { phase: "error", forks };
   if (activity === "blocked") return { phase: "blocked", forks };
@@ -140,6 +140,16 @@ export function displayStatus(phase) {
 /** @param {ThreadActivity} thread */
 export function workingUnits(thread) {
   return Number(displayStatus(thread.phase) === "working") + thread.forks;
+}
+
+/** @param {readonly (string | null)[]} words @param {boolean} unread
+ * @returns {('blocked' | 'working' | 'done')[]} */
+export function tabMarks(words, unread) {
+  /** @type {('blocked' | 'working' | 'done')[]} */
+  const marks = [];
+  if (words.includes("blocked")) marks.push("blocked");
+  if (words.includes("working")) marks.push("working");
+  return marks.length || !unread ? marks : ["done"];
 }
 
 /** @param {string | null | undefined} own @param {readonly string[]} children */

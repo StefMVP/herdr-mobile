@@ -41,7 +41,7 @@ export const treeStatus = threadKind;
 export function forkWords(t) {
   if (!t) return [];
   const state = activity(t, undefined);
-  if (state.phase === "unavailable" || state.phase === "not-agent") return [];
+  if (state.phase === "unavailable") return [];
   const words = Object.values(t.records ?? {}).map(recordStatus);
   const more = state.forks - words.filter(word => word === "working").length;
   return more > 0 ? [...words, ...Array(more).fill("working")] : words;
