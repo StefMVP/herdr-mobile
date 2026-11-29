@@ -3,12 +3,12 @@ export type T = {
   a: string; name: string | null; title: string; cwd: string; live: boolean;
   st: string | null; msg: string | null; app: string | null; turn: number; seen: number | null; pin: boolean;
   space: string | null; tab: string | null; role: string | null; parent: string | null; lead?: boolean; branch?: string | null;
-  cols: number; rows: number; created: number; changed: number; subs?: string[];
+  cols: number; rows: number; created: number; changed: number; subs?: string[]; active?: number;
 };
 export type Node = { d?: "row" | "column"; c?: Node[]; t?: string; w?: number };
 export type Space = { id: string; name: string; folder: string; tabs: { id: string; name: string; root: Node }[] };
 export type Bot = { name: string; space: string; unread: boolean; summary: string; at: number; outcome: string | null };
-export type State = { up: boolean; core: string | null; at: number; spaces: Space[]; terminals: T[]; bots?: Bot[] };
+export type State = { up: boolean; core: string | null; at: number; spaces: Space[]; terminals: T[]; bots?: Bot[]; active?: Record<string, number> };
 export type Kind = "needs" | "done" | "working" | "idle";
 
 /**
@@ -124,6 +124,8 @@ export function rowTitle(s: State, t: T): { project: string; task: string } {
   const msg = (t.msg ?? "").replace(/\*\*|__|`/g, "").split(/(?<=[.!?])\s/)[0];
   return { project, task: tabName || title || (wt > 0 ? parts[wt + 1] ?? "" : "") || msg };
 }
+
+export const activeInSpace = (state: State, id: string) => state.active?.[id] ?? 0;
 
 export function counts(s: State, ts = s.terminals) {
   const c: Record<Kind, number> = { needs: 0, done: 0, working: 0, idle: 0 };

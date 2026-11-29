@@ -3,7 +3,8 @@ import { authConfig, check, sameOriginWrite } from "./auth.ts";
 import { ReportIndex, rootsFromEnv, resolveUnder, type Group } from "./reports.ts";
 import { renderMarkdownPage, prepareHtml } from "./render.ts";
 import { slimState } from "./state.ts";
-import { pollForks } from "./forks.ts";
+import { activityScreens, screenTarget } from "./activity.ts";
+import { SCREEN_INTERVAL } from "../shared/activity.js";
 import { refreshBots } from "./bots.ts";
 import { lastSaid } from "./peek.ts";
 import { closeTerminal, closeSpace, newSpace, folders, dictate, dictationRequest } from "./app.ts";
@@ -46,8 +47,19 @@ function schedulePush() {
     for (const s of subscribers) s(`data: ${stateJson}\n\n`);
   }, 80);
 }
-core.onChange(schedulePush);
-setInterval(() => { pollForks(core).then((c) => c && schedulePush()); }, 3000);
+function pollAgentScreens() {
+  if (!core.up) return;
+  void activityScreens.poll([...core.terminals.values()].map(screenTarget),
+    address => core.call("terminal.read", { terminal: address, lines: 0 }, 5000), schedulePush);
+}
+core.onChange(what => {
+  if (what === "up") {
+    activityScreens.reset();
+    pollAgentScreens();
+  }
+  schedulePush();
+});
+setInterval(pollAgentScreens, SCREEN_INTERVAL);
 refreshBots();
 setInterval(() => { if (refreshBots()) schedulePush(); }, 3000);
 setInterval(() => { for (const s of subscribers) s(`: ping\n\n`); }, 20_000);

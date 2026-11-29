@@ -9,7 +9,7 @@ const min = 60_000;
 
 const t = (a: string, o: Record<string, unknown>) => ({
   a, name: null, title: "", cwd: "/home/user/code", live: true, st: "idle", msg: null, app: "claude-code", turn: 4, seen: 4, pin: false,
-  space: null, tab: null, role: null, parent: null, lead: false, branch: null, cols: 60, rows: 30, created: now - 90 * min, changed: now - 5 * min, ...o,
+  active: Number(o.st === "working"), space: null, tab: null, role: null, parent: null, lead: false, branch: null, cols: 60, rows: 30, created: now - 90 * min, changed: now - 5 * min, ...o,
 });
 const terminals = [
   t("t1", { space: "s1", lead: true, st: "working", msg: "Adding the checkout page tests", cwd: "/home/user/code/shop", branch: "main", changed: now - 20_000 }),
@@ -22,7 +22,7 @@ const terminals = [
 ];
 const tab = (id: string, name: string, ...ts: string[]) => ({ id, name, root: { d: "row", c: ts.map((x) => ({ t: x })) } });
 const state = {
-  up: true, core: "devbox", at: now, terminals,
+  up: true, core: "devbox", at: now, terminals, active: { s1: 2, s2: 0, s3: 0, s4: 0, s5: 0 },
   spaces: [
     { id: "s1", name: "shop", folder: "/home/user/code/shop", tabs: [tab("a", "Checkout tests", "t1"), tab("b", "cart-totals", "t2"), tab("c", "fix-coupon", "t3")] },
     { id: "s2", name: "api", folder: "/home/user/code/api", tabs: [tab("d", "Invoices", "t4")] },
