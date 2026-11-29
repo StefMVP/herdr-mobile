@@ -2,8 +2,8 @@ import type { Core, Terminal } from "./core.ts";
 import { branchOf } from "./app.ts";
 import { bots } from "./bots.ts";
 import { activityScreens, screenTarget } from "./activity.ts";
-import { countBySpace, displayStatus, interactiveApp, threadActivity, workingRecords, workingUnits } from "../shared/activity.js";
-import type { Observation, ThreadPhase } from "../shared/activity.js";
+import { countBySpace, displayStatus, interactiveApp, recordStatus, threadActivity, workingRecords, workingUnits } from "../shared/activity.js";
+import type { AgentReport, Observation, ThreadPhase } from "../shared/activity.js";
 
 export type SlimTerminal = {
   a: string; name: string | null; title: string; cwd: string; live: boolean;
@@ -14,12 +14,9 @@ export type SlimTerminal = {
   subs: string[]; active: number; phase: ThreadPhase;
 };
 
-/** A sub-agent's word, as the desktop's kidStatus: error needs you; done is news only from its parent. */
-export const subWord = (s: unknown) => (s === "error" ? "blocked" : s === "done" ? "idle" : String(s ?? "idle"));
-
 /** Words of records, plus the forks on its screen that records do not list as working. */
 export function subsOf(t: Terminal, onScreen = 0): string[] {
-  const subs = Object.values<{ state?: unknown } | null>(t.records ?? {}).map(r => subWord(r?.state));
+  const subs = Object.values<AgentReport | null>(t.records ?? {}).map(recordStatus);
   const more = onScreen - workingRecords(t.records);
   return more > 0 ? [...subs, ...Array(more).fill("working")] : subs;
 }
@@ -28,7 +25,7 @@ export function slimTerminal(t: Terminal, screen: Observation | null = null, con
   const live = screenTarget(t).live;
   const thread = threadActivity({
     live: connected && live, agent: !!(t.status || interactiveApp(t.foreground?.name)),
-    reported: t.status?.state, records: t.records,
+    reported: t.status?.state, report: t.status, records: t.records,
   }, screen);
   const l = t.labels ?? {};
   const seen = l["herdr.seen"] != null && /^\d+$/.test(l["herdr.seen"]) ? Number(l["herdr.seen"]) : null;
