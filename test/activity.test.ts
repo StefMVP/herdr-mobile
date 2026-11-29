@@ -13,9 +13,9 @@ const agComposer = `⠿  3/3 steps · Generating...\n${rule}\n>\n${rule}`;
 const agWorking = `${agComposer}\nesc to cancel    accept-edits · Gemini 4 Neon · medium`;
 const agIdle = `${agComposer}\n? for shortcuts    accept-edits · Gemini 4 Neon · medium`;
 
-test("all 7,776 combinations of status, screen, eligibility and fork counts match the activity contract", () => {
+test("all combinations of status, screen, eligibility and fork counts match the activity contract", () => {
   const words = [null, "idle", "done", "working", "blocked", "error"];
-  const activities: Observation["activity"][] = ["unknown", "working", "working-composer", "waiting", "waiting-composer", "blocked"];
+  const activities: Observation["activity"][] = ["unknown", "working", "working-composer", "waiting", "waiting-composer", "blocked", "background-only"];
   let checked = 0;
   for (const shown of words) for (const reported of words) for (const activity of activities) {
     const pair = [shown, reported];
@@ -26,6 +26,7 @@ test("all 7,776 combinations of status, screen, eligibility and fork counts matc
       waiting: !pair.includes("blocked"),
       "waiting-composer": true,
       blocked: false,
+      "background-only": false,
     }[activity];
     for (const live of [true, false]) for (const agent of [true, false]) {
       for (const recordsCount of [0, 1, 2]) for (const forks of [0, 1, 2]) {
@@ -40,7 +41,7 @@ test("all 7,776 combinations of status, screen, eligibility and fork counts matc
     }
     expect(displayStatus(threadActivity({ live: true, agent: true, shown, reported }, { activity, app: null, forks: 0 }).phase) === "working").toBe(expectedMain);
   }
-  expect(checked).toBe(7776);
+  expect(checked).toBe(9072);
 });
 
 test("poll drops clean, expired, replaced and reset screens and keeps other terminals live", async () => {
@@ -171,6 +172,25 @@ test("an Antigravity turn and Claude Code workers each count in the same space",
   } finally {
     activityScreens.reset();
   }
+});
+
+test("the live Obsidian footer counts Antigravity tasks while its composer accepts input", () => {
+  const footer = " · 1 task(s) · /tasks";
+  const screen = observeScreen(`${agIdle}${footer}`);
+  const terminal = { address: "t5c7", state: "live", pid: 10, foreground: { name: "antigravity" } };
+  for (const state of ["done", "working"]) {
+    const report = { app: "claude-code", state };
+    const desktop = desktopThread({ ...terminal, status: state, report }, state, screen);
+    expect(desktop.forks).toBe(1);
+    expect(workingUnits(desktop)).toBe(1);
+    const mobile = slimTerminal({ ...terminal, status: report }, screen);
+    expect(mobile).toMatchObject({ app: "antigravity", active: 1, subs: ["working"] });
+    expect(tabMarks([displayStatus(desktop.phase), ...mobile.subs], state === "done")).toEqual(["working"]);
+  }
+  const busyWithTasks = observeScreen(`${agWorking} · 2 tasks`);
+  expect(workingUnits(desktopThread(terminal, null, busyWithTasks))).toBe(3);
+  expect(observeScreen(`${agIdle}${footer}\n${agIdle}`).forks).toBe(0);
+  expect(observeScreen(`? for shortcuts    accept-edits · Gemini 4 Neon · medium${footer}`).forks).toBe(0);
 });
 
 test("a worker's own report counts even before the parent reports an agent", () => {

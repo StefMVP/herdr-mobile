@@ -3,7 +3,7 @@
 export const SCREEN_INTERVAL = 3000;
 export const SCREEN_MAX_AGE = 2 * SCREEN_INTERVAL;
 
-/** @typedef {'unknown' | 'working' | 'working-composer' | 'waiting' | 'waiting-composer' | 'blocked'} ScreenActivity */
+/** @typedef {'unknown' | 'working' | 'working-composer' | 'waiting' | 'waiting-composer' | 'blocked' | 'background-only'} ScreenActivity */
 /** @typedef {'antigravity' | 'claude-code' | 'codex'} InteractiveApp */
 /** @typedef {{ activity: ScreenActivity, app: InteractiveApp | null, forks: number }} Observation */
 /** @typedef {{ address: string, live: boolean, revision: string, watch: boolean }} ScreenTarget */
@@ -39,24 +39,32 @@ function claudeWorking(lines) {
     /^\s*[*·✢✳✶✻✽]\s+Waiting for [1-9]\d* background agents? to finish\s*$/u.test(line));
 }
 
+/** @param {string[]} lines @param {string} controls @returns {Observation | null} */
+function antigravityActivity(lines, controls) {
+  const working = /^esc to cancel(?:\s{2,}.*)?$/iu.test(controls);
+  const forks = Number(/·\s*([1-9]\d{0,2})\s+task(?:s|\(s\))?(?=\s*(?:·|$))/iu.exec(controls)?.[1] ?? 0);
+  if (!working && !(forks && /^\? for shortcuts(?:\s{2,}.*)?$/iu.test(controls))) return null;
+  if (!composerRule.test(lines.at(-2) ?? "") || !lines.slice(0, -2).some((line, i) =>
+    /^\s*>(?:\s|$)/u.test(line) && composerRule.test(lines[i - 1] ?? ""))) return null;
+  return { activity: working ? "working-composer" : "background-only", app: "antigravity", forks };
+}
+
 /** @param {string} text @returns {Observation} */
 export function observeScreen(text) {
-  const forks = screenForks(text);
   const lines = text.trimEnd().split("\n").slice(-12).filter(line => line.trim());
   const choice = lines.findLastIndex(line => /^\s*[›❯](?:\s|$)/u.test(line));
   const hasOptions = /^\s*[›❯]\s+\d+[.)]/u.test(lines[choice] ?? "") &&
     lines.slice(choice + 1).some(line => /^\s+\d+[.)]\s+/u.test(line));
   const controls = lines.at(-1)?.trim() ?? "";
+  const antigravity = antigravityActivity(lines, controls);
+  const forks = antigravity?.forks ?? screenForks(text);
   const cancel = /(?:^|[·,]\s*|\bor )esc to cancel(?:\s|[·)]|$)/iu.test(controls);
   const approval = /enter to (?:confirm|select)|waiting for permission|requests your input|do you want to proceed\?/iu;
   const submit = /^enter to submit (?:answer|all)(?:\s|$)/iu.test(controls);
   if (hasOptions || submit || (cancel && lines.some(line => approval.test(line)))) {
-    return { activity: "blocked", app: null, forks };
+    return { activity: "blocked", app: antigravity?.app ?? null, forks };
   }
-  if (/^esc to cancel(?:\s{2,}.*)?$/iu.test(controls) && composerRule.test(lines.at(-2) ?? "") &&
-      lines.slice(0, -2).some((line, i) => /^\s*>(?:\s|$)/u.test(line) && composerRule.test(lines[i - 1] ?? ""))) {
-    return { activity: "working-composer", app: "antigravity", forks };
-  }
+  if (antigravity) return antigravity;
   if (claudeWorking(lines)) return { activity: "working-composer", app: "claude-code", forks };
 
   if (choice > 0 && /^\s*›(?:\s|$)/u.test(lines[choice])) {
@@ -118,8 +126,9 @@ export function threadActivity(terminal, screen) {
   const reportedBlock = shown === "blocked" || reported === "blocked";
   if (reportedBlock && !needsScreenConfirmation(report)) return { phase: "blocked", forks };
   if (activity === "waiting") return { phase: "waiting", forks };
-  if (activity === "working" || shown === "working" || reported === "working") return { phase: "working", forks };
   const status = shown === "blocked" ? reported : shown ?? reported;
+  if (activity === "background-only") return { phase: status === "done" ? "done" : "idle", forks };
+  if (activity === "working" || shown === "working" || reported === "working") return { phase: "working", forks };
   return { phase: status === "done" ? "done" : status === "idle" || reportedBlock ? "idle" : "unknown", forks };
 }
 
