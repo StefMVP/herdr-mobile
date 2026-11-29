@@ -4,13 +4,16 @@ export const SCREEN_INTERVAL = 3000;
 export const SCREEN_MAX_AGE = 2 * SCREEN_INTERVAL;
 
 /** @typedef {'unknown' | 'working' | 'working-composer' | 'waiting' | 'waiting-composer' | 'blocked'} ScreenActivity */
-/** @typedef {{ activity: ScreenActivity, app: 'claude-code' | 'codex' | null, forks: number }} Observation */
+/** @typedef {'antigravity' | 'claude-code' | 'codex'} InteractiveApp */
+/** @typedef {{ activity: ScreenActivity, app: InteractiveApp | null, forks: number }} Observation */
 /** @typedef {{ address: string, live: boolean, revision: string, watch: boolean }} ScreenTarget */
 /** @typedef {{ revision: string, started: number, observation: Observation }} Sample */
 /** @typedef {'unavailable' | 'not-agent' | 'unknown' | 'idle' | 'done' | 'working' | 'waiting' | 'blocked' | 'error'} ThreadPhase */
 /** @typedef {{ phase: ThreadPhase, forks: number }} ThreadActivity */
 /** @typedef {{ app?: unknown, kind?: unknown, msg?: unknown, state?: unknown }} AgentReport */
 /** @typedef {{ live: boolean, agent: boolean, shown?: string | null, reported?: string | null, report?: AgentReport | null, records?: Record<string, AgentReport | null> | null }} ThreadInput */
+
+const composerRule = /^\s*─{8,}\s*$/u;
 
 /** @param {string} text */
 export function screenForks(text) {
@@ -28,9 +31,8 @@ export function screenForks(text) {
 /** @param {string[]} lines */
 function claudeWorking(lines) {
   const close = lines.length - 2;
-  const rule = /^\s*─{8,}\s*$/u;
-  if (!rule.test(lines[close] ?? "") || !/^\s*⏵[⏵⏸]?.*\besc to interrupt(?:\s|[·)]|$)/iu.test(lines.at(-1) ?? "")) return false;
-  const open = lines.slice(0, close).findLastIndex(line => rule.test(line));
+  if (!composerRule.test(lines[close] ?? "") || !/^\s*⏵[⏵⏸]?.*\besc to interrupt(?:\s|[·)]|$)/iu.test(lines.at(-1) ?? "")) return false;
+  const open = lines.slice(0, close).findLastIndex(line => composerRule.test(line));
   if (open === -1 || !/^\s*❯(?:\s|$)/u.test(lines[open + 1])) return false;
   return lines.slice(Math.max(0, open - 6), open).some(line =>
     /^\s*[*·✢✳✶✻✽]\s+\S.*…(?:\s+\(\d+[smh](?:\s|[·)])|\s*$)/u.test(line) ||
@@ -51,6 +53,10 @@ export function observeScreen(text) {
   if (hasOptions || submit || (cancel && lines.some(line => approval.test(line)))) {
     return { activity: "blocked", app: null, forks };
   }
+  if (/^esc to cancel(?:\s{2,}.*)?$/iu.test(controls) && composerRule.test(lines.at(-2) ?? "") &&
+      lines.slice(0, -2).some((line, i) => /^\s*>(?:\s|$)/u.test(line) && composerRule.test(lines[i - 1] ?? ""))) {
+    return { activity: "working-composer", app: "antigravity", forks };
+  }
   if (claudeWorking(lines)) return { activity: "working-composer", app: "claude-code", forks };
 
   if (choice > 0 && /^\s*›(?:\s|$)/u.test(lines[choice])) {
@@ -67,9 +73,10 @@ export function observeScreen(text) {
   return { activity: "unknown", app: forks ? "claude-code" : null, forks };
 }
 
-/** @param {unknown} app */
+/** @param {unknown} app @returns {InteractiveApp | null} */
 export function interactiveApp(app) {
   if (app === "claude" || app === "claude-code") return "claude-code";
+  if (app === "ag" || app === "agy" || app === "antigravity" || app === "antigravity-cli") return "antigravity";
   return app === "codex" ? "codex" : null;
 }
 
@@ -77,9 +84,9 @@ export function interactiveApp(app) {
  * @param {AgentReport | null | undefined} report */
 export function needsScreenConfirmation(report) {
   if (!report) return false;
-  if (interactiveApp(report.app)) return report.kind === "permission" || report.kind === "question";
-  return (report.app === "antigravity" || report.app === "antigravity-cli" || report.app === "agy") &&
-    typeof report.msg === "string" && /^approve plan\??$/iu.test(report.msg.trim());
+  const app = interactiveApp(report.app);
+  if (app === "antigravity") return typeof report.msg === "string" && /^approve plan\??$/iu.test(report.msg.trim());
+  return app !== null && (report.kind === "permission" || report.kind === "question");
 }
 
 /** A fork has no separate screen. Its transient approval reports cannot confirm a blocker.
