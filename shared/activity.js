@@ -9,7 +9,8 @@ export const SCREEN_MAX_AGE = 2 * SCREEN_INTERVAL;
 /** @typedef {{ revision: string, started: number, observation: Observation }} Sample */
 /** @typedef {'unavailable' | 'not-agent' | 'unknown' | 'idle' | 'done' | 'working' | 'waiting' | 'blocked' | 'error'} ThreadPhase */
 /** @typedef {{ phase: ThreadPhase, forks: number }} ThreadActivity */
-/** @typedef {{ live: boolean, agent: boolean, shown?: string | null, reported?: string | null, records?: Record<string, { state?: unknown } | null> | null }} ThreadInput */
+/** @typedef {{ app?: unknown, kind?: unknown, msg?: unknown, state?: unknown }} AgentReport */
+/** @typedef {{ live: boolean, agent: boolean, shown?: string | null, reported?: string | null, report?: AgentReport | null, records?: Record<string, AgentReport | null> | null }} ThreadInput */
 
 /** @param {string} text */
 export function screenForks(text) {
@@ -44,9 +45,10 @@ export function observeScreen(text) {
   const hasOptions = /^\s*[›❯]\s+\d+[.)]/u.test(lines[choice] ?? "") &&
     lines.slice(choice + 1).some(line => /^\s+\d+[.)]\s+/u.test(line));
   const controls = lines.at(-1)?.trim() ?? "";
-  const cancel = /(?:^|[·,]\s*)esc to cancel(?:\s|[·)]|$)/iu.test(controls);
-  const approval = /enter to (?:confirm|select)|waiting for permission|requests your input/iu;
-  if (hasOptions || (cancel && lines.some(line => approval.test(line)))) {
+  const cancel = /(?:^|[·,]\s*|\bor )esc to cancel(?:\s|[·)]|$)/iu.test(controls);
+  const approval = /enter to (?:confirm|select)|waiting for permission|requests your input|do you want to proceed\?/iu;
+  const submit = /^enter to submit (?:answer|all)(?:\s|$)/iu.test(controls);
+  if (hasOptions || submit || (cancel && lines.some(line => approval.test(line)))) {
     return { activity: "blocked", app: null, forks };
   }
   if (claudeWorking(lines)) return { activity: "working-composer", app: "claude-code", forks };
@@ -71,6 +73,24 @@ export function interactiveApp(app) {
   return app === "codex" ? "codex" : null;
 }
 
+/** Permission hooks can fire before auto-approval. AG can report a plan when its input is available.
+ * @param {AgentReport | null | undefined} report */
+export function needsScreenConfirmation(report) {
+  if (!report) return false;
+  if (interactiveApp(report.app)) return report.kind === "permission" || report.kind === "question";
+  return (report.app === "antigravity" || report.app === "antigravity-cli" || report.app === "agy") &&
+    typeof report.msg === "string" && /^approve plan\??$/iu.test(report.msg.trim());
+}
+
+/** A fork has no separate screen. Its transient approval reports cannot confirm a blocker.
+ * @param {AgentReport | null} record */
+export function recordStatus(record) {
+  const state = record?.state;
+  if (state === "error") return "blocked";
+  if (state === "blocked" && needsScreenConfirmation(record)) return "idle";
+  return state === "working" || state === "blocked" ? state : "idle";
+}
+
 /** @param {Record<string, { state?: unknown } | null> | null | undefined} records */
 export function workingRecords(records) {
   return Object.values(records ?? {}).filter(record => record?.state === "working").length;
@@ -79,7 +99,7 @@ export function workingRecords(records) {
 /** The shown word tracks read state. The report and screen also track the running turn.
  * @param {ThreadInput} terminal @param {Observation | null} screen @returns {ThreadActivity} */
 export function threadActivity(terminal, screen) {
-  const { live, agent, shown, reported, records } = terminal;
+  const { live, agent, shown, reported, report, records } = terminal;
   if (!live) return { phase: "unavailable", forks: 0 };
   if (!agent && !screen?.app) return { phase: "not-agent", forks: 0 };
   const forks = Math.max(workingRecords(records), screen?.forks ?? 0);
@@ -88,11 +108,12 @@ export function threadActivity(terminal, screen) {
   if (activity === "blocked") return { phase: "blocked", forks };
   if (activity === "waiting-composer") return { phase: "waiting", forks };
   if (activity === "working-composer") return { phase: "working", forks };
-  if (shown === "blocked" || reported === "blocked") return { phase: "blocked", forks };
+  const reportedBlock = shown === "blocked" || reported === "blocked";
+  if (reportedBlock && !needsScreenConfirmation(report)) return { phase: "blocked", forks };
   if (activity === "waiting") return { phase: "waiting", forks };
   if (activity === "working" || shown === "working" || reported === "working") return { phase: "working", forks };
-  const status = shown ?? reported;
-  return { phase: status === "idle" || status === "done" ? status : "unknown", forks };
+  const status = shown === "blocked" ? reported : shown ?? reported;
+  return { phase: status === "done" ? "done" : status === "idle" || reportedBlock ? "idle" : "unknown", forks };
 }
 
 /** @param {ThreadPhase} phase */

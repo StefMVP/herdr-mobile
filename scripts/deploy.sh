@@ -1,11 +1,20 @@
 #!/usr/bin/env bash
-# Build, restart the herdr-mobile user service, and check that it serves the new build.
+# Build, sync the desktop activity modules, restart Mobile, and check the served build.
 # Run after every merge to main. Phones get the build on their next refresh.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 git fetch -q origin main
 [ "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)" ] || { echo "deploy: HEAD is not origin/main. Run: git checkout main && git pull" >&2; exit 1; }
 bun run build >/dev/null
+app_home=${HERDR_APP_HOME:-${XDG_CONFIG_HOME:-$HOME/.config}/herdr-app}
+for mod in spaces-working t3-tabs t3-pane t3-inbox t3-agents agents-collapsible; do
+  dir="$app_home/mods/$mod"
+  [ -f "$dir/main.js" ] || continue
+  for file in activity.js desktop-activity.js tree.js; do
+    if [ "$file" = tree.js ] && [ ! -f "$dir/$file" ]; then continue; fi
+    cmp -s "shared/$file" "$dir/$file" || install -m 0644 "shared/$file" "$dir/$file"
+  done
+done
 systemctl --user restart herdr-mobile
 port=$(systemctl --user show herdr-mobile -p Environment --value | grep -o 'HM_PORT=[0-9]*' | cut -d= -f2 || true)
 port=${port:-$(grep -o '^HM_PORT=[0-9]*' ~/.config/herdr-mobile/env 2>/dev/null | cut -d= -f2 || true)}

@@ -1,9 +1,10 @@
 import { expect, test } from "bun:test";
 import { ActivityScreens, SCREEN_MAX_AGE, displayStatus, observeScreen, threadActivity, workingUnits, type Observation } from "../shared/activity.js";
+import { desktopThread, screenTarget as desktopTarget } from "../shared/desktop-activity.js";
 import { activityScreens, screenTarget } from "../server/activity.ts";
 import { Core, applyEvent } from "../server/core.ts";
 import { disconnectedState, kindOf } from "../web/src/model.ts";
-import { slimState } from "../server/state.ts";
+import { slimState, slimTerminal } from "../server/state.ts";
 
 const working = "• Working (27s • esc to interrupt)\n\n› Ask Codex to do anything";
 const read = (text: string) => ({ how: "screen", complete: true, text });
@@ -157,4 +158,44 @@ test("A thread keeps its background wait visible as working on mobile", async ()
   } finally {
     activityScreens.reset();
   }
+});
+
+
+test("an artifact review and auto-resolved hooks do not mark a terminal as needing input", () => {
+  const terminal = { address: "t1", state: "live", pid: 10 };
+  const artifact = { app: "antigravity", state: "blocked", kind: "permission", msg: "Approve plan" };
+  const review = observeScreen("The report is ready.\n1 artifact · /artifact to review\n────────────────────\n>");
+  expect(kindOf(slimTerminal({ ...terminal, status: artifact }, review))).toBe("idle");
+  expect(desktopThread({ ...terminal, status: "blocked", report: artifact }, "blocked", review).phase).toBe("idle");
+
+  for (const app of ["codex", "claude-code"]) {
+    for (const kind of ["permission", "question"]) {
+      const status = { app, state: "blocked", kind };
+      const desktop = { ...terminal, status: "blocked", report: status };
+      expect(kindOf(slimTerminal({ ...terminal, status }))).toBe("idle");
+      expect(kindOf(slimTerminal({ ...terminal, status }, observeScreen(working)))).toBe("working");
+      expect(desktopThread(desktop, "blocked", null).phase).toBe("idle");
+      expect(desktopThread(desktop, "blocked", observeScreen(working)).phase).toBe("working");
+    }
+  }
+  const parent = { ...terminal, status: { app: "codex", state: "idle" }, records: { a: artifact } };
+  expect(kindOf(slimTerminal(parent))).toBe("idle");
+});
+
+test("an active prompt, sign-in requirement, or exhausted quota still needs input", () => {
+  const terminal = { address: "t1", state: "live", pid: 10 };
+  const question = observeScreen("Which option should I use?\nEnter to submit answer");
+  expect(kindOf(slimTerminal({ ...terminal, status: { app: "codex", state: "blocked", kind: "question" } }, question))).toBe("needs");
+  const approval = observeScreen("Allow command?\nPress enter to confirm or esc to cancel");
+  expect(kindOf(slimTerminal({ ...terminal, status: { app: "codex", state: "blocked", kind: "permission" } }, approval))).toBe("needs");
+
+  const artifact = { ...terminal, status: { app: "antigravity", state: "blocked", kind: "permission", msg: "Approve plan" } };
+  const desktop = { ...terminal, status: "blocked", report: artifact.status };
+  expect(screenTarget(artifact).watch).toBe(true);
+  expect(desktopTarget(desktop).watch).toBe(true);
+  const plan = observeScreen("Approve plan?\n› 1. Approve\n  2. Reject");
+  expect(kindOf(slimTerminal(artifact, plan))).toBe("needs");
+  expect(desktopThread(desktop, "blocked", plan).phase).toBe("blocked");
+  expect(kindOf(slimTerminal({ ...terminal, status: { app: "codex", state: "blocked", kind: "auth" } }))).toBe("needs");
+  expect(kindOf(slimTerminal({ ...terminal, status: { app: "codex", state: "error", msg: "Usage limit reached" } }))).toBe("needs");
 });
