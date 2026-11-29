@@ -3,10 +3,13 @@
 export const SCREEN_INTERVAL = 3000;
 export const SCREEN_MAX_AGE = 2 * SCREEN_INTERVAL;
 
-/** @typedef {'unknown' | 'working' | 'working-composer' | 'blocked'} ScreenActivity */
+/** @typedef {'unknown' | 'working' | 'working-composer' | 'waiting' | 'waiting-composer' | 'blocked'} ScreenActivity */
 /** @typedef {{ activity: ScreenActivity, app: 'claude-code' | 'codex' | null, forks: number }} Observation */
 /** @typedef {{ address: string, live: boolean, revision: string, watch: boolean }} ScreenTarget */
 /** @typedef {{ revision: string, started: number, observation: Observation }} Sample */
+/** @typedef {'unavailable' | 'not-agent' | 'unknown' | 'idle' | 'done' | 'working' | 'waiting' | 'blocked' | 'error'} ThreadPhase */
+/** @typedef {{ phase: ThreadPhase, forks: number }} ThreadActivity */
+/** @typedef {{ live: boolean, agent: boolean, shown?: string | null, reported?: string | null, records?: Record<string, { state?: unknown } | null> | null }} ThreadInput */
 
 /** @param {string} text */
 export function screenForks(text) {
@@ -50,10 +53,13 @@ export function observeScreen(text) {
 
   if (choice > 0 && /^\s*›(?:\s|$)/u.test(lines[choice])) {
     const above = lines.slice(Math.max(0, choice - 3), choice);
-    const footer = /^\s*•\s+(?:Working|Waiting for background terminals?) \((?:\d+h\s+)?(?:\d+m\s+)?\d+s\s+•\s+esc to interrupt\)(?:\s+·|\s*$)/u;
-    if (above.some(line => footer.test(line)) && !above.some(line => /^\s*[›❯](?:\s|$)/u.test(line))) {
+    const footer = /^\s*•\s+(Working|Waiting for background terminals?) \((?:\d+h\s+)?(?:\d+m\s+)?\d+s\s+•\s+esc to interrupt\)(?:\s+·|\s*$)/u;
+    const work = above.map(line => footer.exec(line)).find(Boolean);
+    if (work && !above.some(line => /^\s*[›❯](?:\s|$)/u.test(line))) {
       const composer = /^\s*›\s+Ask Codex to do anything\s*$/u.test(lines[choice]);
-      return { activity: composer ? "working-composer" : "working", app: "codex", forks };
+      const waiting = work[1] !== "Working";
+      return { activity: waiting ? (composer ? "waiting-composer" : "waiting") :
+        (composer ? "working-composer" : "working"), app: "codex", forks };
     }
   }
   return { activity: "unknown", app: forks ? "claude-code" : null, forks };
@@ -65,27 +71,61 @@ export function interactiveApp(app) {
   return app === "codex" ? "codex" : null;
 }
 
-/** @param {string | null | undefined} shown @param {string | null | undefined} reported @param {ScreenActivity} activity */
-export function effectiveStatus(shown, reported, activity) {
-  if (shown === "error" || reported === "error") return "error";
-  if (activity === "blocked") return "blocked";
-  if (activity === "working-composer") return "working";
-  if (shown === "blocked" || reported === "blocked") return "blocked";
-  if (activity === "working") return "working";
-  return shown ?? reported ?? null;
-}
-
 /** @param {Record<string, { state?: unknown } | null> | null | undefined} records */
 export function workingRecords(records) {
   return Object.values(records ?? {}).filter(record => record?.state === "working").length;
 }
 
-/** @param {{ live: boolean, agent: boolean, shown?: string | null, reported?: string | null, records?: Record<string, { state?: unknown } | null> | null }} terminal
- * @param {Observation | null} observation */
-export function workingUnits(terminal, observation) {
-  if (!terminal.live || !terminal.agent) return 0;
-  const status = effectiveStatus(terminal.shown, terminal.reported, observation?.activity ?? "unknown");
-  return Number(status === "working") + Math.max(workingRecords(terminal.records), observation?.forks ?? 0);
+/** The shown word tracks read state. The report and screen also track the running turn.
+ * @param {ThreadInput} terminal @param {Observation | null} screen @returns {ThreadActivity} */
+export function threadActivity(terminal, screen) {
+  const { live, agent, shown, reported, records } = terminal;
+  if (!live) return { phase: "unavailable", forks: 0 };
+  if (!agent && !screen?.app) return { phase: "not-agent", forks: 0 };
+  const forks = Math.max(workingRecords(records), screen?.forks ?? 0);
+  const activity = screen?.activity;
+  if (shown === "error" || reported === "error") return { phase: "error", forks };
+  if (activity === "blocked") return { phase: "blocked", forks };
+  if (activity === "waiting-composer") return { phase: "waiting", forks };
+  if (activity === "working-composer") return { phase: "working", forks };
+  if (shown === "blocked" || reported === "blocked") return { phase: "blocked", forks };
+  if (activity === "waiting") return { phase: "waiting", forks };
+  if (activity === "working" || shown === "working" || reported === "working") return { phase: "working", forks };
+  const status = shown ?? reported;
+  return { phase: status === "idle" || status === "done" ? status : "unknown", forks };
+}
+
+/** @param {ThreadPhase} phase */
+export function displayStatus(phase) {
+  switch (phase) {
+    case "waiting": return "working";
+    case "working": case "blocked": case "error": case "done": case "idle": return phase;
+    case "unavailable": case "not-agent": case "unknown": return null;
+    default: {
+      /** @type {never} */
+      const unhandled = phase;
+      return unhandled;
+    }
+  }
+}
+
+/** @param {ThreadActivity} thread */
+export function workingUnits(thread) {
+  return Number(displayStatus(thread.phase) === "working") + thread.forks;
+}
+
+/** @param {string | null | undefined} own @param {readonly string[]} children */
+export function threadKind(own, children) {
+  if (own == null) return null;
+  if (own === "error" || own === "blocked" || children.includes("blocked")) return "blocked";
+  if (own === "done") return "done";
+  return own === "working" || children.includes("working") ? "working" : "idle";
+}
+
+/** @param {ScreenTarget | undefined} target @param {Sample | undefined} sample @param {number} now */
+export function currentSample(target, sample, now) {
+  return target?.live && target.watch && sample && sample.revision === target.revision &&
+    sample.started <= now && now - sample.started < SCREEN_MAX_AGE ? sample : null;
 }
 
 /** @param {unknown} value @returns {Observation | null} */
@@ -103,10 +143,12 @@ export class ActivityScreens {
 
   /** @param {ScreenTarget | undefined} target @param {number} [now] @returns {Observation | null} */
   get(target, now = Date.now()) {
-    if (!target?.live || !target.watch) return null;
-    const sample = this.samples.get(target.address);
-    return sample && sample.revision === target.revision && sample.started <= now &&
-      now - sample.started < SCREEN_MAX_AGE ? sample.observation : null;
+    return this.sample(target, now)?.observation ?? null;
+  }
+
+  /** @param {ScreenTarget | undefined} target @param {number} [now] */
+  sample(target, now = Date.now()) {
+    return currentSample(target, target && this.samples.get(target.address), now);
   }
 
   reset() {

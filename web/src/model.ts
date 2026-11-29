@@ -1,9 +1,10 @@
 // Pure view-model helpers (unit-tested).
+import { threadKind, type ThreadPhase } from "../../shared/activity.js";
 export type T = {
   a: string; name: string | null; title: string; cwd: string; live: boolean;
   st: string | null; msg: string | null; app: string | null; turn: number; seen: number | null; pin: boolean;
   space: string | null; tab: string | null; role: string | null; parent: string | null; lead?: boolean; branch?: string | null;
-  cols: number; rows: number; created: number; changed: number; subs?: string[]; active?: number;
+  cols: number; rows: number; created: number; changed: number; subs?: string[]; active?: number; phase?: ThreadPhase;
 };
 export type Node = { d?: "row" | "column"; c?: Node[]; t?: string; w?: number };
 export type Space = { id: string; name: string; folder: string; tabs: { id: string; name: string; root: Node }[] };
@@ -16,12 +17,17 @@ export type Kind = "needs" | "done" | "working" | "idle";
  * blocked anywhere needs you; then its own unread reply; then working, its own or a sub's.
  */
 export function kindOf(t: T): Kind {
-  const subs = t.subs ?? [];
-  if (t.st === "blocked" || t.st === "error" || subs.includes("blocked")) return "needs";
-  if (t.st === "working") return "working";
   const done = t.seen == null ? t.st === "done" : t.turn > t.seen;
-  if (done) return "done";
-  return subs.includes("working") ? "working" : "idle";
+  const own = t.st === "idle" || t.st === "done" ? (done ? "done" : "idle") : t.st;
+  const kind = threadKind(own, t.subs ?? []);
+  return kind === "blocked" ? "needs" : kind ?? "idle";
+}
+
+export function disconnectedState(state: State): State {
+  const terminals = state.terminals.map(t => ({
+    ...t, st: null, active: 0, subs: [], phase: "unavailable" as const,
+  }));
+  return { ...state, up: false, active: {}, terminals };
 }
 
 export function isAgent(t: T) { return t.st != null; }

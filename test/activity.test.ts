@@ -1,22 +1,25 @@
 import { expect, test } from "bun:test";
-import { ActivityScreens, SCREEN_MAX_AGE, effectiveStatus, observeScreen, workingUnits, type Observation } from "../shared/activity.js";
+import { ActivityScreens, SCREEN_MAX_AGE, displayStatus, observeScreen, threadActivity, workingUnits, type Observation } from "../shared/activity.js";
 import { activityScreens, screenTarget } from "../server/activity.ts";
-import { Core } from "../server/core.ts";
+import { Core, applyEvent } from "../server/core.ts";
+import { disconnectedState, kindOf } from "../web/src/model.ts";
 import { slimState } from "../server/state.ts";
 
 const working = "• Working (27s • esc to interrupt)\n\n› Ask Codex to do anything";
 const read = (text: string) => ({ how: "screen", complete: true, text });
 
-test("all 5,184 combinations of status, screen, eligibility and fork counts match the activity contract", () => {
+test("all 7,776 combinations of status, screen, eligibility and fork counts match the activity contract", () => {
   const words = [null, "idle", "done", "working", "blocked", "error"];
-  const activities: Observation["activity"][] = ["unknown", "working", "working-composer", "blocked"];
+  const activities: Observation["activity"][] = ["unknown", "working", "working-composer", "waiting", "waiting-composer", "blocked"];
   let checked = 0;
   for (const shown of words) for (const reported of words) for (const activity of activities) {
     const pair = [shown, reported];
     const expectedMain = !pair.includes("error") && {
-      unknown: !pair.includes("blocked") && (shown ?? reported) === "working",
+      unknown: !pair.includes("blocked") && pair.includes("working"),
       working: !pair.includes("blocked"),
       "working-composer": true,
+      waiting: !pair.includes("blocked"),
+      "waiting-composer": true,
       blocked: false,
     }[activity];
     for (const live of [true, false]) for (const agent of [true, false]) {
@@ -26,13 +29,13 @@ test("all 5,184 combinations of status, screen, eligibility and fork counts matc
           ["A", { state: "done" }], ["B", { state: "error" }], ["C", { state: "blocked" }],
         ]);
         const expected = live && agent ? Number(expectedMain) + Math.max(recordsCount, forks) : 0;
-        expect(workingUnits({ live, agent, shown, reported, records }, { activity, app: null, forks })).toBe(expected);
+        expect(workingUnits(threadActivity({ live, agent, shown, reported, records }, { activity, app: null, forks }))).toBe(expected);
         checked++;
       }
     }
-    expect(effectiveStatus(shown, reported, activity) === "working").toBe(expectedMain);
+    expect(displayStatus(threadActivity({ live: true, agent: true, shown, reported }, { activity, app: null, forks: 0 }).phase) === "working").toBe(expectedMain);
   }
-  expect(checked).toBe(5184);
+  expect(checked).toBe(7776);
 });
 
 test("poll drops clean, expired, replaced and reset screens and keeps other terminals live", async () => {
@@ -113,5 +116,45 @@ test("a Codex turn waiting for background commands remains active", () => {
   const footer = "• Waiting for background terminal (13m 11s • esc to interrupt) · 2 background terminals running · /ps to view · /stop to close";
   const screen = observeScreen(`${footer}\n  └ python3 - <<'PY'…\n\n› Ask Codex to do anything`);
   expect(screen.app).toBe("codex");
-  expect(workingUnits({ live: true, agent: true, reported: "idle" }, screen)).toBe(1);
+  expect(workingUnits(threadActivity({ live: true, agent: true, reported: "idle" }, screen))).toBe(1);
+});
+
+test("A thread keeps its background wait visible as working on mobile", async () => {
+  const core = new Core();
+  core.up = true;
+  core.doc = { spaces: [{ id: "project" }] };
+  const worker = {
+    address: "t9", state: "live", foreground: { name: "codex" },
+    status: { app: "codex", state: "idle" }, labels: { "herdr.space": "project" },
+  };
+  core.terminals.set(worker.address, worker);
+  const screen = [
+    "• Waiting for background terminal (1h 08m 02s • esc to interrupt) · 2 background terminals running · /ps to view · /stop to close",
+    "  └ python3 watch.py",
+    "",
+    "     ⚠ weekly limit: 22% left · resets at 7:05 AM on 5 Dec · /status",
+    "",
+    "› Ask Codex to do anything",
+    "",
+    "  Codex · ~/Work/project · Run checks",
+    "  ← for agents · ? for shortcuts     Pursuing goal (1h 7m) · ⚠ 1 warning · f2 to view",
+  ].join("\n");
+  try {
+    await activityScreens.poll([screenTarget(worker)], async () => read(screen), () => {});
+    const state = slimState(core);
+    expect(state.active["project"]).toBe(1);
+    expect(state.terminals[0]).toMatchObject({ st: "working", phase: "waiting" });
+    expect(kindOf(state.terminals[0])).toBe("working");
+    const disconnected = disconnectedState(state);
+    expect(disconnected.active).toEqual({});
+    expect(disconnected.terminals[0]).toMatchObject({ st: null, phase: "unavailable", active: 0 });
+
+    applyEvent(core.terminals, { type: "lost", terminal: worker.address });
+    expect(slimState(core).active["project"]).toBe(0);
+    expect(slimState(core).terminals[0]).toMatchObject({ st: null, phase: "unavailable", active: 0 });
+    core.up = false;
+    expect(slimState(core).terminals[0]).toMatchObject({ st: null, phase: "unavailable", active: 0 });
+  } finally {
+    activityScreens.reset();
+  }
 });
