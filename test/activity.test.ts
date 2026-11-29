@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { ActivityScreens, SCREEN_MAX_AGE, displayStatus, observeScreen, threadActivity, workingUnits, type Observation } from "../shared/activity.js";
+import { ActivityScreens, SCREEN_MAX_AGE, displayStatus, observeScreen, tabMarks, threadActivity, workingUnits, type Observation } from "../shared/activity.js";
 import { desktopThread, screenTarget as desktopTarget } from "../shared/desktop-activity.js";
 import { activityScreens, screenTarget } from "../server/activity.ts";
 import { Core, applyEvent } from "../server/core.ts";
@@ -33,7 +33,7 @@ test("all 7,776 combinations of status, screen, eligibility and fork counts matc
           ...Array.from({ length: recordsCount }, (_, i) => [i, { state: "working" }]),
           ["A", { state: "done" }], ["B", { state: "error" }], ["C", { state: "blocked" }],
         ]);
-        const expected = live && agent ? Number(expectedMain) + Math.max(recordsCount, forks) : 0;
+        const expected = live ? Number(agent && expectedMain) + Math.max(recordsCount, forks) : 0;
         expect(workingUnits(threadActivity({ live, agent, shown, reported, records }, { activity, app: null, forks }))).toBe(expected);
         checked++;
       }
@@ -171,6 +171,22 @@ test("an Antigravity turn and Claude Code workers each count in the same space",
   } finally {
     activityScreens.reset();
   }
+});
+
+test("a worker's own report counts even before the parent reports an agent", () => {
+  const terminal = { address: "t1", state: "live", pid: 10, records: { fork: { app: "claude-code", state: "working" } } };
+  expect(workingUnits(desktopThread(terminal, null, null))).toBe(1);
+  expect(slimTerminal(terminal).active).toBe(1);
+  expect(workingUnits(desktopThread({ ...terminal, state: "finished" }, null, null))).toBe(0);
+});
+
+test("tab marks keep the spinner visible when any pane or worker is active", () => {
+  expect(tabMarks(["done", "working"], true)).toEqual(["working"]);
+  expect(tabMarks([null, "working"], false)).toEqual(["working"]);
+  expect(tabMarks(["blocked", "working", "working"], true)).toEqual(["blocked", "working"]);
+  expect(tabMarks(["blocked", "done"], true)).toEqual(["blocked"]);
+  expect(tabMarks(["done", "idle"], true)).toEqual(["done"]);
+  expect(tabMarks(["done", "idle"], false)).toEqual([]);
 });
 
 test("Antigravity requires the live composer and preserves approval prompts", () => {
