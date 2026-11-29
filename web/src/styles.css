@@ -127,6 +127,7 @@ svg { display: block; }
 .btn { display: inline-flex; align-items: center; justify-content: center; gap: 6px; height: 44px; padding: 0 18px; border-radius: 22px; background: var(--accent); color: #fff; font-weight: 600; font-size: 16px; }
 .btn.ghost { background: var(--card2); color: var(--fg); }
 .btn.wide { width: 100%; margin-top: 4px; }
+.btn[hidden] { display: none; }
 .btn:disabled { opacity: .4; pointer-events: none; }
 .chip { padding: 8px 14px; border-radius: 18px; background: var(--card2); color: var(--fg); font-size: 15px; white-space: nowrap; }
 .chip.on { background: var(--accent); color: #fff; }

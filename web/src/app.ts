@@ -1,6 +1,6 @@
 import "@xterm/xterm/css/xterm.css";
 import "./styles.css";
-import { type State, type T, type Space, type Node, type Kind, inbox, kindOf, counts, spaceTerminals, ago, placeOf, homeLink, findTerm as findTermIn, linkPattern, type Me, rowTitle, terminalsIn, leadOf, type Bot, userSpaces, userTerminals } from "./model.ts";
+import { type State, type T, type Space, type Node, type Kind, inbox, kindOf, counts, spaceTerminals, ago, placeOf, homeLink, findTerm as findTermIn, linkPattern, type Me, rowTitle, terminalsIn, leadOf, type Bot, userSpaces, userTerminals, matchFolders, type FolderList } from "./model.ts";
 
 // ---------- helpers ----------
 const $ = <E extends Element = HTMLElement>(sel: string, root: ParentNode = document) => root.querySelector(sel) as E | null;
@@ -228,23 +228,30 @@ function spaceSheet() {
     if (g) { close(); go(`/spaces/${g.dataset.go}`); }
   });
 }
-/** New space: Next uses the home folder (or a typed path); or pick a recent repo in HM_PROJECT_DIRS. Then pick the agent. */
+/** Pick a folder or enter a path, then pick the agent. */
 function newSpaceSheet() {
-  const { el, close } = sheet(`<h2>New space</h2><label class="search">${I.search}<input id="fq" type="search" placeholder="Folder (default ~)" autocomplete="off" enterkeyhint="next"></label>
+  const { el, close } = sheet(`<h2>New space</h2><label class="search">${I.search}<input id="fq" type="search" aria-label="Search folders" placeholder="Search folders or enter a path" autocomplete="off" enterkeyhint="next"></label>
     <button class="btn wide" id="fnext" data-f="~">Next in ~</button>
-    <div class="label">Recent</div><div id="fl" class="group scroll"><div class="empty">Loading…</div></div>`);
+    <div class="label" id="folder-label">Recent folders</div><div id="fl" class="group scroll"><div class="empty">Loading…</div></div>`);
   const next = $("#fnext", el)!;
-  let list: { path: string; name: string }[] | null = null;
+  const results = $("#fl", el)!;
+  let list: FolderList | null = null;
   const draw = (q: string) => {
-    const ql = q.toLowerCase();
-    const path = q.startsWith("~/") || q.startsWith("/") ? q : "~";
-    next.dataset.f = path; next.textContent = `Next in ${path}`;
+    const typedPath = q === "~" || q.startsWith("~/") || q.startsWith("/");
+    const hits = list ? matchFolders(list, q).slice(0, 40) : [];
+    const path = typedPath ? q : q ? hits[0]?.path : "~";
+    next.hidden = !path;
+    next.dataset.f = path ?? "";
+    next.textContent = path ? `Next in ${home(path)}` : "";
     if (!list) return;
-    const hits = list.filter((f) => !ql || f.name.toLowerCase().includes(ql)).slice(0, 40);
-    $("#fl", el)!.innerHTML = hits.map((f) => `<button class="act" data-f="${esc(f.path)}"><span class="grow">${esc(f.name.split("/").pop())}<small>~/${esc(f.name)}</small></span></button>`).join("") || `<div class="empty">${q ? "No folder matches. Type a path that starts with ~/" : "No recent folders."}</div>`;
+    $("#folder-label", el)!.textContent = q ? "Search results" : list.recent.length ? "Recent folders" : "Project folders";
+    results.innerHTML = hits.map((f) => `<button class="act" data-f="${esc(f.path)}"><span class="grow">${esc(f.name)}<small>${esc(home(f.path))}</small></span></button>`).join("") || `<div class="empty">${q ? "No matching folders." : "No folders found."}</div>`;
   };
   const fq = $("#fq", el) as HTMLInputElement;
-  fetch("/api/folders").then((r) => r.json()).catch(() => []).then((l) => { list = l; draw(fq.value.trim()); });
+  fetch("/api/folders").then((r) => {
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    return r.json();
+  }).then((l) => { list = l; draw(fq.value.trim()); }).catch(() => { results.innerHTML = `<div class="empty">Could not load folders.</div>`; });
   fq.oninput = () => draw(fq.value.trim());
   fq.onkeydown = (e) => { if (e.key === "Enter") { e.preventDefault(); next.click(); } };
   el.addEventListener("click", (e) => {
@@ -786,7 +793,7 @@ function micLook(btn: HTMLElement, state: MicState) {
   btn.nextElementSibling?.classList.contains("discard") && btn.nextElementSibling.remove();
   if (state === "retry") {
     btn.insertAdjacentHTML("afterend", `<button class="btn ghost discard">Discard</button>`);
-    (btn.nextElementSibling as HTMLElement).onclick = () => { clearAudio(); micLook(btn, "idle"); toast("Recording discarded"); };
+    btn.nextElementSibling?.addEventListener("click", async () => { await clearAudio(); micLook(btn, "idle"); toast("Recording discarded"); });
   }
   btn.dispatchEvent(new CustomEvent("micstate", { detail: state }));
 }
@@ -798,7 +805,14 @@ const audioDb = () => new Promise<IDBDatabase>((res, rej) => {
 async function audioTx<T>(mode: IDBTransactionMode, fn: (s: IDBObjectStore) => IDBRequest): Promise<T | undefined> {
   try {
     const db = await audioDb();
-    return await new Promise<T>((res, rej) => { const r = fn(db.transaction("audio", mode).objectStore("audio")); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });
+    try {
+      return await new Promise<T>((res, rej) => {
+        const tx = db.transaction("audio", mode);
+        const request = fn(tx.objectStore("audio"));
+        tx.oncomplete = () => res(request.result);
+        tx.onabort = () => rej(tx.error);
+      });
+    } finally { db.close(); }
   } catch { return undefined; }
 }
 const keepAudio = (b: Blob) => audioTx("readwrite", (s) => s.put(b, "pending"));
@@ -806,21 +820,30 @@ const pendingAudio = () => audioTx<Blob>("readonly", (s) => s.get("pending"));
 const clearAudio = () => audioTx("readwrite", (s) => s.delete("pending"));
 /** Sends the kept recording; tries twice. On failure the recording stays and the button offers a retry. */
 async function transcribe(btn: HTMLElement, onText: (text: string) => void, fresh?: Blob) {
-  const blob = (await pendingAudio()) ?? fresh;
-  if (!blob) return micLook(btn, "idle");
   micLook(btn, "busy");
+  const blob = fresh ?? await pendingAudio();
+  if (!blob) return micLook(btn, "idle");
   let last = "";
   for (let i = 0; i < 2; i++) {
     if (i) await new Promise((r) => setTimeout(r, 1500));
+    if (!btn.isConnected) return;
     try {
       const r = await fetch("/api/dictate", { method: "POST", headers: { "x-hm": "1", "content-type": blob.type || "audio/mp4" }, body: blob });
-      const j = await r.json().catch(() => ({}));
-      if (!r.ok) throw new Error(j.error ?? `HTTP ${r.status}`);
-      await clearAudio();
-      if (j.text) onText(j.text); else toast("No speech heard");
-      return micLook(btn, "idle");
+      const j: unknown = await r.json().catch(() => null);
+      if (!r.ok) {
+        last = j && typeof j === "object" && "error" in j && typeof j.error === "string" ? j.error : `HTTP ${r.status}`;
+        if (r.status < 500 && r.status !== 408 && r.status !== 429) break;
+      } else if (j && typeof j === "object" && "text" in j && typeof j.text === "string") {
+        if (!btn.isConnected) return;
+        if (j.text) onText(j.text); else toast("No speech heard");
+        await clearAudio();
+        return micLook(btn, "idle");
+      } else {
+        last = "Transcription returned no result";
+      }
     } catch (err) { last = (err as Error).message; }
   }
+  if (!btn.isConnected) return;
   micLook(btn, "retry");
   toast(`Transcription failed: ${last}. Tap the orange button to try again.`);
 }
@@ -883,7 +906,7 @@ async function mic(btn: HTMLElement, onText: (text: string) => void) {
   }
   micStarting = false;
   if (micCancel || !btn.isConnected) { if (!btn.isConnected) coolMic(); ctx.close().catch(() => {}); micLook(btn, "idle"); return; }
-  const mr = new MediaRecorder(stream);
+  const mr = new MediaRecorder(stream, { audioBitsPerSecond: 32_000 });
   const chunks: Blob[] = [];
   mr.ondataavailable = (e) => { if (e.data.size) chunks.push(e.data); };
   mr.onstop = async () => {

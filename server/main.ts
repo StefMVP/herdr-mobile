@@ -6,7 +6,7 @@ import { slimState } from "./state.ts";
 import { pollForks } from "./forks.ts";
 import { refreshBots } from "./bots.ts";
 import { lastSaid } from "./peek.ts";
-import { closeTerminal, closeSpace, newSpace, folders, dictate } from "./app.ts";
+import { closeTerminal, closeSpace, newSpace, folders, dictate, dictationRequest } from "./app.ts";
 import { join, extname, basename } from "node:path";
 import { stat } from "node:fs/promises";
 import { homedir } from "node:os";
@@ -184,7 +184,10 @@ const server = Bun.serve<WsData>({
       try { return json(req, await core.call("terminal.read", { terminal: t, lines: clamp(Number(url.searchParams.get("lines")), 0, 5000, 400) })); }
       catch (e) { return json(req, { error: (e as Error).message }, 502); }
     }
-    if (p === "/api/folders") return json(req, await folders());
+    if (p === "/api/folders") {
+      const open = (core.doc?.spaces ?? []).flatMap((s: { machine?: string; folder?: string }) => !s.machine && s.folder ? [s.folder] : []);
+      return json(req, await folders({ open }));
+    }
     if (p === "/api/peek") {
       const ts = (url.searchParams.get("t") ?? "").split(",").filter(Boolean).slice(0, 24);
       const out: Record<string, string> = {};
@@ -195,9 +198,10 @@ const server = Bun.serve<WsData>({
       if (!sameOriginWrite(req)) return new Response("forbidden", { status: 403 });
       if (p === "/api/dictate") {
         if (!FEATURES.dictate) return json(req, { error: "dictation needs hex and ffmpeg on the server" }, 501);
-        const audio = new Uint8Array(await req.arrayBuffer());
-        if (!audio.length || audio.length > 25e6) return json(req, { error: "audio missing or too big" }, 400);
-        try { return json(req, { text: await dictate(audio) }); } catch (e) { return json(req, { error: (e as Error).message }, 502); }
+        return dictationRequest(req, (audio) => {
+          server.timeout(req, 0); // Hex has its own deadline based on the recording duration.
+          return dictate(audio);
+        });
       }
       return handleAction(p.slice(5), await req.json().catch(() => ({})), req);
     }

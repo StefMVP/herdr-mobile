@@ -1,18 +1,19 @@
 // Herdr desktop app actions (`herdr-app do`), Hex dictation, and folders for a new space.
-import { readdir, stat, mkdtemp, rm, writeFile, mkdir } from "node:fs/promises";
+import { readdir, stat, mkdtemp, rm, writeFile, mkdir, readFile } from "node:fs/promises";
 import { existsSync, readFileSync, statSync } from "node:fs";
-import { join, dirname } from "node:path";
+import { join, basename, dirname, resolve } from "node:path";
 import { homedir, tmpdir } from "node:os";
 
 const APP = process.env.HM_APP ?? "herdr-app";
 const HEX = process.env.HM_HEX ?? "hex";
 
-async function exec(argv: string[], ms: number): Promise<{ code: number; out: string; err: string }> {
+async function exec(argv: string[], ms: number): Promise<{ code: number; out: string; err: string; timedOut: boolean }> {
   const p = Bun.spawn(argv, { stdout: "pipe", stderr: "pipe", stdin: "ignore" });
-  const timer = setTimeout(() => p.kill(), ms);
+  let timedOut = false;
+  const timer = setTimeout(() => { timedOut = true; p.kill("SIGKILL"); }, ms);
   const [out, err, code] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exited]);
   clearTimeout(timer);
-  return { code, out, err };
+  return { code, out, err, timedOut };
 }
 
 /** Runs one app action. The app answers with JSON: a result or {error}. */
@@ -65,22 +66,26 @@ export async function closeSpace(id: string) {
   return appDo("space.close", { id, confirmed: true });
 }
 
-/** Git repos one level below each folder in HM_PROJECT_DIRS (":"-separated, default ~), newest first. */
-export async function folders(env = process.env): Promise<{ path: string; name: string; m: number }[]> {
+/** Local desktop recents and the visible folders under the configured project roots. */
+export async function folders({ env = process.env, shared = join(env.HERDR_APP_HOME ?? join(homedir(), ".config/herdr-app"), "shared.json"), open = [] }: { env?: NodeJS.ProcessEnv; shared?: string; open?: string[] } = {}) {
   const home = homedir();
-  const out: { path: string; name: string; m: number }[] = [];
-  const bases = (env.HM_PROJECT_DIRS ?? "~").split(":").filter(Boolean).map((b) => b.replace(/^~(?=\/|$)/, home));
-  for (const base of bases) {
-    for (const e of await readdir(base, { withFileTypes: true }).catch(() => [])) {
-      if (!e.isDirectory() || e.name.startsWith(".")) continue;
-      const path = join(base, e.name);
-      const git = join(path, ".git");
-      if (!existsSync(git)) continue;
-      const m = (await stat(join(git, "index")).catch(() => stat(path)).catch(() => null))?.mtimeMs ?? 0;
-      out.push({ path, name: path.slice(home.length + 1), m });
-    }
-  }
-  return out.sort((a, b) => b.m - a.m);
+  const expand = (path: string) => resolve(path.replace(/^~(?=\/|$)/, home));
+  const inHome = (p: string) => p === home || p.startsWith(home + "/");
+  const choice = (path: string) => ({ path, name: path === home ? "Home" : basename(path) });
+  const bases = (env.HM_PROJECT_DIRS ?? "~").split(":").filter(Boolean).map(expand).filter(inHome);
+  const [saved, lists] = await Promise.all([
+    readFile(shared, "utf8").then((s) => {
+      const local: unknown = JSON.parse(s)?.["space-create.folders"]?.[""];
+      return Array.isArray(local) ? local.filter((p): p is string => typeof p === "string" && !!p) : [];
+    }).catch(() => []),
+    Promise.all(bases.map(async (base) => (await readdir(base, { withFileTypes: true }).catch(() => []))
+      .filter((e) => e.isDirectory() && !e.name.startsWith(".")).map((e) => join(base, e.name)))),
+  ]);
+  const recentPaths = [...new Set([...saved, ...open].map(expand).filter(inHome))];
+  const recent = (await Promise.all(recentPaths.map(async (path) => (await stat(path).catch(() => null))?.isDirectory() ? choice(path) : null)))
+    .filter((f) => f !== null).slice(0, 5);
+  const projects = [...new Set(lists.flat())].map(choice).sort((a, b) => a.name.localeCompare(b.name));
+  return { recent, projects };
 }
 
 /** Branch of the repo that holds `cwd` (reads .git/HEAD; worktrees too). Cached briefly. */
@@ -106,14 +111,40 @@ export function branchOf(cwd: string): string | null {
 
 /** Failed dictation audio stays here, so a recording is never lost on the server. */
 export const DICTATION_DIR = process.env.HM_DICTATION_DIR ?? join(homedir(), ".cache/herdr-mobile/dictation");
+const MAX_AUDIO = 64 * 1024 * 1024;
+
+function dictationRejected(status: number, reason: string, bytes: number) {
+  console.warn(JSON.stringify({ event: "dictation.rejected", status, reason, bytes }));
+  return Response.json({ error: reason }, { status });
+}
+
+export async function dictationRequest(req: Request, recognize = dictate) {
+  const announced = Number(req.headers.get("content-length"));
+  const tooLarge = "Recording exceeds the 64 MiB upload limit";
+  if (announced > MAX_AUDIO) return dictationRejected(413, tooLarge, announced);
+  let audio: Uint8Array;
+  try { audio = new Uint8Array(await req.arrayBuffer()); }
+  catch { return dictationRejected(400, "The audio upload was interrupted", announced); }
+  if (audio.length > MAX_AUDIO) return dictationRejected(413, tooLarge, audio.length);
+  if (!audio.length) return dictationRejected(400, "The recording is empty", 0);
+  try { return Response.json({ text: await recognize(audio) }); }
+  catch (error) {
+    const status = error instanceof AudioDecodeError ? 422 : 502;
+    return Response.json({ error: error instanceof Error ? error.message : "Transcription failed" }, { status });
+  }
+}
+
+class AudioDecodeError extends Error {}
 
 /** Phone audio (webm or mp4) → 16 kHz WAV → the model selected in Hex. */
-export async function dictate(audio: Uint8Array): Promise<string> {
+export async function dictate(audio: Uint8Array, failedDir = DICTATION_DIR): Promise<string> {
   try { return await transcribe(audio); }
   catch (e) {
-    const keep = join(DICTATION_DIR, `${new Date().toISOString().replace(/[:.]/g, "-")}.audio`);
-    await mkdir(DICTATION_DIR, { recursive: true }).then(() => writeFile(keep, audio)).catch(() => {});
-    console.error(`dictate: ${(e as Error).message} (${audio.length} bytes, kept ${keep})`);
+    const keep = join(failedDir, `${Date.now()}-${crypto.randomUUID()}.audio`);
+    const saved = await mkdir(failedDir, { recursive: true, mode: 0o700 })
+      .then(() => writeFile(keep, audio, { mode: 0o600 })).then(() => true, () => false);
+    console.error(JSON.stringify({ event: "dictation.failed", reason: e instanceof Error ? e.message : "Unknown error",
+      detail: e instanceof Error ? e.cause : undefined, bytes: audio.length, saved: saved ? keep : null }));
     throw e;
   }
 }
@@ -123,13 +154,28 @@ async function transcribe(audio: Uint8Array): Promise<string> {
     const src = join(dir, "in"), wav = join(dir, "in.wav");
     await writeFile(src, audio);
     const f = await exec(["ffmpeg", "-loglevel", "error", "-y", "-i", src, "-ar", "16000", "-ac", "1", wav], 30_000);
-    if (f.code) throw new Error("could not read the audio");
-    // Long recordings take longer; a timeout must be an error, not "no speech".
-    const r = await exec([HEX, "transcribe", "--json", wav], Math.max(120_000, audio.length / 1000 * 60));
-    let j: any;
-    try { j = JSON.parse(r.out); } catch { throw new Error(r.code ? `transcription failed (Hex exit ${r.code}${r.err ? `: ${r.err.trim().slice(0, 120)}` : ""})` : "transcription gave no result"); }
-    if (j.status === "error") { if (j.code === "no-speech") return ""; throw new Error(j.message ?? "Hex failed"); }
-    return String(j.text ?? j.transcript ?? j.result?.text ?? "").trim();
+    if (f.timedOut) throw new Error("Audio conversion timed out");
+    if (f.code) throw new AudioDecodeError("Could not read the recording", { cause: f.err.trim().slice(0, 400) });
+    // 16 kHz mono PCM uses about 32 bytes per millisecond of audio.
+    const audioMs = (await stat(wav)).size / 32;
+    const r = await exec([HEX, "transcribe", "--json", wav], Math.max(120_000, audioMs * 2));
+    if (r.timedOut) throw new Error("Hex transcription timed out");
+    let reply: unknown;
+    try { reply = JSON.parse(r.out); } catch {
+      throw new Error(`Hex gave no result (exit ${r.code})`, { cause: r.err.trim().slice(0, 400) });
+    }
+    if (reply && typeof reply === "object") {
+      if ("status" in reply && reply.status === "error") {
+        if ("code" in reply && reply.code === "no-speech") return "";
+        throw new Error("message" in reply && typeof reply.message === "string" ? reply.message : "Hex failed");
+      }
+      if (!r.code) {
+        if ("text" in reply && typeof reply.text === "string") return reply.text.trim();
+        if ("transcript" in reply && typeof reply.transcript === "string") return reply.transcript.trim();
+        if ("result" in reply && reply.result && typeof reply.result === "object" && "text" in reply.result && typeof reply.result.text === "string") return reply.result.text.trim();
+      }
+    }
+    throw new Error(`Hex returned an unexpected result (exit ${r.code})`, { cause: r.err.trim().slice(0, 400) });
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

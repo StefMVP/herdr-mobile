@@ -42,7 +42,7 @@ Put the settings in `~/.config/herdr-mobile/env`:
 HM_ALLOWED_LOGINS=you@example.com          # required: Tailscale logins
 HM_ALLOWED_DEVICES=desk,my-phone           # required: Tailscale device names
 HM_REPORT_ROOTS=~/reports:~/code/*/reports # report folders; "*" matches one folder level (default ~/reports)
-HM_PROJECT_DIRS=~/code                     # folders with git repos for New space (default ~)
+HM_PROJECT_DIRS=~/code                     # project folder roots for New space search (default ~)
 HM_HOME_FILES=1                            # open home-folder file paths that agents print (default off)
 HM_LINK_PREFIXES=http://localhost:8766/files/  # URL prefixes that also point at home files
 HM_PORT=7791
