@@ -40,14 +40,17 @@ export function observeScreen(text) {
   const choice = lines.findLastIndex(line => /^\s*[›❯](?:\s|$)/u.test(line));
   const hasOptions = /^\s*[›❯]\s+\d+[.)]/u.test(lines[choice] ?? "") &&
     lines.slice(choice + 1).some(line => /^\s+\d+[.)]\s+/u.test(line));
-  if (hasOptions || /(?:^|[·,]\s*)esc to cancel(?:\s|[·)]|$)/iu.test(lines.at(-1)?.trim() ?? "")) {
+  const controls = lines.at(-1)?.trim() ?? "";
+  const cancel = /(?:^|[·,]\s*)esc to cancel(?:\s|[·)]|$)/iu.test(controls);
+  const approval = /enter to (?:confirm|select)|waiting for permission|requests your input/iu;
+  if (hasOptions || (cancel && lines.some(line => approval.test(line)))) {
     return { activity: "blocked", app: null, forks };
   }
   if (claudeWorking(lines)) return { activity: "working-composer", app: "claude-code", forks };
 
   if (choice > 0 && /^\s*›(?:\s|$)/u.test(lines[choice])) {
     const above = lines.slice(Math.max(0, choice - 3), choice);
-    const footer = /^\s*•\s+Working \((?:\d+h\s+)?(?:\d+m\s+)?\d+s\s+•\s+esc to interrupt\)(?:\s+·|\s*$)/u;
+    const footer = /^\s*•\s+(?:Working|Waiting for background terminals?) \((?:\d+h\s+)?(?:\d+m\s+)?\d+s\s+•\s+esc to interrupt\)(?:\s+·|\s*$)/u;
     if (above.some(line => footer.test(line)) && !above.some(line => /^\s*[›❯](?:\s|$)/u.test(line))) {
       const composer = /^\s*›\s+Ask Codex to do anything\s*$/u.test(lines[choice]);
       return { activity: composer ? "working-composer" : "working", app: "codex", forks };

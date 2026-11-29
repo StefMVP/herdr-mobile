@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { ActivityScreens, SCREEN_MAX_AGE, effectiveStatus, workingUnits, type Observation } from "../shared/activity.js";
+import { ActivityScreens, SCREEN_MAX_AGE, effectiveStatus, observeScreen, workingUnits, type Observation } from "../shared/activity.js";
 import { activityScreens, screenTarget } from "../server/activity.ts";
 import { Core } from "../server/core.ts";
 import { slimState } from "../server/state.ts";
@@ -107,4 +107,11 @@ test("mobile space totals include hidden descendants and fork units under a bloc
   } finally {
     activityScreens.reset();
   }
+});
+
+test("a Codex turn waiting for background commands remains active", () => {
+  const footer = "• Waiting for background terminal (13m 11s • esc to interrupt) · 2 background terminals running · /ps to view · /stop to close";
+  const screen = observeScreen(`${footer}\n  └ python3 - <<'PY'…\n\n› Ask Codex to do anything`);
+  expect(screen.app).toBe("codex");
+  expect(workingUnits({ live: true, agent: true, reported: "idle" }, screen)).toBe(1);
 });
