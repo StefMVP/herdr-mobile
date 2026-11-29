@@ -8,6 +8,10 @@ import { slimState, slimTerminal } from "../server/state.ts";
 
 const working = "• Working (27s • esc to interrupt)\n\n› Ask Codex to do anything";
 const read = (text: string) => ({ how: "screen", complete: true, text });
+const rule = "────────────────────────────────────────";
+const agComposer = `⠿  3/3 steps · Generating...\n${rule}\n>\n${rule}`;
+const agWorking = `${agComposer}\nesc to cancel    accept-edits · Gemini 4 Neon · medium`;
+const agIdle = `${agComposer}\n? for shortcuts    accept-edits · Gemini 4 Neon · medium`;
 
 test("all 7,776 combinations of status, screen, eligibility and fork counts match the activity contract", () => {
   const words = [null, "idle", "done", "working", "blocked", "error"];
@@ -118,6 +122,61 @@ test("a Codex turn waiting for background commands remains active", () => {
   const screen = observeScreen(`${footer}\n  └ python3 - <<'PY'…\n\n› Ask Codex to do anything`);
   expect(screen.app).toBe("codex");
   expect(workingUnits(threadActivity({ live: true, agent: true, reported: "idle" }, screen))).toBe(1);
+});
+
+test("Antigravity's composer shows work despite a Claude Code tab label or a completed report", async () => {
+  const terminal = {
+    address: "t5c7", state: "live", pid: 10, foreground: { name: "antigravity" },
+    status: { app: "antigravity", state: "done" }, labels: { "herdr.space": "obsidian" },
+  };
+  const desktop = { ...terminal, status: "done", report: terminal.status, program: { key: "claude-code" } };
+  const target = desktopTarget(desktop);
+  const screens = new ActivityScreens();
+  expect(desktopTarget({ ...desktop, program: undefined }).watch).toBe(true);
+  expect(screenTarget(terminal).watch).toBe(true);
+
+  await screens.poll([target], async () => read(agWorking), () => {});
+  const thread = desktopThread(desktop, "idle", screens.get(target));
+  expect(displayStatus(thread.phase)).toBe("working");
+  expect(workingUnits(thread)).toBe(1);
+  const mobile = slimTerminal(terminal, screens.get(target));
+  expect(mobile).toMatchObject({ app: "antigravity", active: 1 });
+  expect(kindOf(mobile)).toBe("working");
+
+  await screens.poll([target], async () => read(agIdle), () => {});
+  expect(workingUnits(desktopThread(desktop, "idle", screens.get(target)))).toBe(0);
+});
+
+test("an Antigravity turn and Claude Code workers each count in the same space", async () => {
+  const parent = {
+    address: "t1", state: "live", pid: 10, foreground: { name: "antigravity" },
+    status: { app: "antigravity", state: "done" }, labels: { "herdr.space": "obsidian" },
+    records: { fork: { app: "claude-code", state: "working" } },
+  };
+  const child = {
+    address: "t2", parent: parent.address, state: "live", pid: 20,
+    status: { app: "claude-code", state: "working" },
+  };
+  const core = new Core();
+  core.up = true;
+  core.doc = { spaces: [{ id: "obsidian" }] };
+  core.terminals = new Map([parent, child].map(t => [t.address, t]));
+
+  try {
+    const target = screenTarget(parent);
+    await activityScreens.poll([target], async () => read(agWorking), () => {});
+    expect(slimState(core).active).toEqual({ obsidian: 3 });
+    await activityScreens.poll([target], async () => read(agIdle), () => {});
+    expect(slimState(core).active).toEqual({ obsidian: 2 });
+  } finally {
+    activityScreens.reset();
+  }
+});
+
+test("Antigravity requires the live composer and preserves approval prompts", () => {
+  expect(observeScreen(agIdle).activity).toBe("unknown");
+  expect(observeScreen("⠿  3/3 steps · Generating...\nesc to cancel").activity).toBe("unknown");
+  expect(observeScreen("Do you want to proceed?\nesc to cancel").activity).toBe("blocked");
 });
 
 test("A thread keeps its background wait visible as working on mobile", async () => {

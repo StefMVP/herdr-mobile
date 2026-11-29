@@ -1,4 +1,4 @@
-import { currentSample, interactiveApp, needsScreenConfirmation, threadActivity } from "./activity.js";
+import { currentSample, interactiveApp, threadActivity } from "./activity.js";
 
 export const SCREEN_KEY = "herdr.threadScreens";
 const isLive = t => t.state === "live" && t.pid !== null;
@@ -8,8 +8,7 @@ export function screenTarget(t) {
     address: t.address,
     live: isLive(t),
     revision: JSON.stringify([t.created_ms, t.pid, t.turn, t.status_ms, t.status, t.report?.app, t.agent, t.foreground?.name, t.foreground?.pid]),
-    watch: [t.foreground?.name, t.report?.app, t.agent, t.program?.key].some(interactiveApp) ||
-      (t.status === "blocked" && needsScreenConfirmation(t.report)),
+    watch: [t.foreground?.name, t.report?.app, t.agent, t.program?.key].some(interactiveApp),
   };
 }
 
