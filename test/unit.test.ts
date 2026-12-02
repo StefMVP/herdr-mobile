@@ -3,7 +3,7 @@ import { encode, FrameReader, applyEvent, type Terminal } from "../server/core.t
 import { check, authConfig, type AuthConfig } from "../server/auth.ts";
 import { prepareHtml, renderMarkdownPage } from "../server/render.ts";
 import { resolveUnder, pickMain, titleOf, rootsFromEnv, labelRoots, ReportIndex } from "../server/reports.ts";
-import { encodeMuxFrame, decodeMuxFrame } from "../shared/mux.ts";
+import { encodeMuxFrame, decodeMuxFrame, formatPastePayload } from "../shared/mux.ts";
 import { lastSaid } from "../server/peek.ts";
 import { slimTerminal, subsOf } from "../server/state.ts";
 import { observeScreen, screenForks } from "../shared/activity.js";
@@ -248,6 +248,11 @@ test("mux frames round-trip channel id and binary payload", () => {
   expect(decoded?.id).toBe(70001);
   expect(Array.from(decoded!.payload)).toEqual(Array.from(payload));
   expect(decodeMuxFrame(new Uint8Array([1, 2, 3, 4]))).toBeNull();
+});
+
+test("formatPastePayload normalizes newlines and honors bracketed paste mode", () => {
+  expect(formatPastePayload("line1\nline2\r\nline3", false)).toBe("line1\rline2\rline3");
+  expect(formatPastePayload("hello\nworld", true)).toBe("\x1b[200~hello\rworld\x1b[201~");
 });
 
 test("ReportIndex incremental cache detects added files and deleted folders", async () => {

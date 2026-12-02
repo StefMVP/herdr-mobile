@@ -305,7 +305,28 @@ const server = Bun.serve<MuxWsData>({
       }
       let m: any;
       try { m = JSON.parse(msg); } catch { return; }
+      if (m.t === "ping") {
+        try { ws.sendText('{"t":"pong"}'); } catch {}
+        return;
+      }
       const id = Number(m.id);
+      if (m.t === "paste") {
+        const req = Number(m.req);
+        const ch = d.channels.get(id);
+        const data = typeof m.data === "string" ? m.data : "";
+        if (ch == null) {
+          try { ws.sendText(JSON.stringify({ t: "ack", req, ok: false, error: "Terminal is reconnecting" })); } catch {}
+          return;
+        }
+        core.send(ch, DATA, new TextEncoder().encode(data));
+        if (m.enter) {
+          setTimeout(() => {
+            if (d.channels.get(id) === ch) core.send(ch, DATA, new Uint8Array([13]));
+          }, 30);
+        }
+        try { ws.sendText(JSON.stringify({ t: "ack", req, ok: true })); } catch {}
+        return;
+      }
       if (m.t === "attach") {
         const prev = d.channels.get(id);
         if (prev != null) { core.detach(prev); d.channels.delete(id); }

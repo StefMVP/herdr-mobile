@@ -791,7 +791,14 @@ function viewTerm(r: Route) {
     while (py - y > step) { term?.key("up"); py -= step; }
   }, { passive: false });
   $("#kbd")!.onclick = () => { const on = term?.toggleKeyboard() ?? false; $("#kbd")!.classList.toggle("on", on); };
-  $("#cmp")!.onclick = () => compose(findTerm(key)?.a ?? key, (text) => term?.paste(text, true));
+  $("#cmp")!.onclick = () => {
+    const addr = findTerm(key)?.a ?? key;
+    compose(addr, async (text) => {
+      const res = term ? await term.paste(text, true) : { ok: false, error: "Terminal is loading" };
+      if (res.ok) return;
+      await post("send", { terminal: addr, text });
+    });
+  };
   return () => { closed = true; stopMic(); term?.dispose(); document.removeEventListener("visibilitychange", onVis); };
 }
 
@@ -824,23 +831,45 @@ type PhotoItem = {
   promise: Promise<string>;
 };
 
-function compose(addr: string, paste: (text: string) => void, initial = "") {
+const LAST_MSG_KEY = "hm.lastMsg";
+function loadLastMsg(): string {
+  try {
+    const raw = localStorage.getItem(LAST_MSG_KEY);
+    if (!raw) return "";
+    const parsed: unknown = JSON.parse(raw);
+    if (parsed && typeof parsed === "object" && "text" in parsed && typeof parsed.text === "string") return parsed.text;
+  } catch {}
+  return "";
+}
+function saveLastMsg(text: string) {
+  const trimmed = text.trim();
+  if (!trimmed) return;
+  try { localStorage.setItem(LAST_MSG_KEY, JSON.stringify({ text: trimmed, at: Date.now() })); } catch {}
+}
+
+function compose(addr: string, deliver: (text: string) => Promise<void>, initial = "") {
   const dk = `draft:${addr}`;
   const files: PhotoItem[] = [];
   let nextPhotoId = 1;
+  let micState: MicState = "idle";
+  let sending = false;
   const draft = [localStorage.getItem(dk) ?? "", initial].filter(Boolean).join(" ");
   const { el, close } = sheet(`<div class="compose">
     <textarea id="ta" placeholder="Message" enterkeyhint="send">${esc(draft)}</textarea>
     <div class="thumbs" id="th"></div>
+    <div class="recover" id="recov" hidden></div>
     <div class="micstage" id="ms">
       <div class="micstatus"><span class="micdot"></span><span id="mstat">Listening…</span><span class="mictime" id="mtime">0:00</span></div>
       <div class="lv big" id="mlv">${"<i></i>".repeat(9)}</div>
-      <div class="micacts"><button class="btn ghost cancel" id="mcancel">Cancel</button><button class="btn stop" id="mstop">Stop &amp; Transcribe</button></div>
+      <div class="micacts">
+        <button class="btn stop" id="mstop">Stop &amp; Transcribe</button>
+        <button class="btn ghost cancel" id="mcancel">Cancel</button>
+      </div>
     </div>
     <div class="crow">
-      <label class="btn ghost">Photo<input id="file" type="file" accept="image/*" multiple hidden></label>
-      ${ME.features.dictate ? `<button class="micbar" id="cmic" aria-label="Dictate">${I.mic}<span>Dictate</span></button>` : `<span class="grow"></span>`}
-      <button class="btn" id="send">Send</button>
+      <label class="btn ghost ctool">Photo<input id="file" type="file" accept="image/*" multiple hidden></label>
+      ${ME.features.dictate ? `<button class="micbar" id="cmic" aria-label="Dictate">${I.mic}<span>Dictate</span></button>` : ""}
+      <button class="btn csend" id="send">Send</button>
     </div></div>`, () => {
     stopMic();
     for (const f of files) URL.revokeObjectURL(f.url);
@@ -851,14 +880,51 @@ function compose(addr: string, paste: (text: string) => void, initial = "") {
   // Focus synchronously inside the tap gesture so iOS opens the keyboard immediately.
   ta.focus({ preventScroll: true });
   ta.setSelectionRange(ta.value.length, ta.value.length);
-  ta.oninput = () => localStorage.setItem(dk, ta.value);
   const send = $("#send", el) as HTMLButtonElement;
   const cmic = $("#cmic", el);
   const thumbs = $("#th", el)!;
+  const recov = $("#recov", el)!;
+
+  const syncSend = () => {
+    const busy = sending || micState === "rec" || micState === "busy";
+    const hasContent = ta.value.trim().length > 0 || files.length > 0;
+    send.disabled = busy || !hasContent;
+  };
+
+  let ui: MicUI | null = null;
+  const drawRecover = () => {
+    if (micState === "rec" || micState === "busy") {
+      recov.hidden = true;
+      recov.innerHTML = "";
+      return;
+    }
+    if (micState === "retry" && ui) {
+      recov.hidden = false;
+      recov.innerHTML = `<button class="rchip warn" type="button" data-recov="retry">${I.retry}<span>Retry audio</span></button><button class="rchip" type="button" data-recov="discard">Discard</button>`;
+      return;
+    }
+    const last = loadLastMsg();
+    const cur = ta.value.trim();
+    if (last && (!cur || !cur.includes(last))) {
+      recov.hidden = false;
+      recov.innerHTML = `<button class="rchip repaste" type="button" data-recov="repaste">${I.retry}<span class="rlabel">Repaste</span><span class="rprev">${esc(last)}</span></button>`;
+      return;
+    }
+    recov.hidden = true;
+    recov.innerHTML = "";
+  };
+
+  ta.oninput = () => {
+    localStorage.setItem(dk, ta.value);
+    syncSend();
+    drawRecover();
+  };
+
   const drawThumbs = () => {
     thumbs.innerHTML = files.map((f) => `<div class="thumb ${f.status === "uploading" ? "up" : f.status === "error" ? "err" : ""}" data-pid="${f.id}">
       <img src="${f.url}" alt="">${f.status === "uploading" ? `<span class="tspin">${I.spin}</span>` : ""}
       <button class="x" type="button" data-rm="${f.id}" aria-label="Remove">×</button></div>`).join("");
+    syncSend();
   };
   thumbs.addEventListener("click", (e) => {
     const rm = ((e.target as HTMLElement).closest("[data-rm]") as HTMLElement | null)?.dataset.rm;
@@ -871,12 +937,32 @@ function compose(addr: string, paste: (text: string) => void, initial = "") {
   });
 
   const onText = (text: string) => {
+    saveLastMsg(text);
     ta.value = [ta.value.trim(), text].filter(Boolean).join(" ");
     localStorage.setItem(dk, ta.value);
     ta.scrollTop = ta.scrollHeight;
+    syncSend();
+    drawRecover();
   };
+
+  recov.addEventListener("click", async (e) => {
+    const act = ((e.target as HTMLElement).closest("[data-recov]") as HTMLElement | null)?.dataset.recov;
+    if (!act) return;
+    if (act === "retry" && ui) { transcribe(ui, onText); return; }
+    if (act === "discard" && ui) { await clearAudio(); micLook(ui, "idle"); toast("Recording discarded"); return; }
+    if (act === "repaste") {
+      const last = loadLastMsg();
+      if (!last) return;
+      ta.value = [ta.value.trim(), last].filter(Boolean).join(" ");
+      localStorage.setItem(dk, ta.value);
+      ta.scrollTop = ta.scrollHeight;
+      syncSend();
+      drawRecover();
+    }
+  });
+
   if (cmic) {
-    const ui: MicUI = {
+    ui = {
       sheet: el,
       btn: cmic,
       barsHost: $("#mlv", el)!,
@@ -885,12 +971,23 @@ function compose(addr: string, paste: (text: string) => void, initial = "") {
       stopBtn: $("#mstop", el) as HTMLButtonElement,
       cancelBtn: $("#mcancel", el) as HTMLButtonElement,
       sendBtn: send,
+      onState(next) {
+        micState = next;
+        syncSend();
+        drawRecover();
+      },
     };
-    cmic.onclick = () => { ta.blur(); mic(ui, onText); };
+    cmic.onclick = () => {
+      if (Date.now() - lastTranscribeEnd < 400) return;
+      ta.blur();
+      mic(ui!, onText);
+    };
     ui.stopBtn.onclick = () => { if (rec && rec.mr.state === "recording") rec.mr.stop(); };
-    ui.cancelBtn.onclick = () => { cancelMic(ui); };
-    pendingAudio().then((b) => { if (b && cmic.isConnected && !rec) micLook(ui, "retry"); });
+    ui.cancelBtn.onclick = () => { cancelMic(ui!); };
+    pendingAudio().then((b) => { if (b && cmic.isConnected && !rec) micLook(ui!, "retry"); });
   }
+  syncSend();
+  drawRecover();
 
   // Eagerly shrink + upload all picked photos in parallel while the user types or dictates.
   ($("#file", el) as HTMLInputElement).onchange = (e) => {
@@ -922,20 +1019,25 @@ function compose(addr: string, paste: (text: string) => void, initial = "") {
   };
 
   send.onclick = async () => {
-    if (send.disabled) return;
+    if (sending || send.disabled) return;
     const hasPending = files.some((f) => f.status === "uploading");
+    sending = true;
     send.disabled = true;
-    if (hasPending) send.textContent = "Uploading…";
+    send.textContent = hasPending ? "Uploading…" : "Sending…";
     try {
       const paths = files.length ? await Promise.all(files.map((f) => f.path ? Promise.resolve(f.path) : f.promise)) : [];
       const full = [ta.value.trim(), ...paths].filter(Boolean).join(" ");
-      if (full) paste(full);
+      if (full) {
+        saveLastMsg(full);
+        await deliver(full);
+      }
       localStorage.removeItem(dk);
       close();
     } catch (err) {
-      toast((err as Error).message);
-      send.disabled = false;
+      toast(`Could not send: ${(err as Error).message}`);
+      sending = false;
       send.textContent = "Send";
+      syncSend();
     }
   };
 }
@@ -950,16 +1052,17 @@ type MicUI = {
   stopBtn: HTMLButtonElement;
   cancelBtn: HTMLButtonElement;
   sendBtn: HTMLButtonElement;
+  onState?: (state: MicState) => void;
 };
 let rec: { mr: MediaRecorder; stream: MediaStream; ui: MicUI; meter: () => void; tick: number; discarded: boolean } | null = null;
+let lastTranscribeEnd = 0;
 type MicState = "idle" | "rec" | "busy" | "retry";
 function micLook(ui: MicUI, state: MicState) {
-  const { sheet: sh, btn, statusEl, stopBtn, cancelBtn, sendBtn } = ui;
+  const { sheet: sh, btn, statusEl, stopBtn, cancelBtn } = ui;
   sh.classList.toggle("listening", state === "rec" || state === "busy");
   for (const s of ["busy", "retry"]) btn.classList.toggle(s, state === s);
-  btn.innerHTML = state === "busy" ? `${I.spin}<span>Transcribing…</span>` : state === "retry" ? `${I.retry}<span>Retry audio</span>` : `${I.mic}<span>Dictate</span>`;
-  btn.setAttribute("aria-label", { idle: "Dictate", rec: "Stop dictation", busy: "Transcribing", retry: "Try the transcription again" }[state]);
-  sendBtn.disabled = state === "rec" || state === "busy";
+  btn.innerHTML = state === "busy" ? `${I.spin}<span>Transcribing…</span>` : `${I.mic}<span>Dictate</span>`;
+  btn.setAttribute("aria-label", { idle: "Dictate", rec: "Stop dictation", busy: "Transcribing", retry: "Dictate" }[state]);
   if (state === "rec") {
     statusEl.textContent = "Listening…";
     stopBtn.disabled = false;
@@ -971,11 +1074,7 @@ function micLook(ui: MicUI, state: MicState) {
     stopBtn.innerHTML = `${I.spin} Transcribing…`;
     cancelBtn.hidden = true;
   }
-  btn.nextElementSibling?.classList.contains("discard") && btn.nextElementSibling.remove();
-  if (state === "retry") {
-    btn.insertAdjacentHTML("afterend", `<button class="btn ghost discard">Discard</button>`);
-    btn.nextElementSibling?.addEventListener("click", async () => { await clearAudio(); micLook(ui, "idle"); toast("Recording discarded"); });
-  }
+  ui.onState?.(state);
 }
 const audioDb = () => new Promise<IDBDatabase>((res, rej) => {
   const r = indexedDB.open("hm-dictation", 1);
@@ -1017,6 +1116,7 @@ async function transcribe(ui: MicUI, onText: (text: string) => void, fresh?: Blo
         if (!ui.btn.isConnected) return;
         if (j.text) onText(j.text); else toast("No speech heard");
         void clearAudio();
+        lastTranscribeEnd = Date.now();
         return micLook(ui, "idle");
       } else {
         last = "Transcription returned no result";
@@ -1024,6 +1124,7 @@ async function transcribe(ui: MicUI, onText: (text: string) => void, fresh?: Blo
     } catch (err) { last = (err as Error).message; }
   }
   if (!ui.btn.isConnected) return;
+  lastTranscribeEnd = Date.now();
   micLook(ui, "retry");
   toast(`Transcription failed: ${last}. Tap Retry audio to try again.`);
 }
@@ -1092,7 +1193,6 @@ let micStarting = false, micCancel = false;
 async function mic(ui: MicUI, onText: (text: string) => void) {
   if (rec) { if (rec.mr.state === "recording") rec.mr.stop(); return; }
   if (ui.btn.classList.contains("busy")) return;
-  if (ui.btn.classList.contains("retry")) return transcribe(ui, onText);
   if (micStarting) { micCancel = true; micLook(ui, "idle"); return; }
   if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined") return toast("This browser cannot record audio");
   const ctx = new AudioContext();
