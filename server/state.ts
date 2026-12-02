@@ -7,7 +7,7 @@ import type { AgentReport, Observation, ThreadPhase } from "../shared/activity.j
 
 export type SlimTerminal = {
   a: string; name: string | null; title: string; cwd: string; live: boolean;
-  st: string | null; msg: string | null; app: string | null; turn: number; seen: number | null; pin: boolean;
+  st: string | null; msg: string | null; peek?: string; app: string | null; turn: number; seen: number | null; pin: boolean;
   space: string | null; tab: string | null; role: string | null; parent: string | null; lead: boolean; branch: string | null;
   cols: number; rows: number; created: number; changed: number;
   /** Words of its in-process forks and background agents (core `records`), as the desktop tree reads sub-agents. */
@@ -21,7 +21,7 @@ export function subsOf(t: Terminal, onScreen = 0): string[] {
   return more > 0 ? [...subs, ...Array(more).fill("working")] : subs;
 }
 
-export function slimTerminal(t: Terminal, screen: Observation | null = null, connected = true): SlimTerminal {
+export function slimTerminal(t: Terminal, screen: Observation | null = null, connected = true, peek?: string): SlimTerminal {
   const live = screenTarget(t).live;
   const thread = threadActivity({
     live: connected && live, agent: !!(t.status || interactiveApp(t.foreground?.name)),
@@ -32,7 +32,7 @@ export function slimTerminal(t: Terminal, screen: Observation | null = null, con
   return {
     a: t.address, name: t.name ?? null, title: t.title ?? "", cwd: t.cwd ?? "", live,
     st: displayStatus(thread.phase), phase: thread.phase,
-    msg: t.status?.msg ?? null,
+    msg: t.status?.msg ?? null, ...(peek ? { peek } : {}),
     app: screen?.app ?? interactiveApp(t.foreground?.name) ?? t.status?.app ?? t.foreground?.name ?? null,
     turn: t.turn ?? 0, seen, pin: !!l["herdr.pinned"],
     space: l["herdr.space"] || null, tab: l["herdr.tab"] || null, role: l["herdr.role"] ?? null, parent: t.parent ?? null,
@@ -52,7 +52,7 @@ function slimNode(n: Node): SlimNode {
   return { d: n.type === "column" ? "column" : "row", c: (n.children ?? []).map(slimNode), ...(w ? { w } : {}) };
 }
 
-export function slimState(core: Core) {
+export function slimState(core: Core, peeks?: ReadonlyMap<string, string>) {
   const spaces = (core.doc?.spaces ?? []).map((s: any) => ({
     id: s.id, name: s.name || s.folder?.split("/").pop() || "space", folder: s.folder ?? "",
     tabs: (s.tabs ?? []).map((t: any, i: number) => ({ id: t.id, name: t.name || String(i + 1), root: slimNode(t.root ?? { type: "row" }) })),
@@ -70,7 +70,7 @@ export function slimState(core: Core) {
   const terminals = [];
   const at = Date.now();
   for (const t of core.terminals.values()) {
-    const terminal = t.state === "live" ? slimTerminal(t, core.up ? activityScreens.get(screenTarget(t), at) : null, core.up) : null;
+    const terminal = t.state === "live" ? slimTerminal(t, core.up ? activityScreens.get(screenTarget(t), at) : null, core.up, peeks?.get(t.address)) : null;
     if (terminal) terminals.push(terminal);
     const address = localAddress(t.address);
     counts.push({

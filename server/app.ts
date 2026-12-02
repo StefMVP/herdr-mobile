@@ -148,16 +148,32 @@ export async function dictate(audio: Uint8Array, failedDir = DICTATION_DIR): Pro
     throw e;
   }
 }
+function isPcm16kMonoWav(b: Uint8Array): boolean {
+  if (b.length < 44) return false;
+  if (b[0] !== 0x52 || b[1] !== 0x49 || b[2] !== 0x46 || b[3] !== 0x46) return false; // RIFF
+  if (b[8] !== 0x57 || b[9] !== 0x41 || b[10] !== 0x56 || b[11] !== 0x45) return false; // WAVE
+  const v = new DataView(b.buffer, b.byteOffset, b.byteLength);
+  return v.getUint16(20, true) === 1 && v.getUint16(22, true) === 1 && v.getUint32(24, true) === 16000 && v.getUint16(34, true) === 16;
+}
+
 async function transcribe(audio: Uint8Array): Promise<string> {
   const dir = await mkdtemp(join(tmpdir(), "hm-dictate-"));
   try {
-    const src = join(dir, "in"), wav = join(dir, "in.wav");
-    await writeFile(src, audio);
-    const f = await exec(["ffmpeg", "-loglevel", "error", "-y", "-i", src, "-ar", "16000", "-ac", "1", wav], 30_000);
-    if (f.timedOut) throw new Error("Audio conversion timed out");
-    if (f.code) throw new AudioDecodeError("Could not read the recording", { cause: f.err.trim().slice(0, 400) });
+    const wav = join(dir, "in.wav");
+    let wavBytes: number;
+    if (isPcm16kMonoWav(audio)) {
+      await writeFile(wav, audio);
+      wavBytes = audio.length;
+    } else {
+      const src = join(dir, "in");
+      await writeFile(src, audio);
+      const f = await exec(["ffmpeg", "-loglevel", "error", "-y", "-i", src, "-ar", "16000", "-ac", "1", wav], 30_000);
+      if (f.timedOut) throw new Error("Audio conversion timed out");
+      if (f.code) throw new AudioDecodeError("Could not read the recording", { cause: f.err.trim().slice(0, 400) });
+      wavBytes = (await stat(wav)).size;
+    }
     // 16 kHz mono PCM uses about 32 bytes per millisecond of audio.
-    const audioMs = (await stat(wav)).size / 32;
+    const audioMs = wavBytes / 32;
     const r = await exec([HEX, "transcribe", "--json", wav], Math.max(120_000, audioMs * 2));
     if (r.timedOut) throw new Error("Hex transcription timed out");
     let reply: unknown;

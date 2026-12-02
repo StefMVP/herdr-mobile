@@ -29,7 +29,7 @@ const html = (await Bun.file(join(root, "web/public/index.html")).text())
 await Bun.write(join(dist, "index.html"), html);
 
 const version = Bun.hash(out.join(",") + html).toString(36);
-const shell = ["/", `/${js}`, ...(appCss ? [`/${appCss}`] : []), "/manifest.webmanifest", "/icon-192.png"];
+const shell = ["/", ...out.map((p) => `/${p}`), "/manifest.webmanifest", "/icon-192.png"];
 const sw = (await Bun.file(join(root, "web/public/sw.js")).text()).replace("__VERSION__", version).replace("__SHELL__", JSON.stringify(shell));
 await Bun.write(join(dist, "sw.js"), sw);
 
