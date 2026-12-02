@@ -128,18 +128,29 @@ svg { display: block; }
 .sheet.compose-sheet.listening .compose textarea { min-height: 68px; max-height: 18vh; opacity: .82; }
 .crow { display: flex; gap: 10px; align-items: center; margin-top: 12px; }
 .crow .grow { flex: 1; }
+.crow .ctool { flex: none; height: 50px; padding: 0 16px; border-radius: 25px; }
+.crow .csend { flex: 1; height: 50px; border-radius: 25px; font-size: 17px; font-weight: 700; }
 .btn { display: inline-flex; align-items: center; justify-content: center; gap: 6px; height: 48px; padding: 0 18px; border-radius: 24px; background: var(--accent); color: #fff; font-weight: 600; font-size: 16px; transition: transform .08s ease; }
 .btn:active { transform: scale(.97); }
 .btn.ghost { background: var(--card2); color: var(--fg); }
 .btn.wide { width: 100%; margin-top: 4px; }
 .btn[hidden] { display: none; }
 .btn:disabled { opacity: .4; pointer-events: none; }
-.micbar { flex: 1; min-width: 0; height: 52px; padding: 0 18px; border-radius: 26px; background: color-mix(in srgb, var(--accent) 16%, var(--card2)); color: var(--accent); border: 1.5px solid color-mix(in srgb, var(--accent) 32%, transparent); display: inline-flex; align-items: center; justify-content: center; gap: 9px; font-size: 16px; font-weight: 600; transition: transform .08s ease, background .15s ease; }
+.micbar { flex: none; height: 50px; padding: 0 16px; border-radius: 25px; background: color-mix(in srgb, var(--accent) 16%, var(--card2)); color: var(--accent); border: 1.5px solid color-mix(in srgb, var(--accent) 32%, transparent); display: inline-flex; align-items: center; justify-content: center; gap: 7px; font-size: 16px; font-weight: 600; transition: transform .08s ease, background .15s ease; }
 .micbar:active { transform: scale(.97); }
-.micbar svg { width: 22px; height: 22px; flex: none; }
-.micbar.retry { background: var(--needs-bg); color: var(--needs); border-color: color-mix(in srgb, var(--needs) 45%, transparent); }
+.micbar svg { width: 20px; height: 20px; flex: none; }
 .micbar.busy { opacity: .85; pointer-events: none; }
-.micstage { display: none; flex-direction: column; align-items: center; justify-content: center; gap: 18px; flex: 1; padding: 20px 8px 6px; }
+.recover { display: flex; gap: 8px; align-items: center; margin-top: 10px; }
+.recover[hidden] { display: none; }
+.rchip { display: inline-flex; align-items: center; gap: 7px; height: 38px; padding: 0 13px; border-radius: 19px; background: var(--card2); color: var(--fg); font-size: 14px; font-weight: 600; min-width: 0; }
+.rchip:active { background: var(--press); }
+.rchip svg { width: 16px; height: 16px; flex: none; color: var(--accent); }
+.rchip.warn { background: var(--needs-bg); color: var(--needs); }
+.rchip.warn svg { color: var(--needs); }
+.rchip.repaste { flex: 1; justify-content: flex-start; }
+.rchip .rlabel { flex: none; color: var(--accent); }
+.rchip .rprev { color: var(--mut); font-weight: 400; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.micstage { display: none; flex-direction: column; align-items: center; justify-content: center; gap: 18px; flex: 1; padding: 20px 4px 4px; }
 .sheet.compose-sheet.listening .micstage { display: flex; }
 .sheet.compose-sheet.listening .crow { display: none; }
 .micstatus { display: flex; align-items: center; gap: 8px; font-size: 16px; font-weight: 600; color: var(--fg); }
@@ -147,9 +158,9 @@ svg { display: block; }
 .mictime { font-variant-numeric: tabular-nums; color: var(--mut); font-weight: 600; }
 .lv.big { height: 64px; gap: 6px; color: var(--red); }
 .lv.big i { width: 6px; border-radius: 3px; }
-.micacts { display: flex; gap: 10px; width: 100%; margin-top: auto; }
-.micacts .btn.stop { flex: 1; height: 54px; border-radius: 27px; background: var(--red); color: #fff; font-size: 17px; font-weight: 700; }
-.micacts .btn.cancel { height: 54px; padding: 0 20px; border-radius: 27px; }
+.micacts { display: flex; flex-direction: column; gap: 8px; width: 100%; margin-top: auto; }
+.micacts .btn.stop { width: 100%; height: 54px; border-radius: 27px; background: var(--red); color: #fff; font-size: 17px; font-weight: 700; }
+.micacts .btn.cancel { width: 100%; height: 44px; border-radius: 22px; background: transparent; color: var(--mut); font-weight: 600; }
 .chip { padding: 8px 14px; border-radius: 18px; background: var(--card2); color: var(--fg); font-size: 15px; white-space: nowrap; }
 .chip.on { background: var(--accent); color: #fff; }
 .chips { display: flex; gap: 8px; overflow-x: auto; scrollbar-width: none; margin: 10px -14px 0; padding: 0 14px; }

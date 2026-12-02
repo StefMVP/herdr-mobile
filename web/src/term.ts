@@ -2,7 +2,8 @@
 // for instant switching and native-feeling touch inertia scrolling.
 import { Terminal, type ITheme } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
-import { openChannel, type MuxChannel } from "./mux.ts";
+import { openChannel, type MuxChannel, type PasteResult } from "./mux.ts";
+import { formatPastePayload } from "../../shared/mux.ts";
 
 const KEYS: Record<string, string> = {
   esc: "\x1b", tab: "\t", stab: "\x1b[Z", enter: "\r", up: "\x1b[A", down: "\x1b[B", right: "\x1b[C", left: "\x1b[D", "ctrl+c": "\x03", "/": "/",
@@ -10,7 +11,7 @@ const KEYS: Record<string, string> = {
 
 export type Term = {
   key(name: string): void;
-  paste(text: string, enter: boolean): void;
+  paste(text: string, enter: boolean): Promise<PasteResult>;
   setMod(mod: "ctrl" | "alt", on: boolean, used: () => void): void;
   toggleKeyboard(): boolean;
   focusStream(on: boolean): void;
@@ -38,7 +39,10 @@ type Pooled = {
   input: HTMLTextAreaElement | null;
   channel: MuxChannel;
   attached: boolean;
+  destroyed: boolean;
   fresh: boolean;
+  reattachTimer: number;
+  reattachTry: number;
   lastNote: string;
   cellH: number;
   wide: boolean;
@@ -97,7 +101,10 @@ function createPooled(poolKey: string, addr: string, wrap: HTMLElement, o: Opts)
     input,
     channel: null as unknown as MuxChannel,
     attached: false,
+    destroyed: false,
     fresh: true,
+    reattachTimer: 0,
+    reattachTry: 0,
     lastNote: "Connecting…",
     cellH: Math.max(12, o.fontSize * 1.18),
     wide: o.wide,
@@ -127,6 +134,8 @@ function createPooled(poolKey: string, addr: string, wrap: HTMLElement, o: Opts)
       return { cols, rows };
     },
     destroy: () => {
+      p.destroyed = true;
+      clearTimeout(p.reattachTimer);
       p.channel.close();
       term.dispose();
       host.remove();
@@ -219,12 +228,26 @@ function createPooled(poolKey: string, addr: string, wrap: HTMLElement, o: Opts)
     inertiaRaf = requestAnimationFrame(step);
   }, { passive: true });
 
+  const scheduleReattach = () => {
+    if (p.destroyed || p.reattachTimer) return;
+    const delay = Math.min(4000, 500 * 2 ** p.reattachTry++);
+    p.reattachTimer = window.setTimeout(() => {
+      p.reattachTimer = 0;
+      if (p.destroyed || p.attached) return;
+      const { cols: c, rows: r } = p.resizeToFit();
+      p.channel.reattach(c, r);
+    }, delay);
+  };
+
   const { cols, rows } = p.resizeToFit();
   const bg = String(o.theme.background ?? "#1f2026");
   const fg = String(o.theme.foreground ?? "#e6e6ea");
   p.channel = openChannel({ terminal: addr, cols, rows, history: 400, bg, fg }, {
     onAttached() {
       p.attached = true;
+      p.reattachTry = 0;
+      clearTimeout(p.reattachTimer);
+      p.reattachTimer = 0;
       p.lastNote = "";
       p.onNote("");
     },
@@ -234,8 +257,10 @@ function createPooled(poolKey: string, addr: string, wrap: HTMLElement, o: Opts)
     },
     onClosed(why: any) {
       p.attached = false;
-      p.lastNote = why?.reason === "exited" ? "The program exited." : "Reconnecting…";
+      const exited = why?.reason === "exited";
+      p.lastNote = exited ? "The program exited." : "Reconnecting…";
       p.onNote(p.lastNote);
+      if (!exited) scheduleReattach();
     },
     onError(message) {
       p.attached = false;
@@ -243,7 +268,11 @@ function createPooled(poolKey: string, addr: string, wrap: HTMLElement, o: Opts)
       p.onNote(message);
     },
     onReconnect() {
+      p.attached = false;
       p.fresh = true;
+      p.reattachTry = 0;
+      clearTimeout(p.reattachTimer);
+      p.reattachTimer = 0;
       p.lastNote = "Reconnecting…";
       p.onNote(p.lastNote);
     },
@@ -312,7 +341,15 @@ export function openTerm(wrap: HTMLElement, addr: string, o: Opts): Term {
 
   return {
     key(name) { p!.raw(KEYS[name] ?? name); },
-    paste(text, enter) { p!.term.paste(text); if (enter) setTimeout(() => p!.raw("\r"), 30); },
+    async paste(text, enter) {
+      if (!p!.attached) {
+        const { cols, rows } = p!.resizeToFit();
+        p!.channel.reattach(cols, rows);
+        return { ok: false, error: "Terminal is reconnecting" };
+      }
+      const payload = formatPastePayload(text, p!.term.modes.bracketedPasteMode);
+      return p!.channel.paste(payload, enter);
+    },
     setMod(mod, on, used) { p!.mods[mod] = on ? used : null; },
     toggleKeyboard() {
       const input = p!.input;

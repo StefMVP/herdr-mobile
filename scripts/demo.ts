@@ -100,9 +100,19 @@ Bun.serve<{ timer?: Timer }>({
     message(ws, msg) {
       if (typeof msg !== "string") return;
       const m = JSON.parse(msg);
+      if (m.t === "ping") {
+        ws.sendText('{"t":"pong"}');
+        return;
+      }
       if (m.t === "attach") {
         ws.sendText(JSON.stringify({ t: "attached", id: m.id, terminal: m.terminal }));
         ws.sendBinary(encodeMuxFrame(m.id, new TextEncoder().encode(TRANSCRIPT)));
+        return;
+      }
+      if (m.t === "paste") {
+        const clean = String(m.data ?? "").replace(/\x1b\[20[01]~/g, "");
+        ws.sendBinary(encodeMuxFrame(m.id, new TextEncoder().encode(`\r\n\x1b[1m> ${clean}\x1b[0m\r\n`)));
+        ws.sendText(JSON.stringify({ t: "ack", req: m.req, ok: true }));
       }
     },
     close(ws) { clearInterval(ws.data.timer); },

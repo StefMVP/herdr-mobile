@@ -27,9 +27,12 @@ export type ChannelCallbacks = {
   onReconnect(): void;
 };
 
+export type PasteResult = { ok: boolean; error?: string };
+
 export type MuxChannel = {
   readonly id: number;
   send(bytes: Uint8Array): void;
+  paste(data: string, enter: boolean): Promise<PasteResult>;
   resize(cols: number, rows: number): void;
   focus(on: boolean): void;
   reattach(cols: number, rows: number): void;
@@ -43,19 +46,72 @@ type ChannelEntry = {
   focused: boolean;
 };
 
+type PendingAck = {
+  resolve: (res: PasteResult) => void;
+  timer: number;
+};
+
+const PASTE_TIMEOUT_MS = 2500;
+const PONG_TIMEOUT_MS = 2500;
+const STALE_MS = 45_000;
+
 let ws: WebSocket | null = null;
 let retry = 0;
 let retryTimer = 0;
+let pongTimer = 0;
+let livenessTimer = 0;
+let lastRx = 0;
 let nextId = 1;
+let nextReq = 1;
 const channels = new Map<number, ChannelEntry>();
+const pendingAcks = new Map<number, PendingAck>();
 let handlers: {
   onMe(me: MeInfo): void;
   onState(state: State): void;
   onDisconnect(): void;
 } | null = null;
 
-function sendJson(obj: unknown) {
-  if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify(obj));
+function sendJson(obj: unknown): boolean {
+  if (ws?.readyState !== WebSocket.OPEN) return false;
+  ws.send(JSON.stringify(obj));
+  return true;
+}
+
+function rejectPendingAcks(error: string) {
+  for (const [req, p] of pendingAcks) {
+    clearTimeout(p.timer);
+    pendingAcks.delete(req);
+    p.resolve({ ok: false, error });
+  }
+}
+
+function forceReconnect() {
+  clearTimeout(pongTimer);
+  pongTimer = 0;
+  const sock = ws;
+  if (sock) {
+    ws = null;
+    try { sock.close(); } catch {}
+    rejectPendingAcks("Connection reset");
+    handlers?.onDisconnect();
+    for (const entry of channels.values()) entry.cb.onReconnect();
+  }
+  retry = 0;
+  connect();
+}
+
+function probeSocket() {
+  if (!ws || ws.readyState > WebSocket.OPEN) {
+    retry = 0;
+    connect();
+    return;
+  }
+  if (ws.readyState !== WebSocket.OPEN || pongTimer) return;
+  if (!sendJson({ t: "ping" })) return;
+  pongTimer = window.setTimeout(() => {
+    pongTimer = 0;
+    forceReconnect();
+  }, PONG_TIMEOUT_MS);
 }
 
 function sendAttach(entry: ChannelEntry) {
@@ -80,7 +136,9 @@ function connect() {
   ws = sock;
 
   sock.onopen = () => {
+    if (ws !== sock) return;
     retry = 0;
+    lastRx = Date.now();
     for (const entry of channels.values()) {
       entry.cb.onReconnect();
       sendAttach(entry);
@@ -88,6 +146,9 @@ function connect() {
   };
 
   sock.onmessage = (e) => {
+    if (ws !== sock) return;
+    lastRx = Date.now();
+    if (pongTimer) { clearTimeout(pongTimer); pongTimer = 0; }
     if (typeof e.data !== "string") {
       const frame = decodeMuxFrame(new Uint8Array(e.data as ArrayBuffer));
       if (frame) channels.get(frame.id)?.cb.onData(frame.payload);
@@ -97,7 +158,17 @@ function connect() {
     try { m = JSON.parse(e.data); } catch { return; }
     if (m.t === "state" && m.data) { handlers?.onState(m.data as State); return; }
     if (m.t === "me" && m.data) { handlers?.onMe(m.data as MeInfo); return; }
-    if (m.t === "ping") return;
+    if (m.t === "ping" || m.t === "pong") return;
+    if (m.t === "ack") {
+      const req = Number(m.req);
+      const pending = pendingAcks.get(req);
+      if (pending) {
+        clearTimeout(pending.timer);
+        pendingAcks.delete(req);
+        pending.resolve(m.ok ? { ok: true } : { ok: false, error: String(m.error ?? "Terminal is not ready") });
+      }
+      return;
+    }
     const ch = channels.get(Number(m.id));
     if (!ch) return;
     if (m.t === "attached") {
@@ -110,6 +181,9 @@ function connect() {
   sock.onclose = () => {
     if (ws !== sock) return;
     ws = null;
+    clearTimeout(pongTimer);
+    pongTimer = 0;
+    rejectPendingAcks("Connection closed");
     handlers?.onDisconnect();
     for (const entry of channels.values()) entry.cb.onReconnect();
     const delay = Math.min(4000, 200 * 2 ** retry++);
@@ -121,12 +195,15 @@ export function startMux(h: NonNullable<typeof handlers>) {
   handlers = h;
   connect();
   document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState === "visible" && (!ws || ws.readyState > WebSocket.OPEN)) {
-      retry = 0;
-      connect();
-    }
+    if (document.visibilityState === "visible") probeSocket();
   });
-  window.addEventListener("online", () => { retry = 0; connect(); });
+  window.addEventListener("online", () => probeSocket());
+  if (!livenessTimer) {
+    livenessTimer = window.setInterval(() => {
+      if (document.visibilityState !== "visible" || !ws || ws.readyState !== WebSocket.OPEN) return;
+      if (lastRx && Date.now() - lastRx > STALE_MS) probeSocket();
+    }, 15_000);
+  }
 }
 
 export function openChannel(params: AttachParams, cb: ChannelCallbacks): MuxChannel {
@@ -142,6 +219,26 @@ export function openChannel(params: AttachParams, cb: ChannelCallbacks): MuxChan
       if (ws?.readyState !== WebSocket.OPEN) return;
       ws.send(encodeMuxFrame(id, bytes));
     },
+    paste(data, enter) {
+      if (ws?.readyState !== WebSocket.OPEN) {
+        probeSocket();
+        return Promise.resolve({ ok: false, error: "Connection is reconnecting" });
+      }
+      const req = nextReq++;
+      return new Promise<PasteResult>((resolve) => {
+        const timer = window.setTimeout(() => {
+          pendingAcks.delete(req);
+          forceReconnect();
+          resolve({ ok: false, error: "Terminal did not respond" });
+        }, PASTE_TIMEOUT_MS);
+        pendingAcks.set(req, { resolve, timer });
+        if (!sendJson({ t: "paste", id, req, data, enter })) {
+          clearTimeout(timer);
+          pendingAcks.delete(req);
+          resolve({ ok: false, error: "Connection is not open" });
+        }
+      });
+    },
     resize(cols, rows) {
       entry.params.cols = cols;
       entry.params.rows = rows;
@@ -155,6 +252,7 @@ export function openChannel(params: AttachParams, cb: ChannelCallbacks): MuxChan
       entry.params.cols = cols;
       entry.params.rows = rows;
       if (ws?.readyState === WebSocket.OPEN) sendAttach(entry);
+      else probeSocket();
     },
     close() {
       if (!channels.delete(id)) return;
