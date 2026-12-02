@@ -7,7 +7,8 @@
     "start": "bun server/main.ts",
     "dev": "bun scripts/build.ts && HM_DEV=1 bun server/main.ts",
     "test": "bun test",
-    "check": "tsc --noEmit && bun test"
+    "lint": "bun scripts/lint.ts",
+    "check": "tsc --noEmit && bun scripts/lint.ts && bun test"
   },
   "dependencies": {
     "@xterm/addon-fit": "^0.11.0",

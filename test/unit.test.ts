@@ -2,12 +2,13 @@ import { test, expect } from "bun:test";
 import { encode, FrameReader, applyEvent, type Terminal } from "../server/core.ts";
 import { check, authConfig, type AuthConfig } from "../server/auth.ts";
 import { prepareHtml, renderMarkdownPage } from "../server/render.ts";
-import { resolveUnder, pickMain, titleOf, rootsFromEnv, labelRoots } from "../server/reports.ts";
+import { resolveUnder, pickMain, titleOf, rootsFromEnv, labelRoots, ReportIndex } from "../server/reports.ts";
+import { encodeMuxFrame, decodeMuxFrame } from "../shared/mux.ts";
 import { lastSaid } from "../server/peek.ts";
 import { slimTerminal, subsOf } from "../server/state.ts";
 import { observeScreen, screenForks } from "../shared/activity.js";
 import { kindOf, inbox, leadOf, userSpaces, userTerminals, homeLink, linkPattern, findTerm, type State, type T } from "../web/src/model.ts";
-import { mkdtempSync, mkdirSync, writeFileSync, symlinkSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, symlinkSync, rmSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -238,4 +239,49 @@ test("a Claude main turn counts when the report calls it Codex/done", () => {
   }, observed);
   expect(projected.app).toBe("claude-code");
   expect(kindOf(projected)).toBe("working");
+});
+
+test("mux frames round-trip channel id and binary payload", () => {
+  const payload = new Uint8Array([0x1b, 0x5b, 0x33, 0x31, 0x6d]);
+  const frame = encodeMuxFrame(70001, payload);
+  const decoded = decodeMuxFrame(frame);
+  expect(decoded?.id).toBe(70001);
+  expect(Array.from(decoded!.payload)).toEqual(Array.from(payload));
+  expect(decodeMuxFrame(new Uint8Array([1, 2, 3, 4]))).toBeNull();
+});
+
+test("ReportIndex incremental cache detects added files and deleted folders", async () => {
+  const rootDir = mkdtempSync(join(tmpdir(), "hm-reports-"));
+  try {
+    mkdirSync(join(rootDir, "alpha"), { recursive: true });
+    writeFileSync(join(rootDir, "alpha/report.md"), "# Alpha\n");
+    const idx = new ReportIndex([{ id: "0", label: "r", path: rootDir }]);
+    await idx.refresh();
+    expect(idx.groups.map((g) => g.name)).toEqual(["alpha"]);
+    expect(idx.groups[0].docs.length).toBe(1);
+
+    // Warm refresh keeps the same result.
+    await idx.refresh();
+    expect(idx.groups.map((g) => g.name)).toEqual(["alpha"]);
+
+    // Add a new file in an existing folder (bump dir mtime to defeat coarse FS timestamps).
+    writeFileSync(join(rootDir, "alpha/extra.html"), "<title>Extra</title>");
+    const future = new Date(Date.now() + 2000);
+    utimesSync(join(rootDir, "alpha"), future, future);
+    mkdirSync(join(rootDir, "beta"), { recursive: true });
+    writeFileSync(join(rootDir, "beta/index.html"), "<title>Beta</title>");
+    utimesSync(rootDir, future, future);
+    await idx.refresh();
+    expect(idx.groups.map((g) => g.name).sort()).toEqual(["alpha", "beta"]);
+    expect(idx.groups.find((g) => g.name === "alpha")!.docs.length).toBe(2);
+
+    // Delete beta and confirm it is pruned.
+    rmSync(join(rootDir, "beta"), { recursive: true, force: true });
+    const future2 = new Date(Date.now() + 4000);
+    utimesSync(rootDir, future2, future2);
+    await idx.refresh();
+    expect(idx.groups.map((g) => g.name)).toEqual(["alpha"]);
+  } finally {
+    rmSync(rootDir, { recursive: true, force: true });
+  }
 });

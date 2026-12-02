@@ -36,4 +36,13 @@ await Bun.write(join(dist, "sw.js"), sw);
 let total = 0;
 for (const f of await readdir(dist)) total += Bun.file(join(dist, f)).size;
 console.log(`built ${out.length} files, ${(total / 1024).toFixed(0)} KB, version ${version}`);
-for (const o of r.outputs) console.log(`  ${o.path.slice(dist.length + 1)} ${(o.size / 1024).toFixed(1)} KB`);
+const MAX_ENTRY_GZ = 25 * 1024;
+for (const o of r.outputs) {
+  const name = o.path.slice(dist.length + 1);
+  const gz = Bun.gzipSync(new Uint8Array(await o.arrayBuffer()), { level: 6 }).length;
+  console.log(`  ${name} ${(o.size / 1024).toFixed(1)} KB (${(gz / 1024).toFixed(1)} KB gz)`);
+  if (name === js && gz > MAX_ENTRY_GZ) {
+    console.error(`bundle budget exceeded: ${name} is ${(gz / 1024).toFixed(1)} KB gz (limit ${(MAX_ENTRY_GZ / 1024).toFixed(0)} KB gz)`);
+    process.exit(1);
+  }
+}
