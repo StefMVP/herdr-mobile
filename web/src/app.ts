@@ -970,7 +970,6 @@ function compose(addr: string, deliver: (text: string) => Promise<void>, initial
       timeEl: $("#mtime", el)!,
       stopBtn: $("#mstop", el) as HTMLButtonElement,
       cancelBtn: $("#mcancel", el) as HTMLButtonElement,
-      sendBtn: send,
       onState(next) {
         micState = next;
         syncSend();
@@ -1051,7 +1050,6 @@ type MicUI = {
   timeEl: HTMLElement;
   stopBtn: HTMLButtonElement;
   cancelBtn: HTMLButtonElement;
-  sendBtn: HTMLButtonElement;
   onState?: (state: MicState) => void;
 };
 let rec: { mr: MediaRecorder; stream: MediaStream; ui: MicUI; meter: () => void; tick: number; discarded: boolean } | null = null;
@@ -1060,7 +1058,7 @@ type MicState = "idle" | "rec" | "busy" | "retry";
 function micLook(ui: MicUI, state: MicState) {
   const { sheet: sh, btn, statusEl, stopBtn, cancelBtn } = ui;
   sh.classList.toggle("listening", state === "rec" || state === "busy");
-  for (const s of ["busy", "retry"]) btn.classList.toggle(s, state === s);
+  btn.classList.toggle("busy", state === "busy");
   btn.innerHTML = state === "busy" ? `${I.spin}<span>Transcribing…</span>` : `${I.mic}<span>Dictate</span>`;
   btn.setAttribute("aria-label", { idle: "Dictate", rec: "Stop dictation", busy: "Transcribing", retry: "Dictate" }[state]);
   if (state === "rec") {

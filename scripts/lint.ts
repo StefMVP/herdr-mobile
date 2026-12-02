@@ -84,8 +84,26 @@ for (const file of listTs("web/src")) {
   }
 }
 
+// 6. Reliable terminal delivery: compose must await delivery before clearing draft, and term reconnect must clear attached.
+{
+  const app = read("web/src/app.ts");
+  const composeIdx = app.indexOf("function compose(");
+  const composeBody = composeIdx >= 0 ? extractBlock(app, composeIdx) : "";
+  const deliverAt = composeBody.indexOf("await deliver(");
+  const clearAt = composeBody.indexOf("localStorage.removeItem(dk)");
+  if (deliverAt < 0 || clearAt < 0 || deliverAt > clearAt) {
+    fail("web/src/app.ts", "compose() must await deliver() before clearing the draft from localStorage");
+  }
+  const term = read("web/src/term.ts");
+  const recIdx = term.indexOf("onReconnect()");
+  const recBody = recIdx >= 0 ? extractBlock(term, recIdx) : "";
+  if (!recBody.includes("p.attached = false")) {
+    fail("web/src/term.ts", "onReconnect() must reset p.attached = false so detached channels cannot silently drop input");
+  }
+}
+
 if (errors.length) {
   console.error("Structural lint failed:\n" + errors.map((e) => `  - ${e}`).join("\n"));
   process.exit(1);
 }
-console.log("lint ok (5 structural checks passed)");
+console.log("lint ok (6 structural checks passed)");
