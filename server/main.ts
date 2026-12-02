@@ -5,6 +5,7 @@ import { renderMarkdownPage, prepareHtml } from "./render.ts";
 import { slimState } from "./state.ts";
 import { activityScreens, screenTarget } from "./activity.ts";
 import { SCREEN_INTERVAL } from "../shared/activity.js";
+import { encodeMuxFrame, decodeMuxFrame } from "../shared/mux.ts";
 import { refreshBots } from "./bots.ts";
 import { lastSaid } from "./peek.ts";
 import { closeTerminal, closeSpace, newSpace, folders, dictate, dictationRequest } from "./app.ts";
@@ -35,9 +36,8 @@ core.run();
 index.refresh();
 setInterval(() => index.refresh(), 120_000);
 
-// ---- live state to browsers (SSE + multiplexed WebSocket) ----
-const subscribers = new Set<(chunk: string) => void>();
-const muxClients = new Set<Bun.ServerWebSocket<WsData>>();
+// ---- live state to browsers (multiplexed WebSocket) ----
+const muxClients = new Set<Bun.ServerWebSocket<MuxWsData>>();
 const peekCache = new Map<string, string>();
 let stateJson = "";
 let stateDigest = "";
@@ -52,8 +52,6 @@ function flushPush() {
   if (digest === stateDigest && stateJson) return;
   stateDigest = digest;
   stateJson = JSON.stringify(s);
-  const sse = `data: ${stateJson}\n\n`;
-  for (const sub of subscribers) sub(sse);
   if (muxClients.size) {
     const msg = `{"t":"state","data":${stateJson}}`;
     for (const ws of muxClients) { try { ws.sendText(msg); } catch {} }
@@ -99,7 +97,6 @@ setInterval(pollAgentScreens, SCREEN_INTERVAL);
 refreshBots();
 setInterval(() => { if (refreshBots()) schedulePush(); }, 3000);
 setInterval(() => {
-  for (const s of subscribers) s(`: ping\n\n`);
   for (const ws of muxClients) { try { ws.sendText('{"t":"ping"}'); } catch {} }
 }, 20_000);
 
@@ -210,17 +207,8 @@ function getReportsPayload() {
   return reportsCache;
 }
 
-// ---- terminal sockets (single /ws/term + multiplexed /ws/mux) ----
-type TermWsData = { kind: "term"; terminal: string; cols: number; rows: number; channel: number; display: { bg: string; fg: string; cursor: string } };
-type MuxWsData = { kind: "mux"; login: string; device: string; channels: Map<number, number> };
-type WsData = TermWsData | MuxWsData;
-
-function muxFrame(id: number, bytes: Uint8Array): Uint8Array {
-  const out = new Uint8Array(4 + bytes.length);
-  new DataView(out.buffer).setUint32(0, id, true);
-  out.set(bytes, 4);
-  return out;
-}
+// ---- multiplexed WebSocket (/ws/mux) ----
+type MuxWsData = { login: string; device: string; channels: Map<number, number> };
 
 function mePayload(login: string, device: string) {
   return { login, device, core: core.hello?.core?.name ?? null, up: core.up, home: HOME_FILES ? HOME.path : null, links: LINK_PREFIXES, features: FEATURES };
@@ -228,7 +216,7 @@ function mePayload(login: string, device: string) {
 
 const hexColor = (v: unknown, d: string) => (typeof v === "string" && /^#[0-9a-f]{6}$/i.test(v) ? v : d);
 
-const server = Bun.serve<WsData>({
+const server = Bun.serve<MuxWsData>({
   hostname: "127.0.0.1",
   port: PORT,
   idleTimeout: 120,
@@ -241,29 +229,8 @@ const server = Bun.serve<WsData>({
     if (p === "/ws/mux") {
       const origin = req.headers.get("origin");
       if (origin && origin !== `https://${req.headers.get("host")}`) return new Response("bad origin", { status: 403 });
-      if (server.upgrade(req, { data: { kind: "mux", login: verdict.login, device: verdict.device, channels: new Map() } })) return;
+      if (server.upgrade(req, { data: { login: verdict.login, device: verdict.device, channels: new Map() } })) return;
       return new Response("upgrade failed", { status: 400 });
-    }
-    if (p === "/ws/term") {
-      const origin = req.headers.get("origin");
-      if (origin && origin !== `https://${req.headers.get("host")}`) return new Response("bad origin", { status: 403 });
-      const terminal = url.searchParams.get("t") ?? "";
-      const cols = clamp(Number(url.searchParams.get("cols")), 20, 400, 80);
-      const rows = clamp(Number(url.searchParams.get("rows")), 5, 200, 24);
-      const fg = hexColor(url.searchParams.get("fg"), "#e6e6ea");
-      const display = { bg: hexColor(url.searchParams.get("bg"), "#1f2026"), fg, cursor: fg };
-      if (server.upgrade(req, { data: { kind: "term", terminal, cols, rows, channel: -1, display } })) return;
-      return new Response("upgrade failed", { status: 400 });
-    }
-    if (p === "/api/events") {
-      let ctl: ReadableStreamDefaultController<string>;
-      const push = (s: string) => { try { ctl.enqueue(s); } catch {} };
-      const stream = new ReadableStream<string>({
-        start(c) { ctl = c; c.enqueue(`retry: 1500\ndata: ${stateJson || JSON.stringify(slimState(core, peekCache))}\n\n`); subscribers.add(push); },
-        cancel() { subscribers.delete(push); },
-      });
-      req.signal.addEventListener("abort", () => subscribers.delete(push));
-      return new Response(stream, { headers: { "content-type": "text/event-stream", "cache-control": "no-store", "x-accel-buffering": "no" } });
     }
     if (p === "/api/state") return json(req, slimState(core, peekCache));
     if (p === "/api/me") return json(req, mePayload(verdict.login, verdict.device));
@@ -288,7 +255,6 @@ const server = Bun.serve<WsData>({
       if (!g) return json(req, { error: "not found" }, 404);
       return json(req, { ...slimGroup(g), path: index.rootById(g.root)!.path, docs: g.docs.slice(0, 300).map((f) => ({ p: f.p, k: f.kind, t: f.title, s: f.size, m: f.mtime })), images: g.images.map((f) => ({ p: f.p, s: f.size, m: f.mtime })) });
     }
-    if (p === "/api/templates") return json(req, await core.call("templates.list", {}).catch(() => ({ templates: [] })));
     if (p === "/api/read") {
       const t = url.searchParams.get("t") ?? "";
       try { return json(req, await core.call("terminal.read", { terminal: t, lines: clamp(Number(url.searchParams.get("lines")), 0, 5000, 400) })); }
@@ -297,25 +263,6 @@ const server = Bun.serve<WsData>({
     if (p === "/api/folders") {
       const open = (core.doc?.spaces ?? []).flatMap((s: { machine?: string; folder?: string }) => !s.machine && s.folder ? [s.folder] : []);
       return json(req, await folders({ open }));
-    }
-    if (p === "/api/peek") {
-      const ts = (url.searchParams.get("t") ?? "").split(",").filter(Boolean).slice(0, 24);
-      const out: Record<string, string> = {};
-      const missing: string[] = [];
-      for (const t of ts) {
-        const hit = peekCache.get(t);
-        if (hit !== undefined) out[t] = hit; else missing.push(t);
-      }
-      if (missing.length) {
-        await Promise.all(missing.map(async (t) => {
-          try {
-            const said = lastSaid(String((await core.call("terminal.read", { terminal: t, lines: 0 }, 5000) as any)?.text ?? ""));
-            out[t] = said;
-            if (said) peekCache.set(t, said);
-          } catch {}
-        }));
-      }
-      return json(req, out);
     }
     if (p.startsWith("/api/") && req.method === "POST") {
       if (!sameOriginWrite(req)) return new Response("forbidden", { status: 403 });
@@ -341,105 +288,77 @@ const server = Bun.serve<WsData>({
   },
   websocket: {
     perMessageDeflate: true,
-    async open(ws) {
+    open(ws) {
       const d = ws.data;
-      if (d.kind === "mux") {
-        muxClients.add(ws);
-        ws.sendText(JSON.stringify({ t: "me", data: mePayload(d.login, d.device) }));
-        ws.sendText(`{"t":"state","data":${stateJson || JSON.stringify(slimState(core, peekCache))}}`);
-        return;
-      }
-      try {
-        const a = await core.attach(d.terminal, d.cols, d.rows, {
-          data: (bytes) => { ws.sendBinary(bytes); core.credit(d.channel, bytes.length); },
-          closed: (why) => { try { ws.send(JSON.stringify({ t: "closed", why })); ws.close(1000, "closed"); } catch {} },
-        }, 400, d.display);
-        d.channel = a.channel;
-        ws.send(JSON.stringify({ t: "attached", terminal: a.terminal }));
-        core.send(d.channel, FOCUS, new Uint8Array([1]));
-      } catch (e) {
-        ws.send(JSON.stringify({ t: "error", message: (e as Error).message }));
-        ws.close(1011, "attach failed");
-      }
+      muxClients.add(ws);
+      ws.sendText(JSON.stringify({ t: "me", data: mePayload(d.login, d.device) }));
+      ws.sendText(`{"t":"state","data":${stateJson || JSON.stringify(slimState(core, peekCache))}}`);
     },
     async message(ws, msg) {
       const d = ws.data;
-      if (d.kind === "mux") {
-        if (typeof msg !== "string") {
-          const buf = msg instanceof Uint8Array ? msg : new Uint8Array(msg as ArrayBuffer);
-          if (buf.byteLength < 5) return;
-          const id = new DataView(buf.buffer, buf.byteOffset, 4).getUint32(0, true);
-          const ch = d.channels.get(id);
-          if (ch != null) core.send(ch, DATA, buf.subarray(4));
-          return;
-        }
-        let m: any;
-        try { m = JSON.parse(msg); } catch { return; }
-        const id = Number(m.id);
-        if (m.t === "attach") {
-          const prev = d.channels.get(id);
-          if (prev != null) { core.detach(prev); d.channels.delete(id); }
-          const terminal = String(m.terminal ?? "");
-          const cols = clamp(m.cols, 20, 400, 80);
-          const rows = clamp(m.rows, 5, 200, 24);
-          const history = clamp(m.history, 0, 2000, 400);
-          const fg = hexColor(m.fg, "#e6e6ea");
-          const display = { bg: hexColor(m.bg, "#1f2026"), fg, cursor: fg };
-          try {
-            let ch = -1;
-            const a = await core.attach(terminal, cols, rows, {
-              data: (bytes) => {
-                if (d.channels.get(id) !== ch) return;
-                try { ws.sendBinary(muxFrame(id, bytes)); } catch {}
-                core.credit(ch, bytes.length);
-              },
-              closed: (why) => {
-                if (d.channels.get(id) === ch) d.channels.delete(id);
-                try { ws.sendText(JSON.stringify({ t: "closed", id, why })); } catch {}
-              },
-            }, history, display);
-            ch = a.channel;
-            if (!muxClients.has(ws)) { core.detach(ch); return; }
-            d.channels.set(id, ch);
-            ws.sendText(JSON.stringify({ t: "attached", id, terminal: a.terminal }));
-            core.send(ch, FOCUS, new Uint8Array([1]));
-          } catch (e) {
-            try { ws.sendText(JSON.stringify({ t: "error", id, message: (e as Error).message })); } catch {}
-          }
-          return;
-        }
-        if (m.t === "detach") {
-          const ch = d.channels.get(id);
-          if (ch != null) { d.channels.delete(id); core.detach(ch); }
-          return;
-        }
-        if (m.t === "resize") {
-          const ch = d.channels.get(id);
-          if (ch != null) core.resize(ch, clamp(m.cols, 20, 400, 80), clamp(m.rows, 5, 200, 24));
-          return;
-        }
-        if (m.t === "focus") {
-          const ch = d.channels.get(id);
-          if (ch != null) core.send(ch, FOCUS, new Uint8Array([m.on ? 1 : 0]));
-          return;
+      if (typeof msg !== "string") {
+        const frame = decodeMuxFrame(msg instanceof Uint8Array ? msg : new Uint8Array(msg as ArrayBuffer));
+        if (!frame) return;
+        const ch = d.channels.get(frame.id);
+        if (ch != null) core.send(ch, DATA, frame.payload);
+        return;
+      }
+      let m: any;
+      try { m = JSON.parse(msg); } catch { return; }
+      const id = Number(m.id);
+      if (m.t === "attach") {
+        const prev = d.channels.get(id);
+        if (prev != null) { core.detach(prev); d.channels.delete(id); }
+        const terminal = String(m.terminal ?? "");
+        const cols = clamp(m.cols, 20, 400, 80);
+        const rows = clamp(m.rows, 5, 200, 24);
+        const history = clamp(m.history, 0, 2000, 400);
+        const fg = hexColor(m.fg, "#e6e6ea");
+        const display = { bg: hexColor(m.bg, "#1f2026"), fg, cursor: fg };
+        try {
+          let ch = -1;
+          const a = await core.attach(terminal, cols, rows, {
+            data: (bytes) => {
+              if (d.channels.get(id) !== ch) return;
+              try { ws.sendBinary(encodeMuxFrame(id, bytes)); } catch {}
+              core.credit(ch, bytes.length);
+            },
+            closed: (why) => {
+              if (d.channels.get(id) === ch) d.channels.delete(id);
+              try { ws.sendText(JSON.stringify({ t: "closed", id, why })); } catch {}
+            },
+          }, history, display);
+          ch = a.channel;
+          if (!muxClients.has(ws)) { core.detach(ch); return; }
+          d.channels.set(id, ch);
+          ws.sendText(JSON.stringify({ t: "attached", id, terminal: a.terminal }));
+          core.send(ch, FOCUS, new Uint8Array([1]));
+        } catch (e) {
+          try { ws.sendText(JSON.stringify({ t: "error", id, message: (e as Error).message })); } catch {}
         }
         return;
       }
-      if (d.channel < 0) return;
-      if (typeof msg !== "string") { core.send(d.channel, DATA, new Uint8Array(msg as any)); return; }
-      const m = JSON.parse(msg);
-      if (m.t === "resize") core.resize(d.channel, clamp(m.cols, 20, 400, 80), clamp(m.rows, 5, 200, 24));
-      else if (m.t === "focus") core.send(d.channel, FOCUS, new Uint8Array([m.on ? 1 : 0]));
+      if (m.t === "detach") {
+        const ch = d.channels.get(id);
+        if (ch != null) { d.channels.delete(id); core.detach(ch); }
+        return;
+      }
+      if (m.t === "resize") {
+        const ch = d.channels.get(id);
+        if (ch != null) core.resize(ch, clamp(m.cols, 20, 400, 80), clamp(m.rows, 5, 200, 24));
+        return;
+      }
+      if (m.t === "focus") {
+        const ch = d.channels.get(id);
+        if (ch != null) core.send(ch, FOCUS, new Uint8Array([m.on ? 1 : 0]));
+        return;
+      }
     },
     close(ws) {
       const d = ws.data;
-      if (d.kind === "mux") {
-        muxClients.delete(ws);
-        for (const ch of d.channels.values()) core.detach(ch);
-        d.channels.clear();
-        return;
-      }
-      if (d.channel >= 0) core.detach(d.channel);
+      muxClients.delete(ws);
+      for (const ch of d.channels.values()) core.detach(ch);
+      d.channels.clear();
     },
   },
 });

@@ -148,7 +148,7 @@ export async function dictate(audio: Uint8Array, failedDir = DICTATION_DIR): Pro
     throw e;
   }
 }
-function isPcm16kMonoWav(b: Uint8Array): boolean {
+export function isPcm16kMonoWav(b: Uint8Array): boolean {
   if (b.length < 44) return false;
   if (b[0] !== 0x52 || b[1] !== 0x49 || b[2] !== 0x46 || b[3] !== 0x46) return false; // RIFF
   if (b[8] !== 0x57 || b[9] !== 0x41 || b[10] !== 0x56 || b[11] !== 0x45) return false; // WAVE

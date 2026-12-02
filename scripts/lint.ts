@@ -1,0 +1,91 @@
+// Structural performance and mobile-responsiveness checks run by `bun run check`.
+import { readdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+
+const root = join(import.meta.dir, "..");
+const errors: string[] = [];
+const fail = (file: string, msg: string) => errors.push(`${file}: ${msg}`);
+
+function read(rel: string): string {
+  return readFileSync(join(root, rel), "utf8");
+}
+
+function listTs(dir: string): string[] {
+  return readdirSync(join(root, dir))
+    .filter((f) => f.endsWith(".ts") && !f.endsWith(".d.ts"))
+    .map((f) => `${dir}/${f}`);
+}
+
+/** Extract brace-delimited block starting at the first '{' at or after `from`. */
+function extractBlock(src: string, from: number): string {
+  const start = src.indexOf("{", from);
+  if (start < 0) return "";
+  let depth = 0;
+  for (let i = start; i < src.length; i++) {
+    const c = src[i];
+    if (c === "{") depth++;
+    else if (c === "}" && --depth === 0) return src.slice(start, i + 1);
+  }
+  return src.slice(start);
+}
+
+// 1. Server: no synchronous subprocesses (blocks all WebSockets and HTTP requests on Bun's event loop).
+for (const file of listTs("server")) {
+  const src = read(file);
+  if (/\b(?:Bun\.spawnSync|spawnSync|execFileSync|execSync)\s*\(/.test(src)) {
+    fail(file, "avoid synchronous subprocesses in server/; use async Bun.spawn()");
+  }
+}
+
+// 2. Web touchmove handlers: no layout-reflow reads or innerHTML rewrites on every frame.
+for (const file of listTs("web/src")) {
+  const src = read(file);
+  const re = /addEventListener\(\s*["']touchmove["']\s*,/g;
+  for (let m; (m = re.exec(src)); ) {
+    const body = extractBlock(src, m.index);
+    if (/\b(?:querySelector|getBoundingClientRect|clientHeight|clientWidth|offsetHeight|offsetWidth)\b/.test(body)) {
+      // Allow scroll-containment check inside sheet backdrop guard (only runs on non-scrolling sheets).
+      if (!body.includes("scrollHeight")) {
+        fail(file, "touchmove handler reads layout or queries DOM; cache dimensions on touchstart/resize");
+      }
+    }
+  }
+}
+
+// 3. Web row builders: no localStorage reads or JSON.parse inside per-row template functions.
+{
+  const app = read("web/src/app.ts");
+  for (const fn of ["rowHtml", "spaceRowHtml", "groupRow"]) {
+    const idx = app.indexOf(`function ${fn}(`);
+    if (idx < 0) continue;
+    const body = extractBlock(app, idx);
+    if (/\b(?:localStorage|JSON\.parse)\b/.test(body)) {
+      fail("web/src/app.ts", `${fn}() reads localStorage/JSON.parse per row; compute once per draw`);
+    }
+  }
+  // 4. No /api/me fetch waterfall on the client (me arrives on /ws/mux connect).
+  if (/fetch\(\s*["'`]\/api\/me["'`]/.test(app)) {
+    fail("web/src/app.ts", "do not fetch /api/me on the client; read ME from /ws/mux");
+  }
+}
+
+// 5. Service Worker + build contract: navigate stays network-first, immutable chunks stay cache-first and precached.
+{
+  const sw = read("web/public/sw.js");
+  if (!/mode === ["']navigate["'][\s\S]{0,200}fetch\(e\.request\)/.test(sw)) {
+    fail("web/public/sw.js", "navigate requests must stay network-first so phones pick up new builds");
+  }
+  if (!/chunk-/.test(sw)) {
+    fail("web/public/sw.js", "immutable hashed chunks must be served cache-first (no background re-fetch)");
+  }
+  const build = read("scripts/build.ts");
+  if (!/\.\.\.out\.map\(/.test(build)) {
+    fail("scripts/build.ts", "SHELL precache must include all built chunks (including lazy xterm chunk)");
+  }
+}
+
+if (errors.length) {
+  console.error("Structural lint failed:\n" + errors.map((e) => `  - ${e}`).join("\n"));
+  process.exit(1);
+}
+console.log("lint ok (5 structural checks passed)");

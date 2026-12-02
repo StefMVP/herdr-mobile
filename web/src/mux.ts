@@ -1,5 +1,6 @@
 // Single persistent multiplexed WebSocket for live state, server config, and terminal channels.
 import type { State, Me } from "./model.ts";
+import { encodeMuxFrame, decodeMuxFrame } from "../../shared/mux.ts";
 
 export type MeInfo = Me & {
   login?: string;
@@ -88,10 +89,8 @@ function connect() {
 
   sock.onmessage = (e) => {
     if (typeof e.data !== "string") {
-      const buf = new Uint8Array(e.data as ArrayBuffer);
-      if (buf.byteLength < 5) return;
-      const id = new DataView(buf.buffer, buf.byteOffset, 4).getUint32(0, true);
-      channels.get(id)?.cb.onData(buf.subarray(4));
+      const frame = decodeMuxFrame(new Uint8Array(e.data as ArrayBuffer));
+      if (frame) channels.get(frame.id)?.cb.onData(frame.payload);
       return;
     }
     let m: any;
@@ -141,10 +140,7 @@ export function openChannel(params: AttachParams, cb: ChannelCallbacks): MuxChan
     id,
     send(bytes) {
       if (ws?.readyState !== WebSocket.OPEN) return;
-      const out = new Uint8Array(4 + bytes.length);
-      new DataView(out.buffer).setUint32(0, id, true);
-      out.set(bytes, 4);
-      ws.send(out);
+      ws.send(encodeMuxFrame(id, bytes));
     },
     resize(cols, rows) {
       entry.params.cols = cols;
