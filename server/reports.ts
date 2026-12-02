@@ -80,11 +80,29 @@ export function pickMain(docs: FileEntry[]): FileEntry | null {
     ?? shallow.find((d) => d.kind === "html") ?? shallow.find((d) => d.kind === "md") ?? shallow[0] ?? null;
 }
 
+type CachedDir = {
+  mtimeMs: number;
+  subdirs: string[];
+  files: { name: string; kind: Kind; size: number; mtime: number }[];
+};
+
+async function runPool<T>(items: T[], limit: number, fn: (item: T) => Promise<void>) {
+  let i = 0;
+  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (i < items.length) {
+      const idx = i++;
+      await fn(items[idx]);
+    }
+  });
+  await Promise.all(workers);
+}
+
 export class ReportIndex {
   groups: Group[] = [];
   scannedAt = 0;
   scanMs = 0;
   private titles = new Map<string, { mtime: number; title?: string }>();
+  private dirCache = new Map<string, CachedDir>();
   private scanning: Promise<void> | null = null;
   constructor(public roots: Root[]) {}
 
@@ -98,48 +116,108 @@ export class ReportIndex {
   private async scan() {
     const t0 = performance.now();
     const groups = new Map<string, Group>();
+    const seenDirs = new Set<string>();
     let count = 0;
-    for (const root of this.roots) {
-      const walk = async (dir: string, depth: number) => {
-        if (count > MAX_FILES || depth > 8) return;
+
+    // Bounded-concurrency worker queue for directory walking across all roots in parallel.
+    const queue: { root: Root; dir: string; depth: number }[] = this.roots.map((root) => ({ root, dir: root.path, depth: 0 }));
+    const CONCURRENCY = 24;
+    let active = 0;
+
+    const processDir = async (root: Root, dir: string, depth: number) => {
+      if (count > MAX_FILES || depth > 8) return;
+      let dirMtime = -1;
+      try { dirMtime = (await stat(dir)).mtimeMs; } catch { return; }
+      seenDirs.add(dir);
+
+      let cached = this.dirCache.get(dir);
+      if (!cached || cached.mtimeMs !== dirMtime) {
         let ents;
         try { ents = await readdir(dir, { withFileTypes: true }); } catch { return; }
+        const subdirs: string[] = [];
+        const fileCandidates: { name: string; full: string; kind: Kind }[] = [];
+        let dirImgs = 0;
         for (const e of ents) {
           if (e.name.startsWith(".") && e.name !== ".") continue;
           const full = join(dir, e.name);
-          if (e.isDirectory()) { if (!SKIP.has(e.name)) await walk(full, depth + 1); continue; }
+          if (e.isDirectory()) {
+            if (!SKIP.has(e.name)) subdirs.push(full);
+            continue;
+          }
           if (!e.isFile()) continue;
           const kind = KINDS[extname(e.name).toLowerCase()];
           if (!kind) continue;
-          const rel = relative(root.path, full);
-          const first = rel.includes("/") ? rel.slice(0, rel.indexOf("/")) : "";
-          const key = `${root.id}:${first || rel}`;
-          let g = groups.get(key);
-          if (!g) {
-            g = { key, root: root.id, dir: first, name: first || rel, mtime: 0, main: null, docs: [], images: [], imageCount: 0 };
-            groups.set(key, g);
-          }
-          if (kind === "img" && ++g.imageCount > IMAGES_PER_GROUP * 3) continue;
-          let st;
-          try { st = await stat(full); } catch { continue; }
-          count++;
-          const f: FileEntry = { p: rel, kind, size: st.size, mtime: Math.round(st.mtimeMs) };
-          g.mtime = Math.max(g.mtime, f.mtime);
-          if (kind === "img") g.images.push(f); else g.docs.push(f);
+          if (kind === "img" && ++dirImgs > IMAGES_PER_GROUP * 3) continue;
+          fileCandidates.push({ name: e.name, full, kind });
         }
+        const files: CachedDir["files"] = [];
+        await Promise.all(fileCandidates.map(async (fc) => {
+          try {
+            const st = await stat(fc.full);
+            files.push({ name: fc.name, kind: fc.kind, size: st.size, mtime: Math.round(st.mtimeMs) });
+          } catch {}
+        }));
+        cached = { mtimeMs: dirMtime, subdirs, files };
+        this.dirCache.set(dir, cached);
+      }
+
+      for (const sub of cached.subdirs) queue.push({ root, dir: sub, depth: depth + 1 });
+
+      for (const f of cached.files) {
+        if (count > MAX_FILES) break;
+        const full = join(dir, f.name);
+        const rel = relative(root.path, full);
+        const first = rel.includes("/") ? rel.slice(0, rel.indexOf("/")) : "";
+        const key = `${root.id}:${first || rel}`;
+        let g = groups.get(key);
+        if (!g) {
+          g = { key, root: root.id, dir: first, name: first || rel, mtime: 0, main: null, docs: [], images: [], imageCount: 0 };
+          groups.set(key, g);
+        }
+        if (f.kind === "img" && ++g.imageCount > IMAGES_PER_GROUP * 3) continue;
+        count++;
+        const entry: FileEntry = { p: rel, kind: f.kind, size: f.size, mtime: f.mtime };
+        g.mtime = Math.max(g.mtime, entry.mtime);
+        if (f.kind === "img") g.images.push(entry); else g.docs.push(entry);
+      }
+    };
+
+    await new Promise<void>((resolve) => {
+      const pump = () => {
+        while (active < CONCURRENCY && queue.length > 0) {
+          const item = queue.pop()!;
+          active++;
+          processDir(item.root, item.dir, item.depth).finally(() => {
+            active--;
+            if (queue.length > 0) pump();
+            else if (active === 0) resolve();
+          });
+        }
+        if (active === 0 && queue.length === 0) resolve();
       };
-      await walk(root.path, 0);
+      pump();
+    });
+
+    // Prune deleted directories from dirCache.
+    for (const dir of this.dirCache.keys()) {
+      if (!seenDirs.has(dir)) this.dirCache.delete(dir);
     }
+
     const list = [...groups.values()];
+    const titleJobs: { root: Root; g: Group }[] = [];
     for (const g of list) {
       g.images.sort((a, b) => b.mtime - a.mtime);
       g.images = g.images.slice(0, IMAGES_PER_GROUP);
       g.docs.sort((a, b) => b.mtime - a.mtime);
       g.main = pickMain(g.docs) ?? g.images[0] ?? null;
-      const root = this.rootById(g.root)!;
-      if (g.main && (g.main.kind === "html" || g.main.kind === "md")) await this.title(root, g.main);
-      if (g.main?.title && g.dir === "") g.name = g.main.title;
+      if (g.main && (g.main.kind === "html" || g.main.kind === "md")) {
+        titleJobs.push({ root: this.rootById(g.root)!, g });
+      }
     }
+    await runPool(titleJobs, 16, async ({ root, g }) => {
+      await this.title(root, g.main!);
+      if (g.main?.title && g.dir === "") g.name = g.main.title;
+    });
     list.sort((a, b) => b.mtime - a.mtime);
     this.groups = list;
     this.scannedAt = Date.now();
@@ -158,7 +236,8 @@ export class ReportIndex {
     const g = this.groups.find((x) => x.key === key);
     if (!g) return null;
     const root = this.rootById(g.root)!;
-    for (const d of g.docs.slice(0, 200)) if (d.kind === "html" || d.kind === "md") await this.title(root, d);
+    const docs = g.docs.slice(0, 200).filter((d) => d.kind === "html" || d.kind === "md");
+    await runPool(docs, 16, (d) => this.title(root, d));
     return g;
   }
 }

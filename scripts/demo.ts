@@ -64,11 +64,23 @@ const TRANSCRIPT = [
 ].join("\r\n");
 
 const json = (v: unknown) => new Response(JSON.stringify(v), { headers: { "content-type": "application/json" } });
-Bun.serve({
+const muxFrame = (id: number, bytes: Uint8Array) => {
+  const out = new Uint8Array(4 + bytes.length);
+  new DataView(out.buffer).setUint32(0, id, true);
+  out.set(bytes, 4);
+  return out;
+};
+const demoMe = { login: "demo@example.com", device: "phone", core: "devbox", up: true, home: null, links: [], features: { app: true, dictate: true, botRead: true } };
+for (const term of terminals) {
+  const p = peek[String(term.a)];
+  if (p) (term as Record<string, unknown>).peek = p;
+}
+Bun.serve<{ kind: "mux" | "term"; timer?: Timer }>({
   hostname: "127.0.0.1", port: PORT,
   async fetch(req, server) {
     const p = new URL(req.url).pathname;
-    if (p === "/ws/term") return server.upgrade(req) ? undefined : new Response("upgrade", { status: 400 });
+    if (p === "/ws/mux") return server.upgrade(req, { data: { kind: "mux" } }) ? undefined : new Response("upgrade", { status: 400 });
+    if (p === "/ws/term") return server.upgrade(req, { data: { kind: "term" } }) ? undefined : new Response("upgrade", { status: 400 });
     if (p === "/api/events") {
       // HM_DEMO_TICK=ms sends the state again at that interval, like busy agents do.
       const tick = Number(process.env.HM_DEMO_TICK ?? 0);
@@ -82,7 +94,7 @@ Bun.serve({
       }), { headers: { "content-type": "text/event-stream" } });
     }
     if (p === "/api/state") return json(state);
-    if (p === "/api/me") return json({ login: "demo@example.com", device: "phone", core: "devbox", up: true, home: null, links: [], features: { app: true, dictate: true, botRead: true } });
+    if (p === "/api/me") return json(demoMe);
     if (p === "/api/reports") return json(reports);
     if (p === "/api/peek") return json(peek);
     if (p === "/api/folders") return json({
@@ -90,14 +102,34 @@ Bun.serve({
       projects: [{ path: "/home/user/code/api", name: "api" }, { path: "/home/user/Work/localexile", name: "localexile" }],
     });
     if (p === "/api/read") return json({ text: TRANSCRIPT.replace(/\x1b\[[0-9;]*m/g, "") });
+    if (p === "/api/put") return json({ path: "/tmp/demo-photo.jpg" });
+    if (p === "/api/dictate") return json({ text: "Ship the mobile speed update and run checks." });
     if (req.method === "POST") return json({ ok: true });
     if (p.startsWith("/f/")) return new Response("<h1>Sample report</h1>", { headers: { "content-type": "text/html" } });
     const file = Bun.file(join(DIST, p === "/" ? "index.html" : p.slice(1)));
     return (await file.exists()) && !p.includes("..") ? new Response(file) : new Response(Bun.file(join(DIST, "index.html")));
   },
   websocket: {
-    open(ws) { ws.send(JSON.stringify({ t: "attached", terminal: "t1" })); ws.send(new TextEncoder().encode(TRANSCRIPT)); },
-    message() {},
+    open(ws) {
+      if (ws.data.kind === "mux") {
+        ws.sendText(JSON.stringify({ t: "me", data: demoMe }));
+        ws.sendText(JSON.stringify({ t: "state", data: state }));
+        const tick = Number(process.env.HM_DEMO_TICK ?? 0);
+        if (tick) ws.data.timer = setInterval(() => { try { ws.sendText(JSON.stringify({ t: "state", data: { ...state, at: Date.now() } })); } catch { clearInterval(ws.data.timer); } }, tick);
+        return;
+      }
+      ws.send(JSON.stringify({ t: "attached", terminal: "t1" }));
+      ws.send(new TextEncoder().encode(TRANSCRIPT));
+    },
+    message(ws, msg) {
+      if (ws.data.kind !== "mux" || typeof msg !== "string") return;
+      const m = JSON.parse(msg);
+      if (m.t === "attach") {
+        ws.sendText(JSON.stringify({ t: "attached", id: m.id, terminal: m.terminal }));
+        ws.sendBinary(muxFrame(m.id, new TextEncoder().encode(TRANSCRIPT)));
+      }
+    },
+    close(ws) { clearInterval(ws.data.timer); },
   },
 });
 console.log(`demo on http://127.0.0.1:${PORT}`);

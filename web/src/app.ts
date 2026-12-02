@@ -1,6 +1,7 @@
 import "@xterm/xterm/css/xterm.css";
 import "./styles.css";
-import { type State, type T, type Space, type Node, type Kind, inbox, kindOf, disconnectedState, counts, activeInSpace, spaceTerminals, ago, placeOf, homeLink, findTerm as findTermIn, linkPattern, type Me, rowTitle, terminalsIn, leadOf, type Bot, userSpaces, userTerminals, matchFolders, type FolderList } from "./model.ts";
+import { type State, type T, type Space, type Node, type Kind, inbox, kindOf, disconnectedState, counts, activeInSpace, spaceTerminals, ago, placeOf, homeLink, findTerm as findTermIn, linkPattern, rowTitle, terminalsIn, leadOf, type Bot, userSpaces, userTerminals, matchFolders, type FolderList } from "./model.ts";
+import { startMux, type MeInfo } from "./mux.ts";
 
 // ---------- helpers ----------
 const $ = <E extends Element = HTMLElement>(sel: string, root: ParentNode = document) => root.querySelector(sel) as E | null;
@@ -64,15 +65,24 @@ function applyTheme() {
 applyTheme();
 matchMedia("(prefers-color-scheme: light)").addEventListener("change", applyTheme);
 
-// ---------- this server: home folder for links, optional tools ----------
-let ME: Me & { features: { app: boolean; dictate: boolean; botRead: boolean } } = { home: null, links: [], features: { app: false, dictate: false, botRead: false } };
-const meReady = fetch("/api/me").then((r) => r.json()).then((j) => { ME = { ...ME, ...j }; }).catch(() => {});
+// ---------- this server: home folder for links, optional tools (hydrated from cache, updated over mux) ----------
+const DEFAULT_ME: MeInfo = { home: null, links: [], features: { app: false, dictate: false, botRead: false } };
+function loadCached<X>(key: string, fallback: X): X {
+  try { const raw = localStorage.getItem(key); return raw ? { ...fallback, ...JSON.parse(raw) } : fallback; } catch { return fallback; }
+}
+let ME: MeInfo = loadCached("hm.me", DEFAULT_ME);
+const meListeners = new Set<() => void>();
 
-// ---------- live state ----------
-let S: State = { up: false, core: null, at: 0, spaces: [], terminals: [] };
+// ---------- live state (hydrated synchronously from localStorage for 0 ms first paint) ----------
+let S: State = loadCached<State>("hm.state", { up: false, core: null, at: 0, spaces: [], terminals: [] });
 const listeners = new Set<() => void>();
 let prevKinds = new Map<string, Kind>();
 let first = true;
+let stateSaveTimer = 0;
+function persistState(s: State) {
+  clearTimeout(stateSaveTimer);
+  stateSaveTimer = window.setTimeout(() => { try { localStorage.setItem("hm.state", JSON.stringify(s)); } catch {} }, 400);
+}
 const findTerm = (key: string) => findTermIn(S, key);
 // A redraw during a touch removes the touched row, so its touchend is lost and a tap becomes a hold.
 // While a finger is down, keep the state and draw when the finger lifts.
@@ -84,16 +94,25 @@ document.addEventListener("touchend", lift, { passive: true, capture: true });
 document.addEventListener("touchcancel", lift, { passive: true, capture: true });
 
 function connect() {
-  const es = new EventSource("/api/events");
-  es.onmessage = (e) => {
-    const next = JSON.parse(e.data) as State;
-    notice(next);
-    S = next;
-    const c = counts(S, userTerminals(S));
-    (navigator as any).setAppBadge?.(c.needs + c.done + unreadBots().length)?.catch?.(() => {});
-    redraw();
-  };
-  es.onerror = () => { S = disconnectedState(S); for (const fn of listeners) fn(); };
+  startMux({
+    onMe(nextMe) {
+      ME = { ...DEFAULT_ME, ...nextMe };
+      try { localStorage.setItem("hm.me", JSON.stringify(ME)); } catch {}
+      for (const fn of meListeners) fn();
+    },
+    onState(next) {
+      notice(next);
+      S = next;
+      persistState(next);
+      const c = counts(S, userTerminals(S));
+      (navigator as any).setAppBadge?.(c.needs + c.done + unreadBots().length)?.catch?.(() => {});
+      redraw();
+    },
+    onDisconnect() {
+      S = disconnectedState(S);
+      for (const fn of listeners) fn();
+    },
+  });
 }
 const unreadBots = (s = S) => (s.bots ?? []).filter((b) => b.unread);
 function notice(next: State) {
@@ -198,14 +217,41 @@ function page(tab: "inbox" | "spaces" | "bots" | "reports" | "", title: string, 
   badge(); listeners.add(badge);
   return $("#main")!;
 }
-function sheet(html: string, onClose?: () => void) {
+function sheet(html: string, onClose?: () => void, cls = "") {
   const scrim = document.createElement("div");
   scrim.className = "scrim";
-  scrim.innerHTML = `<div class="sheet"><div class="grab"></div>${html}</div>`;
-  const close = () => { scrim.remove(); onClose?.(); };
+  scrim.innerHTML = `<div class="sheet${cls ? ` ${cls}` : ""}"><div class="grab"></div>${html}</div>`;
+  const el = scrim.querySelector(".sheet") as HTMLElement;
+  // Pin the sheet to visualViewport so iOS keyboards and rubber-band scrolling never slide it off screen.
+  const vv = window.visualViewport;
+  const pin = () => {
+    if (!vv) return;
+    scrim.style.height = `${vv.height}px`;
+    scrim.style.transform = vv.offsetTop ? `translateY(${vv.offsetTop}px)` : "";
+  };
+  pin();
+  vv?.addEventListener("resize", pin);
+  vv?.addEventListener("scroll", pin);
+  // Block touchmove on the backdrop and non-scrollable sheet regions so iOS cannot drag the sheet off screen.
+  scrim.addEventListener("touchmove", (e) => {
+    const target = e.target as HTMLElement | null;
+    if (!target || target === scrim) { e.preventDefault(); return; }
+    const scrollable = target.closest("textarea, .scroll") as HTMLElement | null;
+    if (scrollable && scrollable.scrollHeight > scrollable.clientHeight) return;
+    if (el.scrollHeight <= el.clientHeight) e.preventDefault();
+  }, { passive: false });
+  let closed = false;
+  const close = () => {
+    if (closed) return;
+    closed = true;
+    vv?.removeEventListener("resize", pin);
+    vv?.removeEventListener("scroll", pin);
+    scrim.remove();
+    onClose?.();
+  };
   scrim.addEventListener("click", (e) => { if (e.target === scrim) close(); });
   document.body.append(scrim);
-  return { el: scrim.querySelector(".sheet") as HTMLElement, close };
+  return { el, close };
 }
 
 // ---------- + : jump to a space or start an agent there ----------
@@ -335,40 +381,46 @@ function viewInbox() {
 
 /** Tap opens; swipe right toggles read; swipe left sends Esc; hold for actions. */
 function bindRows(root: HTMLElement) {
-  let sx = 0, sy = 0, dx = 0, w: HTMLElement | null = null, lock: "x" | "y" | null = null, timer = 0, held = false;
+  let sx = 0, sy = 0, dx = 0, w: HTMLElement | null = null, rowEl: HTMLElement | null = null, bgEl: HTMLElement | null = null;
+  let lock: "x" | "y" | null = null, bgDir: -1 | 0 | 1 = 0, readLabel = "Unread", timer = 0, held = false;
   root.addEventListener("touchstart", (e) => {
     w = (e.target as HTMLElement).closest(".sw");
     if (!w) return;
-    sx = e.touches[0].clientX; sy = e.touches[0].clientY; dx = 0; lock = null; held = false;
+    rowEl = w.querySelector(".row") as HTMLElement | null;
+    bgEl = w.querySelector(".swbg") as HTMLElement | null;
+    const t = findTerm(w.dataset.a!);
+    readLabel = t && kindOf(t) === "done" ? "Read" : "Unread";
+    sx = e.touches[0].clientX; sy = e.touches[0].clientY; dx = 0; lock = null; bgDir = 0; held = false;
     clearTimeout(timer);
     timer = window.setTimeout(() => { if (w && !lock) { held = true; actions(w.dataset.a!); } }, 500);
   }, { passive: true });
   root.addEventListener("touchmove", (e) => {
-    if (!w) return;
+    if (!w || !rowEl) return;
     const x = e.touches[0].clientX - sx, y = e.touches[0].clientY - sy;
-    if (!lock && (Math.abs(x) > 8 || Math.abs(y) > 8)) { lock = Math.abs(x) > Math.abs(y) ? "x" : "y"; clearTimeout(timer); }
+    if (!lock && (Math.abs(x) > 8 || Math.abs(y) > 8)) { lock = Math.abs(x) > Math.abs(y) ? "x" : "y"; clearTimeout(timer); if (lock === "x") w.classList.add("drag"); }
     if (lock !== "x") return;
     e.preventDefault();
     dx = Math.max(-130, Math.min(130, x));
-    w.classList.add("drag");
-    (w.querySelector(".row") as HTMLElement).style.transform = `translateX(${dx}px)`;
-    const t = findTerm(w.dataset.a!);
-    const bg = w.querySelector(".swbg") as HTMLElement;
-    bg.style.background = dx > 0 ? "var(--done)" : "var(--red)";
-    bg.innerHTML = dx > 0 ? `<span>${t && kindOf(t) === "done" ? "Read" : "Unread"}</span><span></span>` : `<span></span><span>Esc</span>`;
+    rowEl.style.transform = `translate3d(${dx}px,0,0)`;
+    const dir: -1 | 1 = dx > 0 ? 1 : -1;
+    if (bgEl && dir !== bgDir) {
+      bgDir = dir;
+      bgEl.style.background = dir > 0 ? "var(--done)" : "var(--red)";
+      bgEl.innerHTML = dir > 0 ? `<span>${readLabel}</span><span></span>` : `<span></span><span>Esc</span>`;
+    }
   }, { passive: false });
   root.addEventListener("touchcancel", () => {
     clearTimeout(timer);
-    if (w) { w.classList.remove("drag"); (w.querySelector(".row") as HTMLElement).style.transform = ""; }
-    w = null;
+    if (w) { w.classList.remove("drag"); if (rowEl) rowEl.style.transform = ""; }
+    w = rowEl = bgEl = null;
   });
   root.addEventListener("touchend", async (e) => {
     clearTimeout(timer);
     if (!w) return;
     if (held) e.preventDefault(); // no click after a hold, so the click does not close the actions sheet
-    const el = w; w = null;
+    const el = w, rEl = rowEl; w = rowEl = bgEl = null;
     el.classList.remove("drag");
-    (el.querySelector(".row") as HTMLElement).style.transform = "";
+    if (rEl) rEl.style.transform = "";
     const t = findTerm(el.dataset.a!);
     if (!t) return;
     if (lock === "x" && dx > 70) await toggleRead(t);
@@ -381,11 +433,23 @@ function bindRows(root: HTMLElement) {
     if (el) go(`/t/${el.dataset.a}`);
   });
 }
+function mutateTerm(addr: string, fn: (t: T) => void) {
+  const t = findTerm(addr);
+  if (!t) return;
+  fn(t);
+  persistState(S);
+  for (const l of listeners) l();
+}
 async function toggleRead(t: T) {
   const k = kindOf(t);
   if (k !== "done" && k !== "needs" && t.turn === 0) return toast("Nothing finished yet");
+  const prevSeen = t.seen;
   const seen = k === "done" || k === "needs" ? t.turn : t.turn - 1;
-  await post("label", { terminal: t.a, labels: { "herdr.seen": String(seen) } }).catch((e) => toast(e.message));
+  mutateTerm(t.a, (x) => { x.seen = seen; });
+  await post("label", { terminal: t.a, labels: { "herdr.seen": String(seen) } }).catch((e) => {
+    mutateTerm(t.a, (x) => { x.seen = prevSeen; });
+    toast(e.message);
+  });
 }
 function actions(addr: string) {
   const t = findTerm(addr);
@@ -406,7 +470,14 @@ function actions(addr: string) {
     close();
     try {
       if (x === "open") go(`/t/${t.a}`);
-      if (x === "pin") await post("label", { terminal: t.a, labels: { "herdr.pinned": t.pin ? "" : "1" } });
+      if (x === "pin") {
+        const nextPin = !t.pin;
+        mutateTerm(t.a, (it) => { it.pin = nextPin; });
+        await post("label", { terminal: t.a, labels: { "herdr.pinned": nextPin ? "1" : "" } }).catch((err) => {
+          mutateTerm(t.a, (it) => { it.pin = !nextPin; });
+          throw err;
+        });
+      }
       if (x === "read") await toggleRead(t);
       if (x === "continue") { await post("send", { terminal: t.a, text: "continue" }); toast("Sent"); }
       if (x === "esc") { await post("keys", { terminal: t.a, keys: ["esc"] }); toast("Esc sent"); }
@@ -436,6 +507,7 @@ async function closeTerminalFlow(addr: string) {
   if (!(await confirmSheet(last ? `Close ${sp!.name}?` : `Close ${task || project}?`, last ? "This is the last terminal of the space. Its program ends and the space closes." : "Its program ends and its pane closes.", last ? "Close terminal and space" : "Close terminal"))) return;
   try {
     const r = await post("close", { terminal: t.a });
+    import("./term.ts").then(({ evictTerm }) => evictTerm(t.a)).catch(() => {});
     toast(r.closed === "space" ? "Space closed" : "Terminal closed");
     if (route().name === "term") back("/inbox");
   } catch (err) { toast((err as Error).message); }
@@ -471,7 +543,11 @@ function viewBots() {
     const name = ((e.target as HTMLElement).closest("[data-bot]") as HTMLElement | null)?.dataset.bot;
     const b = S.bots?.find((x) => x.name === name);
     if (!b) return;
-    if (b.unread && ME.features.botRead) post("bot/read", { name: b.name }).catch((err) => toast(err.message));
+    if (b.unread && ME.features.botRead) {
+      b.unread = false;
+      persistState(S);
+      post("bot/read", { name: b.name }).catch((err) => { b.unread = true; redraw(); toast(err.message); });
+    }
     const sp = S.spaces.find((s) => s.id === b.space);
     const lead = sp && leadOf(S, sp);
     if (lead) go(`/t/${lead.a}`); else if (sp) go(`/spaces/${sp.id}`); else toast("This bot has no space open");
@@ -481,15 +557,17 @@ function viewBots() {
 // ---------- spaces ----------
 function viewSpaces() {
   const main = page("spaces", "Spaces");
+  let drawn = "";
   const draw = () => {
     const sps = recentSpaces();
-    main.innerHTML = sps.length ? `<div class="label">${esc(S.core ?? "")}</div><div class="group">${sps.map((sp) => {
+    const html = sps.length ? `<div class="label">${esc(S.core ?? "")}</div><div class="group">${sps.map((sp) => {
       const c = counts(S, spaceTerminals(S, sp));
       const active = activeInSpace(S, sp.id);
       const mark = c.needs ? `<span class="pill">${c.needs}</span>` : c.done ? `<span class="blue"></span>` : active ? I.spin : "";
       return `<a class="row" href="/spaces/${esc(sp.id)}">${badge(active)}<div class="rb"><div class="l1"><b>${esc(sp.name)}</b><span>${sp.tabs.length} tab${sp.tabs.length === 1 ? "" : "s"}</span></div>
         <div class="l2">${esc(home(sp.folder))}</div></div><div class="end">${mark}<span class="chev">›</span></div></a>`;
     }).join("")}</div>` : `<div class="empty">${S.up ? "No spaces. Spaces come from the Herdr app." : "Connecting to the server…"}</div>`;
+    if (html !== drawn) main.innerHTML = drawn = html;
   };
   draw(); listeners.add(draw);
 }
@@ -503,11 +581,10 @@ function mapHtml(n: Node, me = ""): string {
   return `<div class="split ${n.d === "column" ? "column" : ""}" style="flex:${n.w ?? 1}">${(n.c ?? []).map((c) => mapHtml(c, me)).join("")}</div>`;
 }
 function tabName(n: string) { return /^\d+$/.test(n) ? `Tab ${n}` : n.replace(/^Brief:\s*/, "").replace(/`/g, ""); }
-const peeks = new Map<string, string>();
 function spaceRowHtml(t: T, lead: boolean) {
   const kind = t.st != null ? kindOf(t) : "idle";
   const { project, task } = rowTitle(S, t);
-  const recent = (peeks.get(t.a) || plain(t.msg)).replace(/\s+/g, " ").trim();
+  const recent = (t.peek || plain(t.msg)).replace(/\s+/g, " ").trim();
   const wt = t.cwd.split("/.worktrees/")[1]?.split("/")[0];
   const branch = t.branch ?? wt ?? "";
   const mark = kind === "needs" ? `<span class="pill">Needs you</span>` : kind === "done" ? `<span class="blue"></span>` : kind === "working" ? I.spin : "";
@@ -522,20 +599,23 @@ function viewSpace(r: Route) {
   const main = page("", sp0?.name ?? "Space", sp0 ? home(sp0.folder) : "", "/spaces");
   $(".bar")!.insertAdjacentHTML("beforeend", `<button class="round" id="nw" aria-label="New terminal">${I.plus}</button>`);
   $("#nw")!.onclick = () => newSheet(r.arg);
-  meReady.then(() => {
-    if (!ME.features.app || !$(".bar")) return;
+  const syncTrash = () => {
+    if (!ME.features.app || !$(".bar") || $("#del")) return;
     $(".bar")!.insertAdjacentHTML("beforeend", `<button class="round danger" id="del" aria-label="Close space">${I.trash}</button>`);
     $("#del")!.onclick = () => closeSpaceFlow(r.arg);
-  });
+  };
+  syncTrash();
+  meListeners.add(syncTrash);
   // Bottom tabs: the terminals of the space, and the reports in its folder.
   let tab = r.q.get("tab") === "reports" ? "reports" : "agents";
+  let reportsLoaded = false;
   app.insertAdjacentHTML("beforeend", `<nav class="tabs" id="stabs"><button data-t="agents">${I.spaces}Terminals</button><button data-t="reports">${I.reports}Reports</button></nav>`);
   const showTab = () => {
     $("#stabs")!.querySelectorAll("button").forEach((b) => b.classList.toggle("on", b.dataset.t === tab));
     $("#nw")!.style.visibility = tab === "agents" ? "" : "hidden";
     drawn = "";
+    reportsLoaded = false;
     draw();
-    if (tab === "reports") { const sp = S.spaces.find((s) => s.id === r.arg); if (sp) spaceReports(sp); }
   };
   $("#stabs")!.addEventListener("click", (e) => {
     const b = (e.target as HTMLElement).closest("[data-t]") as HTMLElement | null;
@@ -545,13 +625,15 @@ function viewSpace(r: Route) {
     $("#pg")!.scrollTop = 0;
     showTab();
   });
-  let drawn = "";
+  let drawn = "", drawnTitle = "";
   const draw = () => {
     const sp = S.spaces.find((s) => s.id === r.arg);
     if (!sp) { main.innerHTML = `<div class="empty">${S.up ? "This space is closed." : "Connecting…"}</div>`; return; }
-    $("#bigt")!.innerHTML = `${esc(sp.name)}<small>${esc(home(sp.folder))} · ${esc(S.core ?? "")}</small>`;
+    const titleHtml = `${esc(sp.name)}<small>${esc(home(sp.folder))} · ${esc(S.core ?? "")}</small>`;
+    if (titleHtml !== drawnTitle) { $("#bigt")!.innerHTML = drawnTitle = titleHtml; }
     if (tab === "reports") {
       if (drawn !== "reports") { drawn = "reports"; main.innerHTML = `<div id="sr"><div class="empty">Loading…</div></div>`; }
+      if (!reportsLoaded) { reportsLoaded = true; spaceReports(sp); }
       return;
     }
     const lead = leadOf(S, sp);
@@ -565,22 +647,8 @@ function viewSpace(r: Route) {
   };
   draw(); listeners.add(draw);
   bindRows(main);
-  // The newest thing each agent said, read from its screen.
-  const peek = async () => {
-    const sp = S.spaces.find((s) => s.id === r.arg);
-    if (!sp) { if (!closedView) setTimeout(peek, 400); return; }
-    if (document.visibilityState !== "visible") return;
-    const ts = spaceTerminals(S, sp).map((t) => t.a);
-    const got = await fetch(`/api/peek?t=${ts.map(encodeURIComponent).join(",")}`).then((x) => x.json()).catch(() => ({}));
-    for (const [a, v] of Object.entries(got)) peeks.set(a, String(v));
-    redraw();
-  };
-  let closedView = false;
-  peek();
-  const timer = setInterval(peek, 8000);
   showTab();
-  if (tab === "reports" && !S.spaces.some((s) => s.id === r.arg)) setTimeout(() => { const x = S.spaces.find((s) => s.id === r.arg); if (x) { draw(); spaceReports(x); } }, 800);
-  return () => { closedView = true; clearInterval(timer); };
+  return () => { meListeners.delete(syncTrash); };
 }
 async function spaceReports(sp: Space) {
   const data = await reportsData();
@@ -589,7 +657,8 @@ async function spaceReports(sp: Space) {
   const folder = sp.folder.replace(/\/$/, "");
   const roots = new Set(data.roots.filter((r) => r.path === folder || r.path.startsWith(folder + "/")).map((r) => r.id));
   const hits = data.groups.filter((g) => roots.has(rootIdOf(g)));
-  el.innerHTML = hits.length ? `<div class="group" style="margin-top:8px">${hits.slice(0, 150).map(groupRow).join("")}</div>` : `<div class="empty">No reports under this folder.</div>`;
+  const pinned = pins();
+  el.innerHTML = hits.length ? `<div class="group" style="margin-top:8px">${hits.slice(0, 150).map((g) => groupRow(g, pinned)).join("")}</div>` : `<div class="empty">No reports under this folder.</div>`;
 }
 
 // ---------- terminal ----------
@@ -611,7 +680,7 @@ function viewTerm(r: Route) {
     <div class="thead" id="th"><button class="ib" id="bk" aria-label="Inbox">${I.inbox}</button>
       <div class="ttl"><b id="tt">${esc(key)}</b><small id="ts"></small><div class="dots" id="dots"></div></div>
       <button class="ib" id="tm" aria-label="Panes">${I.panes}<span class="cnt" id="pc"></span></button></div>
-    <div class="tbody ${st.wide ? "wide" : ""}" id="tb"><div class="thost" id="host"></div><div class="tnote" id="note">Connecting…</div></div>
+    <div class="tbody ${st.wide ? "wide" : ""}" id="tb"><div class="tnote" id="note">Connecting…</div></div>
     <div class="kb">
       <div class="keys"><div class="kpages" id="kp">
         <div class="kpage"><button data-k="esc">esc</button><button data-m="ctrl">ctrl</button><button data-m="alt">alt</button><button data-k="tab">tab</button><button data-k="stab">⇧tab</button><button id="pad" aria-label="Arrows">${I.move}</button><button data-k="ctrl+c">^C</button></div>
@@ -683,10 +752,10 @@ function viewTerm(r: Route) {
     });
   };
 
-  Promise.all([import("./term.ts"), meReady]).then(([{ openTerm }]) => {
+  import("./term.ts").then(({ openTerm }) => {
     if (closed) return;
     const t = findTerm(key);
-    term = openTerm($("#host")!, $("#tb")!, t?.a ?? key, {
+    term = openTerm($("#tb")!, t?.a ?? key, {
       links: linkPattern(ME),
       wide: st.wide, cols: t?.cols ?? 100, rows: t?.rows ?? 40, fontSize: st.font, theme: themeName() === "dark" ? DARK : LIGHT,
       onKeyboard: (open) => $("#kbd")?.classList.toggle("on", open), onNote: (s) => { const n = $("#note"); if (n) { n.textContent = s; n.style.display = s ? "" : "none"; } }, onLink: openLink,
@@ -746,57 +815,167 @@ async function textView(addr: string) {
   div.scrollTop = div.scrollHeight;
 }
 
+type PhotoItem = {
+  id: number;
+  name: string;
+  url: string;
+  status: "uploading" | "ready" | "error";
+  path?: string;
+  promise: Promise<string>;
+};
+
 function compose(addr: string, paste: (text: string) => void, initial = "") {
   const dk = `draft:${addr}`;
-  const files: { name: string; data: string; url: string }[] = [];
+  const files: PhotoItem[] = [];
+  let nextPhotoId = 1;
   const draft = [localStorage.getItem(dk) ?? "", initial].filter(Boolean).join(" ");
-  const { el, close } = sheet(`<div class="compose"><textarea id="ta" placeholder="Message" enterkeyhint="send">${esc(draft)}</textarea>
+  const { el, close } = sheet(`<div class="compose">
+    <textarea id="ta" placeholder="Message" enterkeyhint="send">${esc(draft)}</textarea>
     <div class="thumbs" id="th"></div>
-    <div class="crow">${ME.features.dictate ? `<button class="rbtn sm" id="cmic" aria-label="Dictate">${I.mic}</button>` : ""}<label class="btn ghost">Photo<input id="file" type="file" accept="image/*" multiple hidden></label><span class="grow"></span><button class="btn" id="send">Send</button></div></div>`, stopMic);
+    <div class="micstage" id="ms">
+      <div class="micstatus"><span class="micdot"></span><span id="mstat">Listening…</span><span class="mictime" id="mtime">0:00</span></div>
+      <div class="lv big" id="mlv">${"<i></i>".repeat(9)}</div>
+      <div class="micacts"><button class="btn ghost cancel" id="mcancel">Cancel</button><button class="btn stop" id="mstop">Stop &amp; Transcribe</button></div>
+    </div>
+    <div class="crow">
+      <label class="btn ghost">Photo<input id="file" type="file" accept="image/*" multiple hidden></label>
+      ${ME.features.dictate ? `<button class="micbar" id="cmic" aria-label="Dictate">${I.mic}<span>Dictate</span></button>` : `<span class="grow"></span>`}
+      <button class="btn" id="send">Send</button>
+    </div></div>`, () => {
+    stopMic();
+    for (const f of files) URL.revokeObjectURL(f.url);
+  }, "compose-sheet");
   if (ME.features.dictate) warmMic();
   const ta = $("#ta", el) as HTMLTextAreaElement;
   if (initial) localStorage.setItem(dk, draft);
-  setTimeout(() => { ta.focus(); ta.setSelectionRange(ta.value.length, ta.value.length); }, 60);
+  // Focus synchronously inside the tap gesture so iOS opens the keyboard immediately.
+  ta.focus({ preventScroll: true });
+  ta.setSelectionRange(ta.value.length, ta.value.length);
   ta.oninput = () => localStorage.setItem(dk, ta.value);
   const send = $("#send", el) as HTMLButtonElement;
   const cmic = $("#cmic", el);
-  cmic?.addEventListener("micstate", (e) => { const st = (e as CustomEvent).detail; send.disabled = st === "rec" || st === "busy"; });
-  const onText = (text: string) => { ta.value = [ta.value.trim(), text].filter(Boolean).join(" "); localStorage.setItem(dk, ta.value); };
-  if (cmic) { cmic.onclick = () => mic(cmic, onText); pendingAudio().then((b) => { if (b && cmic.isConnected && !rec) micLook(cmic, "retry"); }); }
-  ($("#file", el) as HTMLInputElement).onchange = async (e) => {
-    for (const f of Array.from((e.target as HTMLInputElement).files ?? [])) files.push({ name: f.name.replace(/\.(heic|heif)$/i, ".jpg") || "photo.jpg", data: await shrink(f), url: URL.createObjectURL(f) });
-    $("#th", el)!.innerHTML = files.map((f) => `<img src="${f.url}">`).join("");
+  const thumbs = $("#th", el)!;
+  const drawThumbs = () => {
+    thumbs.innerHTML = files.map((f) => `<div class="thumb ${f.status === "uploading" ? "up" : f.status === "error" ? "err" : ""}" data-pid="${f.id}">
+      <img src="${f.url}" alt="">${f.status === "uploading" ? `<span class="tspin">${I.spin}</span>` : ""}
+      <button class="x" type="button" data-rm="${f.id}" aria-label="Remove">×</button></div>`).join("");
   };
+  thumbs.addEventListener("click", (e) => {
+    const rm = ((e.target as HTMLElement).closest("[data-rm]") as HTMLElement | null)?.dataset.rm;
+    if (!rm) return;
+    const idx = files.findIndex((f) => f.id === Number(rm));
+    if (idx < 0) return;
+    URL.revokeObjectURL(files[idx].url);
+    files.splice(idx, 1);
+    drawThumbs();
+  });
+
+  const onText = (text: string) => {
+    ta.value = [ta.value.trim(), text].filter(Boolean).join(" ");
+    localStorage.setItem(dk, ta.value);
+    ta.scrollTop = ta.scrollHeight;
+  };
+  if (cmic) {
+    const ui: MicUI = {
+      sheet: el,
+      btn: cmic,
+      barsHost: $("#mlv", el)!,
+      statusEl: $("#mstat", el)!,
+      timeEl: $("#mtime", el)!,
+      stopBtn: $("#mstop", el) as HTMLButtonElement,
+      cancelBtn: $("#mcancel", el) as HTMLButtonElement,
+      sendBtn: send,
+    };
+    cmic.onclick = () => { ta.blur(); mic(ui, onText); };
+    ui.stopBtn.onclick = () => { if (rec && rec.mr.state === "recording") rec.mr.stop(); };
+    ui.cancelBtn.onclick = () => { cancelMic(ui); };
+    pendingAudio().then((b) => { if (b && cmic.isConnected && !rec) micLook(ui, "retry"); });
+  }
+
+  // Eagerly shrink + upload all picked photos in parallel while the user types or dictates.
+  ($("#file", el) as HTMLInputElement).onchange = (e) => {
+    const input = e.target as HTMLInputElement;
+    const picked = Array.from(input.files ?? []);
+    input.value = "";
+    if (!picked.length) return;
+    for (const f of picked) {
+      const name = f.name.replace(/\.(heic|heif)$/i, ".jpg") || "photo.jpg";
+      const item: PhotoItem = {
+        id: nextPhotoId++,
+        name,
+        url: URL.createObjectURL(f),
+        status: "uploading",
+        promise: shrink(f).then((data) => post("put", { terminal: addr, name, data })).then((r) => {
+          item.path = r.path;
+          item.status = "ready";
+          drawThumbs();
+          return r.path as string;
+        }, (err) => {
+          item.status = "error";
+          drawThumbs();
+          throw err;
+        }),
+      };
+      files.push(item);
+    }
+    drawThumbs();
+  };
+
   send.onclick = async () => {
-    const btn = send;
-    if (btn.disabled) return;
-    btn.disabled = true; btn.textContent = "Sending…";
+    if (send.disabled) return;
+    const hasPending = files.some((f) => f.status === "uploading");
+    send.disabled = true;
+    if (hasPending) send.textContent = "Uploading…";
     try {
-      const paths: string[] = [];
-      for (const f of files) paths.push((await post("put", { terminal: addr, name: f.name, data: f.data })).path);
+      const paths = files.length ? await Promise.all(files.map((f) => f.path ? Promise.resolve(f.path) : f.promise)) : [];
       const full = [ta.value.trim(), ...paths].filter(Boolean).join(" ");
       if (full) paste(full);
       localStorage.removeItem(dk);
       close();
-    } catch (err) { toast((err as Error).message); btn.disabled = false; btn.textContent = "Send"; }
+    } catch (err) {
+      toast((err as Error).message);
+      send.disabled = false;
+      send.textContent = "Send";
+    }
   };
 }
 
 // ---------- dictation: record on the phone, transcribe on the server with the model selected in Hex ----------
-// The mic button shows the state: live voice level bars while it records, a spinner while the server transcribes,
-// and a retry arrow when the transcription failed. The recording stays on the phone (IndexedDB) until it transcribes.
-let rec: { mr: MediaRecorder; stream: MediaStream; btn: HTMLElement; meter: () => void } | null = null;
+type MicUI = {
+  sheet: HTMLElement;
+  btn: HTMLElement;
+  barsHost: HTMLElement;
+  statusEl: HTMLElement;
+  timeEl: HTMLElement;
+  stopBtn: HTMLButtonElement;
+  cancelBtn: HTMLButtonElement;
+  sendBtn: HTMLButtonElement;
+};
+let rec: { mr: MediaRecorder; stream: MediaStream; ui: MicUI; meter: () => void; tick: number; discarded: boolean } | null = null;
 type MicState = "idle" | "rec" | "busy" | "retry";
-function micLook(btn: HTMLElement, state: MicState) {
-  for (const s of ["rec", "busy", "retry"]) btn.classList.toggle(s, state === s);
-  btn.innerHTML = state === "rec" ? `<span class="lv">${"<i></i>".repeat(5)}</span>` : state === "busy" ? I.spin : state === "retry" ? I.retry : I.mic;
+function micLook(ui: MicUI, state: MicState) {
+  const { sheet: sh, btn, statusEl, stopBtn, cancelBtn, sendBtn } = ui;
+  sh.classList.toggle("listening", state === "rec" || state === "busy");
+  for (const s of ["busy", "retry"]) btn.classList.toggle(s, state === s);
+  btn.innerHTML = state === "busy" ? `${I.spin}<span>Transcribing…</span>` : state === "retry" ? `${I.retry}<span>Retry audio</span>` : `${I.mic}<span>Dictate</span>`;
   btn.setAttribute("aria-label", { idle: "Dictate", rec: "Stop dictation", busy: "Transcribing", retry: "Try the transcription again" }[state]);
+  sendBtn.disabled = state === "rec" || state === "busy";
+  if (state === "rec") {
+    statusEl.textContent = "Listening…";
+    stopBtn.disabled = false;
+    stopBtn.textContent = "Stop & Transcribe";
+    cancelBtn.hidden = false;
+  } else if (state === "busy") {
+    statusEl.textContent = "Transcribing…";
+    stopBtn.disabled = true;
+    stopBtn.innerHTML = `${I.spin} Transcribing…`;
+    cancelBtn.hidden = true;
+  }
   btn.nextElementSibling?.classList.contains("discard") && btn.nextElementSibling.remove();
   if (state === "retry") {
     btn.insertAdjacentHTML("afterend", `<button class="btn ghost discard">Discard</button>`);
-    btn.nextElementSibling?.addEventListener("click", async () => { await clearAudio(); micLook(btn, "idle"); toast("Recording discarded"); });
+    btn.nextElementSibling?.addEventListener("click", async () => { await clearAudio(); micLook(ui, "idle"); toast("Recording discarded"); });
   }
-  btn.dispatchEvent(new CustomEvent("micstate", { detail: state }));
 }
 const audioDb = () => new Promise<IDBDatabase>((res, rej) => {
   const r = indexedDB.open("hm-dictation", 1);
@@ -820,14 +999,14 @@ const keepAudio = (b: Blob) => audioTx("readwrite", (s) => s.put(b, "pending"));
 const pendingAudio = () => audioTx<Blob>("readonly", (s) => s.get("pending"));
 const clearAudio = () => audioTx("readwrite", (s) => s.delete("pending"));
 /** Sends the kept recording; tries twice. On failure the recording stays and the button offers a retry. */
-async function transcribe(btn: HTMLElement, onText: (text: string) => void, fresh?: Blob) {
-  micLook(btn, "busy");
+async function transcribe(ui: MicUI, onText: (text: string) => void, fresh?: Blob) {
+  micLook(ui, "busy");
   const blob = fresh ?? await pendingAudio();
-  if (!blob) return micLook(btn, "idle");
+  if (!blob) return micLook(ui, "idle");
   let last = "";
   for (let i = 0; i < 2; i++) {
-    if (i) await new Promise((r) => setTimeout(r, 1500));
-    if (!btn.isConnected) return;
+    if (i) await new Promise((r) => setTimeout(r, 1200));
+    if (!ui.btn.isConnected) return;
     try {
       const r = await fetch("/api/dictate", { method: "POST", headers: { "x-hm": "1", "content-type": blob.type || "audio/mp4" }, body: blob });
       const j: unknown = await r.json().catch(() => null);
@@ -835,125 +1014,170 @@ async function transcribe(btn: HTMLElement, onText: (text: string) => void, fres
         last = j && typeof j === "object" && "error" in j && typeof j.error === "string" ? j.error : `HTTP ${r.status}`;
         if (r.status < 500 && r.status !== 408 && r.status !== 429) break;
       } else if (j && typeof j === "object" && "text" in j && typeof j.text === "string") {
-        if (!btn.isConnected) return;
+        if (!ui.btn.isConnected) return;
         if (j.text) onText(j.text); else toast("No speech heard");
-        await clearAudio();
-        return micLook(btn, "idle");
+        void clearAudio();
+        return micLook(ui, "idle");
       } else {
         last = "Transcription returned no result";
       }
     } catch (err) { last = (err as Error).message; }
   }
-  if (!btn.isConnected) return;
-  micLook(btn, "retry");
-  toast(`Transcription failed: ${last}. Tap the orange button to try again.`);
+  if (!ui.btn.isConnected) return;
+  micLook(ui, "retry");
+  toast(`Transcription failed: ${last}. Tap Retry audio to try again.`);
 }
-/** Moves the level bars in the button with the voice. Returns a stop function. */
-function meter(ctx: AudioContext, stream: MediaStream, btn: HTMLElement) {
+/** Moves the level bars with the voice. Returns a stop function. */
+function meter(ctx: AudioContext, stream: MediaStream, host: HTMLElement) {
   const an = ctx.createAnalyser();
-  an.fftSize = 256; an.smoothingTimeConstant = 0.6;
+  an.fftSize = 256; an.smoothingTimeConstant = 0.55;
   ctx.createMediaStreamSource(stream).connect(an);
   const buf = new Uint8Array(an.frequencyBinCount);
-  const bars = Array.from(btn.querySelectorAll<HTMLElement>(".lv i"));
-  const shape = [0.55, 0.85, 1, 0.85, 0.55];
+  const bars = Array.from(host.querySelectorAll<HTMLElement>("i"));
+  const mid = (bars.length - 1) / 2;
+  const shape = bars.map((_, i) => 1 - Math.abs(i - mid) / (mid + 1.5));
   let raf = 0;
   const tick = () => {
     an.getByteTimeDomainData(buf);
     let sum = 0;
     for (const v of buf) sum += ((v - 128) / 128) ** 2;
-    const level = Math.min(1, Math.sqrt(sum / buf.length) * 5);
-    bars.forEach((b, i) => { b.style.transform = `scaleY(${Math.max(0.15, level * shape[i] * (0.8 + Math.random() * 0.4))})`; });
+    const level = Math.min(1, Math.sqrt(sum / buf.length) * 5.5);
+    bars.forEach((b, i) => { b.style.transform = `scaleY(${Math.max(0.14, level * shape[i] * (0.78 + Math.random() * 0.44))})`; });
     raf = requestAnimationFrame(tick);
   };
   tick();
-  return () => { cancelAnimationFrame(raf); ctx.close().catch(() => {}); };
+  return () => { cancelAnimationFrame(raf); bars.forEach((b) => { b.style.transform = "scaleY(.15)"; }); ctx.close().catch(() => {}); };
 }
-// The phone takes about a second to start the mic. While the Write sheet is open, the mic stream stays open,
-// so a tap starts the recording at once. It opens with the sheet only when mic access is already allowed.
+// Warm the mic stream while Write is open so a tap starts recording at once (including on iOS Safari).
 let warm: MediaStream | null = null;
 const live = (st: MediaStream | null) => !!st && st.getAudioTracks().some((t) => t.readyState === "live");
 async function warmMic() {
   if (live(warm) || !navigator.mediaDevices?.getUserMedia) return;
-  const perm = await navigator.permissions?.query({ name: "microphone" as PermissionName }).catch(() => null);
-  if (perm?.state !== "granted") return;
+  let granted = localStorage.getItem("hm.micGranted") === "1";
+  if (!granted) {
+    const perm = await navigator.permissions?.query({ name: "microphone" as PermissionName }).catch(() => null);
+    granted = perm?.state === "granted";
+  }
+  if (!granted) return;
   const st = await navigator.mediaDevices.getUserMedia({ audio: true }).catch(() => null);
   if (!st) return;
-  if (!document.querySelector("#cmic")) { st.getTracks().forEach((t) => t.stop()); return; } // the sheet closed meanwhile
+  if (!document.querySelector("#cmic")) { st.getTracks().forEach((t) => t.stop()); return; }
   warm = st;
 }
 function coolMic() { warm?.getTracks().forEach((t) => t.stop()); warm = null; }
+function cancelMic(ui: MicUI) {
+  if (micStarting) { micCancel = true; micLook(ui, "idle"); return; }
+  if (rec) {
+    rec.discarded = true;
+    clearInterval(rec.tick);
+    rec.mr.onstop = null;
+    if (rec.mr.state === "recording") rec.mr.stop();
+    rec.meter();
+    rec = null;
+  }
+  micLook(ui, "idle");
+}
 function stopMic() {
-  if (rec) { rec.mr.onstop = null; rec.mr.stop(); rec.meter(); micLook(rec.btn, "idle"); rec = null; }
+  if (rec) {
+    clearInterval(rec.tick);
+    rec.mr.onstop = null;
+    if (rec.mr.state === "recording") rec.mr.stop();
+    rec.meter();
+    micLook(rec.ui, "idle");
+    rec = null;
+  }
   coolMic();
 }
 let micStarting = false, micCancel = false;
-async function mic(btn: HTMLElement, onText: (text: string) => void) {
+async function mic(ui: MicUI, onText: (text: string) => void) {
   if (rec) { if (rec.mr.state === "recording") rec.mr.stop(); return; }
-  if (btn.classList.contains("busy")) return;
-  if (btn.classList.contains("retry")) return transcribe(btn, onText);
-  if (micStarting) { micCancel = true; micLook(btn, "idle"); return; } // tapped again before the mic was ready
+  if (ui.btn.classList.contains("busy")) return;
+  if (ui.btn.classList.contains("retry")) return transcribe(ui, onText);
+  if (micStarting) { micCancel = true; micLook(ui, "idle"); return; }
   if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined") return toast("This browser cannot record audio");
-  // Make the audio context inside the tap: iOS starts audio only from a user gesture.
   const ctx = new AudioContext();
   ctx.resume().catch(() => {});
   let stream: MediaStream;
   micStarting = true; micCancel = false;
-  micLook(btn, "rec");
+  ui.timeEl.textContent = "0:00";
+  micLook(ui, "rec");
   if (live(warm)) stream = warm!;
   else {
-    try { stream = await navigator.mediaDevices.getUserMedia({ audio: true }); }
-    catch { micStarting = false; ctx.close().catch(() => {}); micLook(btn, "idle"); return toast("Microphone access was refused"); }
-    warm = stream; // keep it open for the next tap while the sheet is open
+    try { stream = await navigator.mediaDevices.getUserMedia({ audio: true }); localStorage.setItem("hm.micGranted", "1"); }
+    catch { micStarting = false; ctx.close().catch(() => {}); micLook(ui, "idle"); return toast("Microphone access was refused"); }
+    warm = stream;
   }
   micStarting = false;
-  if (micCancel || !btn.isConnected) { if (!btn.isConnected) coolMic(); ctx.close().catch(() => {}); micLook(btn, "idle"); return; }
-  const mr = new MediaRecorder(stream, { audioBitsPerSecond: 32_000 });
+  if (micCancel || !ui.btn.isConnected) { if (!ui.btn.isConnected) coolMic(); ctx.close().catch(() => {}); micLook(ui, "idle"); return; }
+  const mr = new MediaRecorder(stream, { audioBitsPerSecond: 24_000 });
   const chunks: Blob[] = [];
+  const startedAt = Date.now();
+  const tick = window.setInterval(() => {
+    const s = Math.floor((Date.now() - startedAt) / 1000);
+    ui.timeEl.textContent = `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
+  }, 250);
   mr.ondataavailable = (e) => { if (e.data.size) chunks.push(e.data); };
   mr.onstop = async () => {
+    const wasDiscarded = rec?.discarded;
+    clearInterval(tick);
     rec?.meter();
     rec = null;
-    micLook(btn, "busy");
+    if (wasDiscarded) return;
     const blob = new Blob(chunks, { type: mr.mimeType || "audio/mp4" });
-    await keepAudio(blob);
-    await transcribe(btn, onText, blob);
+    // Save to IndexedDB in parallel with the upload so persistence adds 0 ms to transcription latency.
+    void keepAudio(blob);
+    await transcribe(ui, onText, blob);
   };
-  mr.start();
-  rec = { mr, stream, btn, meter: meter(ctx, stream, btn) };
+  mr.start(250);
+  rec = { mr, stream, ui, meter: meter(ctx, stream, ui.barsHost), tick, discarded: false };
 }
 async function shrink(f: File): Promise<string> {
   const b64 = (b: Blob) => new Promise<string>((res) => { const r = new FileReader(); r.onload = () => res(String(r.result).split(",")[1]); r.readAsDataURL(b); });
   try {
     const bmp = await createImageBitmap(f);
-    const k = Math.min(1, 2000 / Math.max(bmp.width, bmp.height));
-    if (k === 1 && f.size < 1.5e6 && /png|jpe?g/.test(f.type)) return b64(f);
-    const c = document.createElement("canvas");
-    c.width = Math.round(bmp.width * k); c.height = Math.round(bmp.height * k);
-    c.getContext("2d")!.drawImage(bmp, 0, 0, c.width, c.height);
-    return b64(await new Promise<Blob>((res) => c.toBlob((b) => res(b!), "image/jpeg", 0.85)));
+    const k = Math.min(1, 1600 / Math.max(bmp.width, bmp.height));
+    if (k === 1 && f.size < 900_000 && /png|jpe?g/.test(f.type)) { bmp.close(); return b64(f); }
+    const w = Math.round(bmp.width * k), h = Math.round(bmp.height * k);
+    let blob: Blob;
+    if (typeof OffscreenCanvas !== "undefined") {
+      const c = new OffscreenCanvas(w, h);
+      c.getContext("2d")!.drawImage(bmp, 0, 0, w, h);
+      blob = await c.convertToBlob({ type: "image/jpeg", quality: 0.8 });
+    } else {
+      const c = document.createElement("canvas");
+      c.width = w; c.height = h;
+      c.getContext("2d")!.drawImage(bmp, 0, 0, w, h);
+      blob = await new Promise<Blob>((res) => c.toBlob((b) => res(b!), "image/jpeg", 0.8));
+    }
+    bmp.close();
+    return b64(blob);
   } catch { return b64(f); }
 }
 
 // ---------- reports ----------
 type GroupRow = { k: string; n: string; r: string; m: number; main: { p: string; k: string; t?: string } | null; d: number; i: number };
 type ReportsData = { scannedAt: number; roots: { id: string; label: string; path: string }[]; groups: GroupRow[] };
-let rcache: { at: number; data: ReportsData } | null = null;
+let rcache: { at: number; etag: string; data: ReportsData } | null = null;
 async function reportsData(fresh = false): Promise<ReportsData> {
   if (!fresh && rcache && Date.now() - rcache.at < 30_000) return rcache.data;
-  const data = await fetch(`/api/reports${fresh ? "?fresh=1" : ""}`).then((r) => r.json());
-  rcache = { at: Date.now(), data };
+  const headers: Record<string, string> = {};
+  if (!fresh && rcache?.etag) headers["if-none-match"] = rcache.etag;
+  const r = await fetch(`/api/reports${fresh ? "?fresh=1" : ""}`, { headers });
+  if (r.status === 304 && rcache) { rcache.at = Date.now(); return rcache.data; }
+  const data = await r.json();
+  rcache = { at: Date.now(), etag: r.headers.get("etag") ?? "", data };
   return data;
 }
 const pins = () => new Set<string>(JSON.parse(localStorage.getItem("report.pins") ?? "[]"));
 const rootIdOf = (g: { k: string }) => g.k.slice(0, g.k.indexOf(":"));
 const viewHref = (root: string, p: string, t?: string) => `/view?r=${encodeURIComponent(root)}&p=${encodeURIComponent(p)}${t ? `&t=${encodeURIComponent(t)}` : ""}`;
-function groupRow(g: GroupRow) {
+function groupRow(g: GroupRow, pinned: Set<string>) {
   const kind = g.main?.k ?? "img";
   const title = g.main?.t && g.main.t !== g.n ? g.main.t : "";
   const href = g.main ? viewHref(rootIdOf(g), g.main.p, g.main.t) : `/reports/g?k=${encodeURIComponent(g.k)}`;
   const n = g.d + g.i;
   return `<div class="row"><span class="kind ${kind}">${kind.toUpperCase()}</span>
-    <a class="rb" href="${href}"><div class="l1"><b>${pins().has(g.k) ? '<span class="pinmark">●</span>' : ""}${esc(title || g.n)}</b></div>
+    <a class="rb" href="${href}"><div class="l1"><b>${pinned.has(g.k) ? '<span class="pinmark">●</span>' : ""}${esc(title || g.n)}</b></div>
     <div class="l2">${title ? `${esc(g.n)} · ` : ""}${esc(g.r)} · ${ago(g.m)}</div></a>
     ${n > 1 ? `<a class="more" href="/reports/g?k=${encodeURIComponent(g.k)}">${n} ›</a>` : ""}</div>`;
 }
@@ -965,7 +1189,7 @@ function viewReports(r: Route) {
     <div class="seg full" id="since">${Object.entries(SINCE).map(([k, [l]]) => `<button data-v="${k}" class="${k === since ? "on" : ""}">${l}</button>`).join("")}</div>
     <div id="list"><div class="empty">Loading…</div></div>`;
   const list = $("#list", main)!;
-  let data: ReportsData | null = null;
+  let data: ReportsData | null = rcache?.data ?? null;
   const sync = () => history.replaceState(history.state, "", `/reports${q || since !== "all" ? "?" : ""}${new URLSearchParams({ ...(q ? { q } : {}), ...(since !== "all" ? { since } : {}) })}`);
   const draw = () => {
     if (!data) return;
@@ -973,8 +1197,9 @@ function viewReports(r: Route) {
     const rows = data.groups.filter((g) => g.m >= after && (!ql || `${g.n} ${g.main?.t ?? ""} ${g.main?.p ?? ""} ${g.r}`.toLowerCase().includes(ql)))
       .sort((a, b) => Number(pinned.has(b.k)) - Number(pinned.has(a.k)) || b.m - a.m);
     const shown = rows.slice(0, 150);
-    list.innerHTML = (shown.length ? `<div class="group" style="margin-top:12px">${shown.map(groupRow).join("")}</div>${rows.length > 150 ? `<div class="empty">Newest 150 shown. Search to narrow.</div>` : ""}` : `<div class="empty">No reports match.</div>`);
+    list.innerHTML = (shown.length ? `<div class="group" style="margin-top:12px">${shown.map((g) => groupRow(g, pinned)).join("")}</div>${rows.length > 150 ? `<div class="empty">Newest 150 shown. Search to narrow.</div>` : ""}` : `<div class="empty">No reports match.</div>`);
   };
+  if (data) draw();
   reportsData().then((d) => { data = d; draw(); });
   pullToRefresh($("#pg")!, async () => { data = await reportsData(true); draw(); });
   $("#q", main)!.addEventListener("input", (e) => { q = (e.target as HTMLInputElement).value; sync(); draw(); });
@@ -1047,9 +1272,9 @@ function viewFile(r: Route) {
 // ---------- settings ----------
 function viewSettings() {
   const main = page("", "Settings", "", "/inbox");
-  const draw = async () => {
+  let reportsCount = rcache ? `${rcache.data.roots.length} folders · ${rcache.data.groups.length} reports` : "…";
+  const draw = () => {
     const s = settings();
-    const me = await fetch("/api/me").then((x) => x.json()).catch(() => ({}));
     const seg = (key: string, opts: [string, string][], val: string) => `<div class="seg" data-set="${key}">${opts.map(([v, l]) => `<button data-v="${v}" class="${v === val ? "on" : ""}">${l}</button>`).join("")}</div>`;
     main.innerHTML = `
       <div class="label">Appearance</div><div class="group">
@@ -1062,16 +1287,18 @@ function viewSettings() {
       <div class="label">Inbox</div><div class="group">
         <div class="set"><span class="grow">Show<small>Leads shows one row for each space. All shows every agent.</small></span>${seg("inbox", [["leads", "Leads"], ["all", "All"]], s.inbox)}</div></div>
       <div class="label">Reports</div><div class="group">
-        <div class="set"><span class="grow">Report folders</span><span class="val" id="rc">…</span></div>
+        <div class="set"><span class="grow">Report folders</span><span class="val" id="rc">${esc(reportsCount)}</span></div>
         <button class="act" id="rescan" style="color:var(--accent)">Rescan now</button></div>
       <div class="label">Connection</div><div class="group">
-        <div class="set"><span class="grow">Machine</span><span class="val">${esc(me.core ?? "—")} · ${me.up ? "connected" : "offline"}</span></div>
-        <div class="set"><span class="grow">This device</span><span class="val">${esc(me.device ?? "")}</span></div>
+        <div class="set"><span class="grow">Machine</span><span class="val">${esc(S.core ?? ME.core ?? "—")} · ${S.up ? "connected" : "offline"}</span></div>
+        <div class="set"><span class="grow">This device</span><span class="val">${esc(ME.device ?? "")}</span></div>
         <div class="set"><span class="grow">Access</span><span class="val">Your Tailscale devices only</span></div>
         <div class="set"><span class="grow">Dictation</span><span class="val">${ME.features.dictate ? "Hex on the server" : "Off (needs hex and ffmpeg)"}</span></div></div>`;
-    reportsData().then((d) => { const el = $("#rc"); if (el) el.textContent = `${d.roots.length} folders · ${d.groups.length} reports`; });
   };
   draw();
+  listeners.add(draw);
+  meListeners.add(draw);
+  reportsData().then((d) => { reportsCount = `${d.roots.length} folders · ${d.groups.length} reports`; const el = $("#rc"); if (el) el.textContent = reportsCount; }).catch(() => {});
   main.addEventListener("click", async (e) => {
     const t = e.target as HTMLElement;
     const sb = t.closest(".seg button") as HTMLElement | null;
@@ -1083,8 +1310,9 @@ function viewSettings() {
     const f = t.closest("[data-font]") as HTMLElement | null;
     if (f) { save({ font: Math.max(10, Math.min(18, settings().font + Number(f.dataset.font))) }); return draw(); }
     if (t.closest("[data-toggle]")) { save({ banners: !settings().banners }); return draw(); }
-    if (t.closest("#rescan")) { toast("Scanning…"); await reportsData(true); toast("Done"); draw(); }
+    if (t.closest("#rescan")) { toast("Scanning…"); const d = await reportsData(true); reportsCount = `${d.roots.length} folders · ${d.groups.length} reports`; toast("Done"); draw(); }
   });
+  return () => { meListeners.delete(draw); };
 }
 
 // ---------- boot ----------
@@ -1097,4 +1325,4 @@ if ("serviceWorker" in navigator) {
 }
 connect();
 render();
-(window.requestIdleCallback ?? ((f: () => void) => setTimeout(f, 1500)))(() => { import("./term.ts"); });
+(window.requestIdleCallback ?? ((f: () => void) => setTimeout(f, 300)))(() => { import("./term.ts"); });

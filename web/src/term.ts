@@ -1,7 +1,8 @@
-// Live terminal: xterm.js over a WebSocket to the core's attach stream.
-// Loaded on demand so the inbox stays small and fast.
+// Live terminal: xterm.js over the multiplexed WebSocket, with a warm LRU pool
+// for instant switching and native-feeling touch inertia scrolling.
 import { Terminal, type ITheme } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
+import { openChannel, type MuxChannel } from "./mux.ts";
 
 const KEYS: Record<string, string> = {
   esc: "\x1b", tab: "\t", stab: "\x1b[Z", enter: "\r", up: "\x1b[A", down: "\x1b[B", right: "\x1b[C", left: "\x1b[D", "ctrl+c": "\x03", "/": "/",
@@ -16,104 +17,170 @@ export type Term = {
   dispose(): void;
 };
 
-type Opts = { links: RegExp; wide: boolean; cols: number; rows: number; fontSize: number; theme: ITheme; onNote(s: string): void; onLink(url: string): void; onKeyboard?(open: boolean): void };
+type Opts = {
+  links: RegExp;
+  wide: boolean;
+  cols: number;
+  rows: number;
+  fontSize: number;
+  theme: ITheme;
+  onNote(s: string): void;
+  onLink(url: string): void;
+  onKeyboard?(open: boolean): void;
+};
 
-export function openTerm(host: HTMLElement, wrap: HTMLElement, addr: string, o: Opts): Term {
+type Pooled = {
+  key: string;
+  addr: string;
+  host: HTMLElement;
+  term: Terminal;
+  fit: FitAddon;
+  input: HTMLTextAreaElement | null;
+  channel: MuxChannel;
+  attached: boolean;
+  fresh: boolean;
+  lastNote: string;
+  cellH: number;
+  wide: boolean;
+  cols: number;
+  rows: number;
+  links: RegExp;
+  mods: { ctrl: null | (() => void); alt: null | (() => void) };
+  onNote: (s: string) => void;
+  onLink: (url: string) => void;
+  onKeyboard?: (open: boolean) => void;
+  raw: (s: string) => void;
+  measureCell: () => void;
+  resizeToFit: () => { cols: number; rows: number };
+  destroy: () => void;
+};
+
+const POOL_MAX = 4;
+const pool = new Map<string, Pooled>();
+const enc = new TextEncoder();
+
+export function evictTerm(addr: string) {
+  for (const [k, p] of pool) {
+    if (p.addr === addr) {
+      pool.delete(k);
+      p.destroy();
+    }
+  }
+}
+
+export function clearTermPool() {
+  for (const p of pool.values()) p.destroy();
+  pool.clear();
+}
+
+function createPooled(poolKey: string, addr: string, wrap: HTMLElement, o: Opts): Pooled {
+  const host = document.createElement("div");
+  host.className = "thost";
+  wrap.prepend(host);
+
   const term = new Terminal({
     fontFamily: 'ui-monospace, "SF Mono", SFMono-Regular, Menlo, "JetBrains Mono", monospace',
-    fontSize: o.fontSize, lineHeight: 1.18, scrollback: 5000, cursorBlink: false, allowProposedApi: true, theme: o.theme,
+    fontSize: o.fontSize, lineHeight: 1.18, scrollback: 3000, cursorBlink: false, allowProposedApi: true, theme: o.theme,
   });
   const fit = new FitAddon();
   term.loadAddon(fit);
   term.open(host);
   const input = host.querySelector("textarea") as HTMLTextAreaElement | null;
-  input?.setAttribute("inputmode", "none"); // the keyboard opens only from the keyboard button
+  input?.setAttribute("inputmode", "none");
 
-  let kbOpen = false;
-  const mods = { ctrl: null as null | (() => void), alt: null as null | (() => void) };
-  let ws: WebSocket | null = null;
-  let disposed = false;
-  let retry = 0;
-  const enc = new TextEncoder();
-  const raw = (s: string) => { if (ws?.readyState === 1) ws.send(enc.encode(s)); };
-  /** Applies a pending ctrl/alt to what the user types next. */
+  const p: Pooled = {
+    key: poolKey,
+    addr,
+    host,
+    term,
+    fit,
+    input,
+    channel: null as unknown as MuxChannel,
+    attached: false,
+    fresh: true,
+    lastNote: "Connecting…",
+    cellH: Math.max(12, o.fontSize * 1.18),
+    wide: o.wide,
+    cols: o.cols,
+    rows: o.rows,
+    links: o.links,
+    mods: { ctrl: null, alt: null },
+    onNote: o.onNote,
+    onLink: o.onLink,
+    onKeyboard: o.onKeyboard,
+    raw: (s: string) => p.channel.send(enc.encode(s)),
+    measureCell: () => {
+      const screen = host.querySelector(".xterm-screen") as HTMLElement | null;
+      const h = screen?.clientHeight || host.clientHeight;
+      if (h > 0 && term.rows > 0) p.cellH = h / term.rows;
+    },
+    resizeToFit: () => {
+      if (p.wide) {
+        if (term.cols !== p.cols || term.rows !== p.rows) term.resize(p.cols, p.rows);
+        p.measureCell();
+        return { cols: p.cols, rows: p.rows };
+      }
+      const d = fit.proposeDimensions();
+      const cols = Math.max(30, d?.cols ?? 60), rows = Math.max(8, d?.rows ?? 30);
+      if (term.cols !== cols || term.rows !== rows) term.resize(cols, rows);
+      p.measureCell();
+      return { cols, rows };
+    },
+    destroy: () => {
+      p.channel.close();
+      term.dispose();
+      host.remove();
+    },
+  };
+
   const send = (d: string) => {
-    if (mods.ctrl && d.length === 1) {
+    if (p.mods.ctrl && d.length === 1) {
       const c = d.toLowerCase().charCodeAt(0);
       if (c >= 97 && c <= 122) d = String.fromCharCode(c - 96);
-      mods.ctrl(); mods.ctrl = null;
+      p.mods.ctrl(); p.mods.ctrl = null;
     }
-    if (mods.alt) { d = "\x1b" + d; mods.alt(); mods.alt = null; }
-    raw(d);
-  };
-  const size = () => {
-    if (o.wide) { term.resize(o.cols, o.rows); return { cols: o.cols, rows: o.rows }; }
-    const d = fit.proposeDimensions();
-    const cols = Math.max(30, d?.cols ?? 60), rows = Math.max(8, d?.rows ?? 30);
-    term.resize(cols, rows);
-    return { cols, rows };
+    if (p.mods.alt) { d = "\x1b" + d; p.mods.alt(); p.mods.alt = null; }
+    p.raw(d);
   };
   term.onData(send);
-  term.onBinary((d) => { if (ws?.readyState === 1) ws.send(Uint8Array.from(d, (c) => c.charCodeAt(0))); });
+  term.onBinary((d) => p.channel.send(Uint8Array.from(d, (c) => c.charCodeAt(0))));
   term.registerLinkProvider({
     provideLinks(y, cb) {
       const line = term.buffer.active.getLine(y - 1)?.translateToString(true) ?? "";
-      const re = new RegExp(o.links.source, "g");
+      const re = new RegExp(p.links.source, "g");
       const out: any[] = [];
       for (let m; (m = re.exec(line)); ) {
         const text = m[0].replace(/[.,;:)\]]+$/, "");
-        out.push({ text, range: { start: { x: m.index + 1, y }, end: { x: m.index + text.length, y } }, activate: () => o.onLink(text) });
+        out.push({ text, range: { start: { x: m.index + 1, y }, end: { x: m.index + text.length, y } }, activate: () => p.onLink(text) });
       }
       cb(out);
     },
   });
 
-  const bg = String(o.theme.background ?? ""), fg = String(o.theme.foreground ?? "");
-  const connect = () => {
-    if (disposed) return;
-    const { cols, rows } = size();
-    const proto = location.protocol === "https:" ? "wss" : "ws";
-    ws = new WebSocket(`${proto}://${location.host}/ws/term?t=${encodeURIComponent(addr)}&cols=${cols}&rows=${rows}&bg=${encodeURIComponent(bg)}&fg=${encodeURIComponent(fg)}`);
-    ws.binaryType = "arraybuffer";
-    let fresh = true;
-    ws.onmessage = (e) => {
-      if (typeof e.data === "string") {
-        const m = JSON.parse(e.data);
-        if (m.t === "attached") { retry = 0; o.onNote(""); }
-        else if (m.t === "closed") o.onNote(m.why?.reason === "exited" ? "The program exited." : "Reconnecting…");
-        else if (m.t === "error") o.onNote(m.message);
-        return;
-      }
-      if (fresh) { term.reset(); fresh = false; }
-      term.write(new Uint8Array(e.data));
-    };
-    ws.onclose = () => { if (!disposed) { o.onNote("Reconnecting…"); setTimeout(connect, Math.min(5000, 400 * 2 ** retry++)); } };
-  };
-  connect();
-
-  let timer = 0;
-  const onResize = () => {
-    clearTimeout(timer);
-    timer = window.setTimeout(() => {
-      if (o.wide) return;
-      const { cols, rows } = size();
-      if (ws?.readyState === 1) ws.send(JSON.stringify({ t: "resize", cols, rows }));
-    }, 120);
-  };
-  // Touch scroll: xterm.js 6 does not scroll on touch, so a vertical swipe scrolls here, one line per cell height.
-  // A program that uses the mouse gets wheel events. A program on the alternate screen without the mouse gets arrows.
-  // A horizontal swipe stays native, for the wide (desktop size) mode.
+  // Zero-reflow touch scroll with native momentum inertia.
   let ty = 0, tx = 0, acc = 0, lock: "" | "v" | "h" = "";
+  let rect = { left: 0, top: 0, width: 1, height: 1 };
+  let vy = 0, lastT = 0, lastX = 0, lastY = 0, inertiaRaf = 0;
+
+  const stopInertia = () => { if (inertiaRaf) { cancelAnimationFrame(inertiaRaf); inertiaRaf = 0; } };
   const scroll = (n: number, x: number, y: number) => {
     if (term.modes.mouseTrackingMode !== "none") {
-      const r = host.getBoundingClientRect();
-      const col = Math.max(1, Math.min(term.cols, Math.ceil(((x - r.left) / r.width) * term.cols)));
-      const row = Math.max(1, Math.min(term.rows, Math.ceil(((y - r.top) / r.height) * term.rows)));
-      raw(`\x1b[<${n < 0 ? 64 : 65};${col};${row}M`.repeat(Math.abs(n)));
-    } else if (term.buffer.active.type === "alternate") raw((n < 0 ? KEYS.up : KEYS.down).repeat(Math.abs(n)));
+      const col = Math.max(1, Math.min(term.cols, Math.ceil(((x - rect.left) / rect.width) * term.cols)));
+      const row = Math.max(1, Math.min(term.rows, Math.ceil(((y - rect.top) / rect.height) * term.rows)));
+      p.raw(`\x1b[<${n < 0 ? 64 : 65};${col};${row}M`.repeat(Math.abs(n)));
+    } else if (term.buffer.active.type === "alternate") p.raw((n < 0 ? KEYS.up : KEYS.down).repeat(Math.abs(n)));
     else term.scrollLines(n);
   };
-  host.addEventListener("touchstart", (e) => { ty = e.touches[0].clientY; tx = e.touches[0].clientX; acc = 0; lock = ""; }, { passive: true });
+
+  host.addEventListener("touchstart", (e) => {
+    stopInertia();
+    ty = e.touches[0].clientY; tx = e.touches[0].clientX;
+    lastX = tx; lastY = ty; lastT = performance.now();
+    acc = 0; vy = 0; lock = "";
+    const r = host.getBoundingClientRect();
+    if (r.width > 0 && r.height > 0) rect = { left: r.left, top: r.top, width: r.width, height: r.height };
+  }, { passive: true });
+
   host.addEventListener("touchmove", (e) => {
     if (e.touches.length !== 1) return;
     const y = e.touches[0].clientY, x = e.touches[0].clientX;
@@ -123,40 +190,154 @@ export function openTerm(host: HTMLElement, wrap: HTMLElement, addr: string, o: 
     }
     if (lock !== "v") return;
     e.preventDefault();
-    acc += ty - y;
+    const now = performance.now();
+    const dy = ty - y;
+    const dt = Math.max(1, now - lastT);
+    // Exponential moving average for smooth flick velocity (px/ms).
+    vy = vy * 0.4 + (dy / dt) * 0.6;
+    lastT = now; lastX = x; lastY = y;
+    acc += dy;
     ty = y;
-    const cell = (host.querySelector(".xterm-screen")?.clientHeight || host.clientHeight) / term.rows || 16;
-    const n = Math.trunc(acc / cell);
-    if (n) { acc -= n * cell; scroll(n, x, y); }
+    const n = Math.trunc(acc / p.cellH);
+    if (n) { acc -= n * p.cellH; scroll(n, x, y); }
   }, { passive: false });
+
+  host.addEventListener("touchend", () => {
+    if (lock !== "v" || Math.abs(vy) < 0.18 || performance.now() - lastT > 80) return;
+    let prev = performance.now();
+    let carry = acc;
+    const step = (now: number) => {
+      const dt = Math.min(32, now - prev);
+      prev = now;
+      carry += vy * dt;
+      const n = Math.trunc(carry / p.cellH);
+      if (n) { carry -= n * p.cellH; scroll(n, lastX, lastY); }
+      vy *= Math.pow(0.92, dt / 16);
+      if (Math.abs(vy) >= 0.04) inertiaRaf = requestAnimationFrame(step);
+      else inertiaRaf = 0;
+    };
+    inertiaRaf = requestAnimationFrame(step);
+  }, { passive: true });
+
+  const { cols, rows } = p.resizeToFit();
+  const bg = String(o.theme.background ?? "#1f2026");
+  const fg = String(o.theme.foreground ?? "#e6e6ea");
+  p.channel = openChannel({ terminal: addr, cols, rows, history: 400, bg, fg }, {
+    onAttached() {
+      p.attached = true;
+      p.lastNote = "";
+      p.onNote("");
+    },
+    onData(bytes) {
+      if (p.fresh) { term.reset(); p.fresh = false; }
+      term.write(bytes);
+    },
+    onClosed(why: any) {
+      p.attached = false;
+      p.lastNote = why?.reason === "exited" ? "The program exited." : "Reconnecting…";
+      p.onNote(p.lastNote);
+    },
+    onError(message) {
+      p.attached = false;
+      p.lastNote = message;
+      p.onNote(message);
+    },
+    onReconnect() {
+      p.fresh = true;
+      p.lastNote = "Reconnecting…";
+      p.onNote(p.lastNote);
+    },
+  });
+
+  // Evict oldest pooled terminal if over limit.
+  while (pool.size >= POOL_MAX) {
+    const oldest = pool.keys().next().value!;
+    const evicted = pool.get(oldest)!;
+    pool.delete(oldest);
+    evicted.destroy();
+  }
+  pool.set(poolKey, p);
+  return p;
+}
+
+export function openTerm(wrap: HTMLElement, addr: string, o: Opts): Term {
+  const bg = String(o.theme.background ?? "");
+  const poolKey = `${addr}:${o.wide ? 1 : 0}:${o.fontSize}:${bg}`;
+  let p = pool.get(poolKey);
+  if (p) {
+    // Refresh LRU order and re-attach DOM instantly (0 ms).
+    pool.delete(poolKey);
+    pool.set(poolKey, p);
+    p.onNote = o.onNote;
+    p.onLink = o.onLink;
+    p.onKeyboard = o.onKeyboard;
+    p.links = o.links;
+    wrap.prepend(p.host);
+    p.onNote(p.lastNote);
+    const { cols, rows } = p.resizeToFit();
+    if (p.attached) {
+      p.channel.resize(cols, rows);
+      p.channel.focus(true);
+    } else {
+      p.channel.reattach(cols, rows);
+    }
+  } else {
+    p = createPooled(poolKey, addr, wrap, o);
+  }
+
+  let kbOpen = false;
+  let timer = 0;
+  const onResize = () => {
+    clearTimeout(timer);
+    timer = window.setTimeout(() => {
+      if (p!.wide) return;
+      const { cols, rows } = p!.resizeToFit();
+      p!.channel.resize(cols, rows);
+    }, 80);
+  };
 
   const ro = new ResizeObserver(onResize);
   ro.observe(wrap);
-  // iOS: keep the key bar above the on-screen keyboard.
   const vv = window.visualViewport;
-  // iOS can also pan the page when the keyboard opens, so follow the visible area.
-  const onVV = () => { const p = wrap.closest(".term") as HTMLElement | null; if (p && vv) { p.style.height = `${vv.height}px`; p.style.transform = vv.offsetTop ? `translateY(${vv.offsetTop}px)` : ""; } onResize(); };
+  const onVV = () => {
+    const termEl = wrap.closest(".term") as HTMLElement | null;
+    if (termEl && vv) {
+      termEl.style.height = `${vv.height}px`;
+      termEl.style.transform = vv.offsetTop ? `translateY(${vv.offsetTop}px)` : "";
+    }
+    onResize();
+  };
   vv?.addEventListener("resize", onVV);
   vv?.addEventListener("scroll", onVV);
 
   return {
-    key(name) { raw(KEYS[name] ?? name); },
-    paste(text, enter) { term.paste(text); if (enter) setTimeout(() => raw("\r"), 60); },
-    setMod(mod, on, used) { mods[mod] = on ? used : null; },
+    key(name) { p!.raw(KEYS[name] ?? name); },
+    paste(text, enter) { p!.term.paste(text); if (enter) setTimeout(() => p!.raw("\r"), 30); },
+    setMod(mod, on, used) { p!.mods[mod] = on ? used : null; },
     toggleKeyboard() {
-      // A tap on the terminal focuses its hidden input with no keyboard, so track the keyboard state here
-      // and do not trust document.activeElement. iOS opens the keyboard only for a focus inside the tap.
+      const input = p!.input;
       if (!input) return false;
       if (kbOpen) { kbOpen = false; input.blur(); input.setAttribute("inputmode", "none"); return false; }
       kbOpen = true;
       input.blur();
       input.setAttribute("inputmode", "text");
       input.focus({ preventScroll: true });
-      term.focus();
-      input.addEventListener("blur", () => { kbOpen = false; input.setAttribute("inputmode", "none"); o.onKeyboard?.(false); }, { once: true });
+      p!.term.focus();
+      input.addEventListener("blur", () => { kbOpen = false; input.setAttribute("inputmode", "none"); p!.onKeyboard?.(false); }, { once: true });
       return true;
     },
-    focusStream(on) { if (ws?.readyState === 1) ws.send(JSON.stringify({ t: "focus", on })); },
-    dispose() { disposed = true; ro.disconnect(); vv?.removeEventListener("resize", onVV); vv?.removeEventListener("scroll", onVV); ws?.close(); term.dispose(); },
+    focusStream(on) { p!.channel.focus(on); },
+    dispose() {
+      // Keep the terminal warm in the pool instead of destroying it.
+      clearTimeout(timer);
+      ro.disconnect();
+      vv?.removeEventListener("resize", onVV);
+      vv?.removeEventListener("scroll", onVV);
+      p!.mods.ctrl = null;
+      p!.mods.alt = null;
+      p!.onNote = () => {};
+      p!.channel.focus(false);
+      p!.host.remove();
+    },
   };
 }

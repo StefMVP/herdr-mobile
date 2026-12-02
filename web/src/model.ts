@@ -2,7 +2,7 @@
 import { threadKind, type ThreadPhase } from "../../shared/activity.js";
 export type T = {
   a: string; name: string | null; title: string; cwd: string; live: boolean;
-  st: string | null; msg: string | null; app: string | null; turn: number; seen: number | null; pin: boolean;
+  st: string | null; msg: string | null; peek?: string; app: string | null; turn: number; seen: number | null; pin: boolean;
   space: string | null; tab: string | null; role: string | null; parent: string | null; lead?: boolean; branch?: string | null;
   cols: number; rows: number; created: number; changed: number; subs?: string[]; active?: number; phase?: ThreadPhase;
 };

@@ -17,6 +17,10 @@ self.addEventListener("fetch", (e) => {
       .catch(() => caches.open(CACHE).then((c) => c.match("/")).then((hit) => hit ?? Response.error())));
     return;
   }
+  if (/\/chunk-|\.[0-9a-z]{8}\.(js|css)$/.test(url.pathname)) {
+    e.respondWith(caches.open(CACHE).then(async (c) => (await c.match(e.request)) ?? fetch(e.request).then((r) => { if (r.ok) c.put(e.request, r.clone()); return r; })));
+    return;
+  }
   e.respondWith(caches.open(CACHE).then(async (c) => {
     const hit = await c.match(e.request);
     const net = fetch(e.request).then((r) => { if (r.ok) c.put(e.request, r.clone()); return r; });

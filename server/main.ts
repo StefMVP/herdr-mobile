@@ -35,22 +35,58 @@ core.run();
 index.refresh();
 setInterval(() => index.refresh(), 120_000);
 
-// ---- live state to browsers (Server-Sent Events) ----
+// ---- live state to browsers (SSE + multiplexed WebSocket) ----
 const subscribers = new Set<(chunk: string) => void>();
+const muxClients = new Set<Bun.ServerWebSocket<WsData>>();
+const peekCache = new Map<string, string>();
 let stateJson = "";
+let stateDigest = "";
 let pushTimer: Timer | null = null;
+let lastPushAt = 0;
+
+function flushPush() {
+  pushTimer = null;
+  lastPushAt = Date.now();
+  const s = slimState(core, peekCache);
+  const digest = JSON.stringify({ ...s, at: 0 });
+  if (digest === stateDigest && stateJson) return;
+  stateDigest = digest;
+  stateJson = JSON.stringify(s);
+  const sse = `data: ${stateJson}\n\n`;
+  for (const sub of subscribers) sub(sse);
+  if (muxClients.size) {
+    const msg = `{"t":"state","data":${stateJson}}`;
+    for (const ws of muxClients) { try { ws.sendText(msg); } catch {} }
+  }
+}
+
 function schedulePush() {
   if (pushTimer) return;
-  pushTimer = setTimeout(() => {
-    pushTimer = null;
-    stateJson = JSON.stringify(slimState(core));
-    for (const s of subscribers) s(`data: ${stateJson}\n\n`);
-  }, 80);
+  const elapsed = Date.now() - lastPushAt;
+  if (elapsed >= 40) {
+    // Leading-edge push: 0 ms delay for single user actions, 40 ms coalesce for bursts.
+    queueMicrotask(() => { if (!pushTimer) flushPush(); });
+    return;
+  }
+  pushTimer = setTimeout(flushPush, 40 - elapsed);
 }
+
 function pollAgentScreens() {
   if (!core.up) return;
+  const liveAddrs = new Set(core.terminals.keys());
+  for (const a of peekCache.keys()) if (!liveAddrs.has(a)) peekCache.delete(a);
   void activityScreens.poll([...core.terminals.values()].map(screenTarget),
-    address => core.call("terminal.read", { terminal: address, lines: 0 }, 5000), schedulePush);
+    async (address) => {
+      const r = await core.call("terminal.read", { terminal: address, lines: 0 }, 5000);
+      if (r && typeof r === "object" && typeof (r as { text?: unknown }).text === "string") {
+        const said = lastSaid((r as { text: string }).text);
+        if (said && peekCache.get(address) !== said) {
+          peekCache.set(address, said);
+          schedulePush();
+        }
+      }
+      return r;
+    }, schedulePush);
 }
 core.onChange(what => {
   if (what === "up") {
@@ -62,7 +98,10 @@ core.onChange(what => {
 setInterval(pollAgentScreens, SCREEN_INTERVAL);
 refreshBots();
 setInterval(() => { if (refreshBots()) schedulePush(); }, 3000);
-setInterval(() => { for (const s of subscribers) s(`: ping\n\n`); }, 20_000);
+setInterval(() => {
+  for (const s of subscribers) s(`: ping\n\n`);
+  for (const ws of muxClients) { try { ws.sendText('{"t":"ping"}'); } catch {} }
+}, 20_000);
 
 // ---- small gzip cache for text bodies ----
 const gz = new Map<string, Uint8Array<ArrayBuffer>>();
@@ -96,14 +135,28 @@ const MIME: Record<string, string> = {
 // Reports run as an opaque origin: their scripts work, but they cannot read our API or reach the terminal socket.
 const REPORT_CSP = "sandbox allow-scripts allow-popups allow-popups-to-escape-sandbox allow-forms allow-modals allow-downloads";
 
+const DEV = process.env.HM_DEV === "1";
+const distMem = new Map<string, { raw: Uint8Array<ArrayBuffer>; gz: Uint8Array<ArrayBuffer> | null; type: string; cache: string }>();
+
 async function serveDist(req: Request, path: string) {
-  const file = Bun.file(join(DIST, path));
-  if (!(await file.exists())) return null;
-  const type = MIME[extname(path)] ?? "application/octet-stream";
-  const immutable = /\/chunk-|\.[0-9a-z]{8}\.(js|css)$/.test(path);
-  const cache = immutable ? "public, max-age=31536000, immutable" : "no-cache";
-  const st = await stat(join(DIST, path));
-  return send(req, new Uint8Array(await file.arrayBuffer()), type, { "cache-control": cache }, `dist:${path}:${st.mtimeMs}`);
+  let entry = DEV ? undefined : distMem.get(path);
+  if (!entry) {
+    const file = Bun.file(join(DIST, path));
+    if (!(await file.exists())) return null;
+    const type = MIME[extname(path)] ?? "application/octet-stream";
+    const immutable = /\/chunk-|\.[0-9a-z]{8}\.(js|css)$/.test(path);
+    const cache = immutable ? "public, max-age=31536000, immutable" : "no-cache";
+    const raw = new Uint8Array(await file.arrayBuffer());
+    const gz = raw.length > 1024 && TEXT.test(type) ? Bun.gzipSync(raw, { level: 6 }) : null;
+    entry = { raw, gz, type, cache };
+    if (!DEV) distMem.set(path, entry);
+  }
+  const h: Record<string, string> = { "content-type": entry.type, "x-content-type-options": "nosniff", "cache-control": entry.cache };
+  if (entry.gz && (req.headers.get("accept-encoding") ?? "").includes("gzip")) {
+    h["content-encoding"] = "gzip"; h["vary"] = "accept-encoding";
+    return new Response(entry.gz, { headers: h });
+  }
+  return new Response(entry.raw, { headers: h });
 }
 
 async function serveReportFile(req: Request, url: URL, rootId: string, rel: string) {
@@ -143,8 +196,37 @@ function slimGroup(g: Group) {
   return { k: g.key, n: g.name, r: r.label, m: g.mtime, main: g.main && { p: g.main.p, k: g.main.kind, t: g.main.title }, d: g.docs.length, i: g.imageCount };
 }
 
-// ---- terminal sockets ----
-type WsData = { terminal: string; cols: number; rows: number; channel: number; display: { bg: string; fg: string; cursor: string } };
+let reportsCache: { at: number; etag: string; raw: Uint8Array<ArrayBuffer>; gz: Uint8Array<ArrayBuffer> } | null = null;
+function getReportsPayload() {
+  if (reportsCache && reportsCache.at === index.scannedAt) return reportsCache;
+  const body = JSON.stringify({
+    scannedAt: index.scannedAt, scanMs: index.scanMs,
+    roots: index.roots.map((r) => ({ id: r.id, label: r.label, path: r.path })),
+    groups: index.groups.map(slimGroup),
+  });
+  const raw = new TextEncoder().encode(body);
+  const gz = Bun.gzipSync(raw, { level: 6 });
+  reportsCache = { at: index.scannedAt, etag: `"r-${index.scannedAt.toString(36)}-${index.groups.length}"`, raw, gz };
+  return reportsCache;
+}
+
+// ---- terminal sockets (single /ws/term + multiplexed /ws/mux) ----
+type TermWsData = { kind: "term"; terminal: string; cols: number; rows: number; channel: number; display: { bg: string; fg: string; cursor: string } };
+type MuxWsData = { kind: "mux"; login: string; device: string; channels: Map<number, number> };
+type WsData = TermWsData | MuxWsData;
+
+function muxFrame(id: number, bytes: Uint8Array): Uint8Array {
+  const out = new Uint8Array(4 + bytes.length);
+  new DataView(out.buffer).setUint32(0, id, true);
+  out.set(bytes, 4);
+  return out;
+}
+
+function mePayload(login: string, device: string) {
+  return { login, device, core: core.hello?.core?.name ?? null, up: core.up, home: HOME_FILES ? HOME.path : null, links: LINK_PREFIXES, features: FEATURES };
+}
+
+const hexColor = (v: unknown, d: string) => (typeof v === "string" && /^#[0-9a-f]{6}$/i.test(v) ? v : d);
 
 const server = Bun.serve<WsData>({
   hostname: "127.0.0.1",
@@ -156,34 +238,50 @@ const server = Bun.serve<WsData>({
     if (!verdict.ok) return new Response(`Forbidden: ${verdict.why}\n`, { status: 403 });
     const p = url.pathname;
 
+    if (p === "/ws/mux") {
+      const origin = req.headers.get("origin");
+      if (origin && origin !== `https://${req.headers.get("host")}`) return new Response("bad origin", { status: 403 });
+      if (server.upgrade(req, { data: { kind: "mux", login: verdict.login, device: verdict.device, channels: new Map() } })) return;
+      return new Response("upgrade failed", { status: 400 });
+    }
     if (p === "/ws/term") {
       const origin = req.headers.get("origin");
       if (origin && origin !== `https://${req.headers.get("host")}`) return new Response("bad origin", { status: 403 });
       const terminal = url.searchParams.get("t") ?? "";
       const cols = clamp(Number(url.searchParams.get("cols")), 20, 400, 80);
       const rows = clamp(Number(url.searchParams.get("rows")), 5, 200, 24);
-      const hex = (v: string | null, d: string) => (v && /^#[0-9a-f]{6}$/i.test(v) ? v : d);
-      const fg = hex(url.searchParams.get("fg"), "#e6e6ea");
-      const display = { bg: hex(url.searchParams.get("bg"), "#1f2026"), fg, cursor: fg };
-      if (server.upgrade(req, { data: { terminal, cols, rows, channel: -1, display } })) return;
+      const fg = hexColor(url.searchParams.get("fg"), "#e6e6ea");
+      const display = { bg: hexColor(url.searchParams.get("bg"), "#1f2026"), fg, cursor: fg };
+      if (server.upgrade(req, { data: { kind: "term", terminal, cols, rows, channel: -1, display } })) return;
       return new Response("upgrade failed", { status: 400 });
     }
     if (p === "/api/events") {
       let ctl: ReadableStreamDefaultController<string>;
       const push = (s: string) => { try { ctl.enqueue(s); } catch {} };
       const stream = new ReadableStream<string>({
-        start(c) { ctl = c; c.enqueue(`retry: 1500\ndata: ${stateJson || JSON.stringify(slimState(core))}\n\n`); subscribers.add(push); },
+        start(c) { ctl = c; c.enqueue(`retry: 1500\ndata: ${stateJson || JSON.stringify(slimState(core, peekCache))}\n\n`); subscribers.add(push); },
         cancel() { subscribers.delete(push); },
       });
       req.signal.addEventListener("abort", () => subscribers.delete(push));
       return new Response(stream, { headers: { "content-type": "text/event-stream", "cache-control": "no-store", "x-accel-buffering": "no" } });
     }
-    if (p === "/api/state") return json(req, slimState(core));
-    if (p === "/api/me") return json(req, { login: verdict.login, device: verdict.device, core: core.hello?.core?.name ?? null, up: core.up, home: HOME_FILES ? HOME.path : null, links: LINK_PREFIXES, features: FEATURES });
+    if (p === "/api/state") return json(req, slimState(core, peekCache));
+    if (p === "/api/me") return json(req, mePayload(verdict.login, verdict.device));
     if (p === "/api/reports") {
-      if (!index.scannedAt) await index.refresh();
-      else if (url.searchParams.has("fresh")) await index.refresh();
-      return json(req, { scannedAt: index.scannedAt, scanMs: index.scanMs, roots: index.roots.map((r) => ({ id: r.id, label: r.label, path: r.path })), groups: index.groups.map(slimGroup) });
+      if (!index.scannedAt || url.searchParams.has("fresh")) await index.refresh();
+      const payload = getReportsPayload();
+      if (!url.searchParams.has("fresh") && req.headers.get("if-none-match") === payload.etag) {
+        return new Response(null, { status: 304, headers: { etag: payload.etag, "cache-control": "private, no-cache" } });
+      }
+      const h: Record<string, string> = {
+        "content-type": "application/json", "x-content-type-options": "nosniff",
+        "cache-control": "private, no-cache", etag: payload.etag,
+      };
+      if ((req.headers.get("accept-encoding") ?? "").includes("gzip")) {
+        h["content-encoding"] = "gzip"; h["vary"] = "accept-encoding";
+        return new Response(payload.gz, { headers: h });
+      }
+      return new Response(payload.raw, { headers: h });
     }
     if (p === "/api/reports/group") {
       const g = await index.groupDetail(url.searchParams.get("k") ?? "");
@@ -203,7 +301,20 @@ const server = Bun.serve<WsData>({
     if (p === "/api/peek") {
       const ts = (url.searchParams.get("t") ?? "").split(",").filter(Boolean).slice(0, 24);
       const out: Record<string, string> = {};
-      await Promise.all(ts.map(async (t) => { try { out[t] = lastSaid(String((await core.call("terminal.read", { terminal: t, lines: 0 }, 5000) as any)?.text ?? "")); } catch {} }));
+      const missing: string[] = [];
+      for (const t of ts) {
+        const hit = peekCache.get(t);
+        if (hit !== undefined) out[t] = hit; else missing.push(t);
+      }
+      if (missing.length) {
+        await Promise.all(missing.map(async (t) => {
+          try {
+            const said = lastSaid(String((await core.call("terminal.read", { terminal: t, lines: 0 }, 5000) as any)?.text ?? ""));
+            out[t] = said;
+            if (said) peekCache.set(t, said);
+          } catch {}
+        }));
+      }
       return json(req, out);
     }
     if (p.startsWith("/api/") && req.method === "POST") {
@@ -232,11 +343,17 @@ const server = Bun.serve<WsData>({
     perMessageDeflate: true,
     async open(ws) {
       const d = ws.data;
+      if (d.kind === "mux") {
+        muxClients.add(ws);
+        ws.sendText(JSON.stringify({ t: "me", data: mePayload(d.login, d.device) }));
+        ws.sendText(`{"t":"state","data":${stateJson || JSON.stringify(slimState(core, peekCache))}}`);
+        return;
+      }
       try {
         const a = await core.attach(d.terminal, d.cols, d.rows, {
           data: (bytes) => { ws.sendBinary(bytes); core.credit(d.channel, bytes.length); },
           closed: (why) => { try { ws.send(JSON.stringify({ t: "closed", why })); ws.close(1000, "closed"); } catch {} },
-        }, 2000, d.display);
+        }, 400, d.display);
         d.channel = a.channel;
         ws.send(JSON.stringify({ t: "attached", terminal: a.terminal }));
         core.send(d.channel, FOCUS, new Uint8Array([1]));
@@ -245,15 +362,85 @@ const server = Bun.serve<WsData>({
         ws.close(1011, "attach failed");
       }
     },
-    message(ws, msg) {
+    async message(ws, msg) {
       const d = ws.data;
+      if (d.kind === "mux") {
+        if (typeof msg !== "string") {
+          const buf = msg instanceof Uint8Array ? msg : new Uint8Array(msg as ArrayBuffer);
+          if (buf.byteLength < 5) return;
+          const id = new DataView(buf.buffer, buf.byteOffset, 4).getUint32(0, true);
+          const ch = d.channels.get(id);
+          if (ch != null) core.send(ch, DATA, buf.subarray(4));
+          return;
+        }
+        let m: any;
+        try { m = JSON.parse(msg); } catch { return; }
+        const id = Number(m.id);
+        if (m.t === "attach") {
+          const prev = d.channels.get(id);
+          if (prev != null) { core.detach(prev); d.channels.delete(id); }
+          const terminal = String(m.terminal ?? "");
+          const cols = clamp(m.cols, 20, 400, 80);
+          const rows = clamp(m.rows, 5, 200, 24);
+          const history = clamp(m.history, 0, 2000, 400);
+          const fg = hexColor(m.fg, "#e6e6ea");
+          const display = { bg: hexColor(m.bg, "#1f2026"), fg, cursor: fg };
+          try {
+            let ch = -1;
+            const a = await core.attach(terminal, cols, rows, {
+              data: (bytes) => {
+                if (d.channels.get(id) !== ch) return;
+                try { ws.sendBinary(muxFrame(id, bytes)); } catch {}
+                core.credit(ch, bytes.length);
+              },
+              closed: (why) => {
+                if (d.channels.get(id) === ch) d.channels.delete(id);
+                try { ws.sendText(JSON.stringify({ t: "closed", id, why })); } catch {}
+              },
+            }, history, display);
+            ch = a.channel;
+            if (!muxClients.has(ws)) { core.detach(ch); return; }
+            d.channels.set(id, ch);
+            ws.sendText(JSON.stringify({ t: "attached", id, terminal: a.terminal }));
+            core.send(ch, FOCUS, new Uint8Array([1]));
+          } catch (e) {
+            try { ws.sendText(JSON.stringify({ t: "error", id, message: (e as Error).message })); } catch {}
+          }
+          return;
+        }
+        if (m.t === "detach") {
+          const ch = d.channels.get(id);
+          if (ch != null) { d.channels.delete(id); core.detach(ch); }
+          return;
+        }
+        if (m.t === "resize") {
+          const ch = d.channels.get(id);
+          if (ch != null) core.resize(ch, clamp(m.cols, 20, 400, 80), clamp(m.rows, 5, 200, 24));
+          return;
+        }
+        if (m.t === "focus") {
+          const ch = d.channels.get(id);
+          if (ch != null) core.send(ch, FOCUS, new Uint8Array([m.on ? 1 : 0]));
+          return;
+        }
+        return;
+      }
       if (d.channel < 0) return;
       if (typeof msg !== "string") { core.send(d.channel, DATA, new Uint8Array(msg as any)); return; }
       const m = JSON.parse(msg);
       if (m.t === "resize") core.resize(d.channel, clamp(m.cols, 20, 400, 80), clamp(m.rows, 5, 200, 24));
       else if (m.t === "focus") core.send(d.channel, FOCUS, new Uint8Array([m.on ? 1 : 0]));
     },
-    close(ws) { if (ws.data.channel >= 0) core.detach(ws.data.channel); },
+    close(ws) {
+      const d = ws.data;
+      if (d.kind === "mux") {
+        muxClients.delete(ws);
+        for (const ch of d.channels.values()) core.detach(ch);
+        d.channels.clear();
+        return;
+      }
+      if (d.channel >= 0) core.detach(d.channel);
+    },
   },
 });
 
@@ -277,8 +464,11 @@ async function handleAction(action: string, b: any, req: Request): Promise<Respo
         if (!FEATURES.botRead) return json(req, { error: "needs herdr-bot" }, 501);
         const name = String(b.name ?? "");
         if (!/^[\w.-]{1,60}$/.test(name)) return json(req, { error: "bad bot name" }, 400);
-        const r = Bun.spawnSync([HERDR_BOT, "mark-read", name], { timeout: 15_000 });
-        if (r.exitCode) return json(req, { error: r.stderr.toString().trim() || "herdr-bot failed" }, 502);
+        const p = Bun.spawn([HERDR_BOT, "mark-read", name], { stdout: "ignore", stderr: "pipe", stdin: "ignore" });
+        const timer = setTimeout(() => p.kill("SIGKILL"), 15_000);
+        const [err, code] = await Promise.all([new Response(p.stderr).text(), p.exited]);
+        clearTimeout(timer);
+        if (code) return json(req, { error: err.trim() || "herdr-bot failed" }, 502);
         if (refreshBots()) schedulePush();
         return json(req, { ok: true });
       }
