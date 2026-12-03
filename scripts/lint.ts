@@ -102,8 +102,20 @@ for (const file of listTs("web/src")) {
   }
 }
 
+// 7. Mobile resume durability: WebSocket connect timeout, HTTP fallback, and touch-redraw failsafe.
+{
+  const mux = read("web/src/mux.ts");
+  if (!mux.includes("CONNECT_TIMEOUT_MS") || !mux.includes("pageshow")) {
+    fail("web/src/mux.ts", "mux must guard WebSocket.CONNECTING with a timeout and handle pageshow restore");
+  }
+  const app = read("web/src/app.ts");
+  if (!app.includes("touchTimer") || !app.includes("pointercancel")) {
+    fail("web/src/app.ts", "touch redraw deferral must include a failsafe timer and pointercancel reset");
+  }
+}
+
 if (errors.length) {
   console.error("Structural lint failed:\n" + errors.map((e) => `  - ${e}`).join("\n"));
   process.exit(1);
 }
-console.log("lint ok (6 structural checks passed)");
+console.log("lint ok (7 structural checks passed)");
