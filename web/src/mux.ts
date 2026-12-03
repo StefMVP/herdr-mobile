@@ -53,14 +53,20 @@ type PendingAck = {
 
 const PASTE_TIMEOUT_MS = 2500;
 const PONG_TIMEOUT_MS = 2500;
+const CONNECT_TIMEOUT_MS = 4500;
+const FALLBACK_DELAY_MS = 450;
 const STALE_MS = 45_000;
 
 let ws: WebSocket | null = null;
 let retry = 0;
 let retryTimer = 0;
+let connectTimer = 0;
+let fallbackTimer = 0;
 let pongTimer = 0;
 let livenessTimer = 0;
 let lastRx = 0;
+let lastStateAt = 0;
+let refreshing = false;
 let nextId = 1;
 let nextReq = 1;
 const channels = new Map<number, ChannelEntry>();
@@ -85,7 +91,46 @@ function rejectPendingAcks(error: string) {
   }
 }
 
+function clearConnectTimer() {
+  if (connectTimer) { clearTimeout(connectTimer); connectTimer = 0; }
+}
+
+function clearFallbackTimer() {
+  if (fallbackTimer) { clearTimeout(fallbackTimer); fallbackTimer = 0; }
+}
+
+/** Fast HTTP fallback when /ws/mux is slow to handshake or resume on mobile. */
+export async function refreshState(): Promise<boolean> {
+  if (refreshing || !handlers) return false;
+  refreshing = true;
+  const before = lastStateAt;
+  try {
+    const r = await fetch("/api/state", { cache: "no-store" });
+    if (!r.ok) return false;
+    const data = await r.json() as State;
+    if (data && Array.isArray(data.spaces) && lastStateAt === before) {
+      lastStateAt = Date.now();
+      handlers.onState(data);
+    }
+    return true;
+  } catch {
+    return false;
+  } finally {
+    refreshing = false;
+  }
+}
+
+function scheduleFallback() {
+  if (fallbackTimer) return;
+  const started = lastStateAt;
+  fallbackTimer = window.setTimeout(() => {
+    fallbackTimer = 0;
+    if (lastStateAt === started) void refreshState();
+  }, FALLBACK_DELAY_MS);
+}
+
 function forceReconnect() {
+  clearConnectTimer();
   clearTimeout(pongTimer);
   pongTimer = 0;
   const sock = ws;
@@ -100,13 +145,31 @@ function forceReconnect() {
   connect();
 }
 
+export function reconnectMux() {
+  forceReconnect();
+  void refreshState();
+}
+
 function probeSocket() {
   if (!ws || ws.readyState > WebSocket.OPEN) {
     retry = 0;
     connect();
+    scheduleFallback();
     return;
   }
-  if (ws.readyState !== WebSocket.OPEN || pongTimer) return;
+  if (ws.readyState === WebSocket.CONNECTING) {
+    if (!connectTimer) {
+      const sock = ws;
+      connectTimer = window.setTimeout(() => {
+        connectTimer = 0;
+        if (ws === sock && sock.readyState === WebSocket.CONNECTING) forceReconnect();
+      }, CONNECT_TIMEOUT_MS);
+    }
+    scheduleFallback();
+    return;
+  }
+  if (pongTimer) return;
+  if (Date.now() - lastStateAt > 2000) scheduleFallback();
   if (!sendJson({ t: "ping" })) return;
   pongTimer = window.setTimeout(() => {
     pongTimer = 0;
@@ -134,11 +197,18 @@ function connect() {
   const sock = new WebSocket(`${proto}://${location.host}/ws/mux`);
   sock.binaryType = "arraybuffer";
   ws = sock;
+  clearConnectTimer();
+  connectTimer = window.setTimeout(() => {
+    connectTimer = 0;
+    if (ws === sock && sock.readyState === WebSocket.CONNECTING) forceReconnect();
+  }, CONNECT_TIMEOUT_MS);
 
   sock.onopen = () => {
     if (ws !== sock) return;
+    clearConnectTimer();
     retry = 0;
     lastRx = Date.now();
+    scheduleFallback();
     for (const entry of channels.values()) {
       entry.cb.onReconnect();
       sendAttach(entry);
@@ -156,7 +226,12 @@ function connect() {
     }
     let m: any;
     try { m = JSON.parse(e.data); } catch { return; }
-    if (m.t === "state" && m.data) { handlers?.onState(m.data as State); return; }
+    if (m.t === "state" && m.data) {
+      lastStateAt = Date.now();
+      clearFallbackTimer();
+      handlers?.onState(m.data as State);
+      return;
+    }
     if (m.t === "me" && m.data) { handlers?.onMe(m.data as MeInfo); return; }
     if (m.t === "ping" || m.t === "pong") return;
     if (m.t === "ack") {
@@ -181,6 +256,7 @@ function connect() {
   sock.onclose = () => {
     if (ws !== sock) return;
     ws = null;
+    clearConnectTimer();
     clearTimeout(pongTimer);
     pongTimer = 0;
     rejectPendingAcks("Connection closed");
@@ -194,8 +270,12 @@ function connect() {
 export function startMux(h: NonNullable<typeof handlers>) {
   handlers = h;
   connect();
+  scheduleFallback();
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "visible") probeSocket();
+  });
+  window.addEventListener("pageshow", (e) => {
+    if (e.persisted) probeSocket();
   });
   window.addEventListener("online", () => probeSocket());
   if (!livenessTimer) {

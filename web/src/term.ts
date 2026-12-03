@@ -266,6 +266,7 @@ function createPooled(poolKey: string, addr: string, wrap: HTMLElement, o: Opts)
       p.attached = false;
       p.lastNote = message;
       p.onNote(message);
+      if (!/not found|unknown terminal|exited|closed/i.test(message)) scheduleReattach();
     },
     onReconnect() {
       p.attached = false;

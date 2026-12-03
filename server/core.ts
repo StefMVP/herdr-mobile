@@ -55,6 +55,7 @@ export class Core {
   private eventChannel = -1;
   private eventTail = "";
   private seq = 0;
+  private lastFrameAt = 0;
   private listeners = new Set<(what: "terminals" | "doc" | "up") => void>();
   private hcBin: string;
 
@@ -101,8 +102,25 @@ export class Core {
         for (const [ch, kind, payload] of reader.push(bytes)) this.frame(ch, kind, payload);
       }
     })();
-    await done;
-    await proc.exited;
+    const watchdog = setInterval(() => {
+      if (!this.up || this.proc !== proc) return;
+      if (Date.now() - this.lastFrameAt < 25_000) return;
+      this.call("doc.get", { name: "herdr-app" }, 5000).then((r) => {
+        if (r?.value && typeof r.value === "object") {
+          this.doc = r.value;
+          this.docVersion = r.version ?? this.docVersion;
+        }
+      }).catch((e) => {
+        console.error("core watchdog:", (e as Error).message);
+        proc.kill();
+      });
+    }, 30_000);
+    try {
+      await done;
+      await proc.exited;
+    } finally {
+      clearInterval(watchdog);
+    }
   }
 
   private async ready() {
@@ -121,12 +139,18 @@ export class Core {
 
   async loadDoc() {
     const r = await this.call("doc.get", { name: "herdr-app" });
-    this.doc = r.value ?? { spaces: [] };
-    this.docVersion = r.version ?? 0;
+    if (r?.value && typeof r.value === "object") {
+      this.doc = r.value;
+      this.docVersion = r.version ?? this.docVersion;
+    } else if (!this.doc) {
+      this.doc = { spaces: [] };
+      this.docVersion = r?.version ?? 0;
+    }
     this.emit("doc");
   }
 
   private frame(channel: number, kind: number, payload: Uint8Array) {
+    this.lastFrameAt = Date.now();
     if (channel === 0) {
       const msg = JSON.parse(dec.decode(payload));
       const r = msg.id != null ? this.replies.get(msg.id) : undefined;
@@ -167,7 +191,7 @@ export class Core {
       }
     }
     if (terminals) this.emit("terminals");
-    if (doc) this.loadDoc().catch(() => {});
+    if (doc) this.loadDoc().catch(() => { setTimeout(() => { if (this.up) this.loadDoc().catch(() => {}); }, 1000); });
   }
 
   send(channel: number, kind: number, payload: Uint8Array) {

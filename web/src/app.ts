@@ -1,7 +1,7 @@
 import "@xterm/xterm/css/xterm.css";
 import "./styles.css";
 import { type State, type T, type Space, type Node, type Kind, inbox, kindOf, disconnectedState, counts, activeInSpace, spaceTerminals, ago, placeOf, homeLink, findTerm as findTermIn, linkPattern, rowTitle, terminalsIn, leadOf, type Bot, userSpaces, userTerminals, matchFolders, type FolderList } from "./model.ts";
-import { startMux, type MeInfo } from "./mux.ts";
+import { startMux, reconnectMux, type MeInfo } from "./mux.ts";
 
 // ---------- helpers ----------
 const $ = <E extends Element = HTMLElement>(sel: string, root: ParentNode = document) => root.querySelector(sel) as E | null;
@@ -80,18 +80,39 @@ let prevKinds = new Map<string, Kind>();
 let first = true;
 let stateSaveTimer = 0;
 function persistState(s: State) {
+  // Never overwrite a populated cache with a disconnected or transiently empty snapshot.
+  if (!s.up) return;
   clearTimeout(stateSaveTimer);
   stateSaveTimer = window.setTimeout(() => { try { localStorage.setItem("hm.state", JSON.stringify(s)); } catch {} }, 400);
 }
 const findTerm = (key: string) => findTermIn(S, key);
 // A redraw during a touch removes the touched row, so its touchend is lost and a tap becomes a hold.
 // While a finger is down, keep the state and draw when the finger lifts.
-let touching = false, pending = false;
+// iOS system gestures can swallow touchend/touchcancel, so clear touching on blur/hide/pointercancel and a failsafe timer.
+let touching = false, pending = false, touchTimer = 0;
 function redraw() { if (touching) { pending = true; return; } pending = false; for (const fn of listeners) fn(); }
-const lift = () => { if (!touching) return; touching = false; if (pending) setTimeout(redraw, 0); };
-document.addEventListener("touchstart", () => { touching = true; }, { passive: true, capture: true });
+const lift = () => {
+  if (touchTimer) { clearTimeout(touchTimer); touchTimer = 0; }
+  if (!touching) return;
+  touching = false;
+  if (pending) setTimeout(redraw, 0);
+};
+document.addEventListener("touchstart", () => {
+  touching = true;
+  clearTimeout(touchTimer);
+  touchTimer = window.setTimeout(lift, 1500);
+}, { passive: true, capture: true });
 document.addEventListener("touchend", lift, { passive: true, capture: true });
 document.addEventListener("touchcancel", lift, { passive: true, capture: true });
+document.addEventListener("pointercancel", lift, { passive: true, capture: true });
+window.addEventListener("blur", lift);
+document.addEventListener("visibilitychange", () => { if (document.visibilityState !== "visible") lift(); });
+document.addEventListener("click", (e) => {
+  if (!(e.target as Element).closest("[data-retry]")) return;
+  toast("Reconnecting…");
+  reconnectMux();
+});
+const emptyRetry = (msg: string) => `<div class="empty">${esc(msg)}<div><button class="retry-btn" data-retry>Refresh</button></div></div>`;
 
 function connect() {
   startMux({
@@ -356,7 +377,7 @@ function viewInbox() {
   const draw = () => {
     const items = inbox(S, q, mode);
     const leads = leadSet();
-    if (!items.length) { drawn = ""; rows.innerHTML = `<div class="empty">${S.up ? (q ? "No match." : "No agents report status yet.") : "Connecting to the server…"}</div>`; return; }
+    if (!items.length) { drawn = ""; rows.innerHTML = q ? `<div class="empty">No match.</div>` : emptyRetry(S.up ? "No agents report status yet." : "Connecting to the server…"); return; }
     let html = "", sec = "";
     for (const { t, kind, kids } of items) {
       const s = t.pin ? "Pinned" : KIND_LABEL[kind];
@@ -535,7 +556,7 @@ function viewBots() {
       return `<button class="row srow ${b.unread ? "" : "read"}" data-bot="${esc(b.name)}">${badge(active)}<div class="rb"><div class="l1"><b>${esc(b.name)}</b></div>
         ${b.summary ? `<div class="recent">${esc(b.summary)}</div>` : ""}<div class="l2">${sp ? "" : "no space · "}${esc(({ notify: "Notified", quiet: "Quiet" } as Record<string, string>)[b.outcome ?? ""] ?? b.outcome ?? "Not run yet")}</div></div>
         <div class="end">${mark}<span>${ago(b.at)}</span></div></button>`;
-    }).join("")}</div>` : `<div class="empty">${S.up ? "No bots. herdr-bot makes them." : "Connecting to the server…"}</div>`;
+    }).join("")}</div>` : emptyRetry(S.up ? "No bots. herdr-bot makes them." : "Connecting to the server…");
     if (html !== drawn) main.innerHTML = drawn = html;
   };
   draw(); listeners.add(draw);
@@ -549,8 +570,12 @@ function viewBots() {
       post("bot/read", { name: b.name }).catch((err) => { b.unread = true; redraw(); toast(err.message); });
     }
     const sp = S.spaces.find((s) => s.id === b.space);
-    const lead = sp && leadOf(S, sp);
-    if (lead) go(`/t/${lead.a}`); else if (sp) go(`/spaces/${sp.id}`); else toast("This bot has no space open");
+    const terms = sp ? spaceTerminals(S, sp) : [];
+    const target = terms.find((t) => kindOf(t) === "needs")
+      ?? terms.find((t) => kindOf(t) === "working")
+      ?? [...terms].sort((a, b) => b.changed - a.changed)[0]
+      ?? (sp && leadOf(S, sp));
+    if (target) go(`/t/${target.a}`); else if (sp) go(`/spaces/${sp.id}`); else toast("This bot has no space open");
   });
 }
 
@@ -566,7 +591,7 @@ function viewSpaces() {
       const mark = c.needs ? `<span class="pill">${c.needs}</span>` : c.done ? `<span class="blue"></span>` : active ? I.spin : "";
       return `<a class="row" href="/spaces/${esc(sp.id)}">${badge(active)}<div class="rb"><div class="l1"><b>${esc(sp.name)}</b><span>${sp.tabs.length} tab${sp.tabs.length === 1 ? "" : "s"}</span></div>
         <div class="l2">${esc(home(sp.folder))}</div></div><div class="end">${mark}<span class="chev">›</span></div></a>`;
-    }).join("")}</div>` : `<div class="empty">${S.up ? "No spaces. Spaces come from the Herdr app." : "Connecting to the server…"}</div>`;
+    }).join("")}</div>` : emptyRetry(S.up ? "No spaces. Spaces come from the Herdr app." : "Connecting to the server…");
     if (html !== drawn) main.innerHTML = drawn = html;
   };
   draw(); listeners.add(draw);
@@ -628,7 +653,7 @@ function viewSpace(r: Route) {
   let drawn = "", drawnTitle = "";
   const draw = () => {
     const sp = S.spaces.find((s) => s.id === r.arg);
-    if (!sp) { main.innerHTML = `<div class="empty">${S.up ? "This space is closed." : "Connecting…"}</div>`; return; }
+    if (!sp) { main.innerHTML = emptyRetry(S.up ? "This space is closed." : "Connecting…"); return; }
     const titleHtml = `${esc(sp.name)}<small>${esc(home(sp.folder))} · ${esc(S.core ?? "")}</small>`;
     if (titleHtml !== drawnTitle) { $("#bigt")!.innerHTML = drawnTitle = titleHtml; }
     if (tab === "reports") {
