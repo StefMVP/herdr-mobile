@@ -1,6 +1,6 @@
 import "@xterm/xterm/css/xterm.css";
 import "./styles.css";
-import { type State, type T, type Space, type Node, type Kind, inbox, kindOf, disconnectedState, counts, activeInSpace, spaceTerminals, ago, placeOf, homeLink, findTerm as findTermIn, linkPattern, rowTitle, terminalsIn, leadOf, type Bot, userSpaces, userTerminals, matchFolders, type FolderList } from "./model.ts";
+import { type State, type T, type Space, type Node, type Kind, AGENTS, inbox, kindOf, disconnectedState, counts, activeInSpace, spaceTerminals, ago, placeOf, homeLink, findTerm as findTermIn, linkPattern, rowTitle, terminalsIn, leadOf, type Bot, userSpaces, userTerminals, matchFolders, type FolderList } from "./model.ts";
 import { startMux, reconnectMux, type MeInfo } from "./mux.ts";
 
 // ---------- helpers ----------
@@ -218,7 +218,7 @@ const VIEWS: Record<string, (r: Route) => (() => void) | void> = {
 function page(tab: "inbox" | "spaces" | "bots" | "reports" | "", title: string, sub = "", leftBack = "") {
   app.innerHTML = `<div class="page" id="pg">
     <div class="bar">${leftBack ? `<button class="round left" id="bk" aria-label="Back">${I.back}</button>` : ""}
-      ${tab === "inbox" || tab === "spaces" ? `<button class="round" id="plus" aria-label="New">${I.plus}</button>` : ""}
+      ${tab === "inbox" || tab === "spaces" ? `<button class="round" id="plus" aria-label="New space">${I.plus}</button>` : ""}
       ${tab ? `<a class="round" href="/settings" aria-label="Settings">${I.gear}</a>` : ""}</div>
     <h1 class="big" id="bigt">${esc(title)}${sub ? `<small>${esc(sub)}</small>` : ""}</h1>
     <div id="main"></div></div>
@@ -227,7 +227,7 @@ function page(tab: "inbox" | "spaces" | "bots" | "reports" | "", title: string, 
       <a href="/spaces" class="${tab === "spaces" ? "on" : ""}">${I.spaces}Spaces</a>
       <a href="/bots" id="bt" class="${tab === "bots" ? "on" : ""}" hidden>${I.bot}Bots<span id="bb"></span></a>
       <a href="/reports" class="${tab === "reports" ? "on" : ""}">${I.reports}Reports</a></nav>` : ""}`;
-  $("#plus")?.addEventListener("click", spaceSheet);
+  $("#plus")?.addEventListener("click", newSpaceSheet);
   if (leftBack) $("#bk")!.onclick = () => back(leftBack);
   const badge = () => {
     const c = counts(S, userTerminals(S)), n = unreadBots().length;
@@ -275,27 +275,14 @@ function sheet(html: string, onClose?: () => void, cls = "") {
   return { el, close };
 }
 
-// ---------- + : jump to a space or start an agent there ----------
-const AGENTS = [{ label: "Claude Code", cmd: "claude" }, { label: "Codex", cmd: "codex" }, { label: "OpenCode", cmd: "opencode" }, { label: "Antigravity", cmd: "agy" }, { label: "Shell", cmd: "" }];
+// ---------- + : pick a folder and start an agent in a new space ----------
 function recentSpaces(): Space[] {
   const last = (sp: Space) => Math.max(0, ...spaceTerminals(S, sp).map((t) => t.changed));
   return [...userSpaces(S)].sort((a, b) => last(b) - last(a));
 }
-function spaceSheet() {
-  const { el, close } = sheet(`<h2>Go to a space</h2>${ME.features.app ? `<div class="group"><button class="act" data-x="newspace"><span class="grow" style="color:var(--accent);font-weight:600">+ New space</span></button></div>` : ""}
-    <div class="group" style="margin-top:12px">${recentSpaces().map((sp) =>
-    `<button class="act" data-go="${esc(sp.id)}">${badge(activeInSpace(S, sp.id))}<span class="grow">${esc(sp.name)}<small>${esc(home(sp.folder))}</small></span><span class="mini" data-new="${esc(sp.id)}">New</span></button>`).join("") || '<div class="empty">No spaces yet.</div>'}</div>`);
-  el.addEventListener("click", (e) => {
-    const t = e.target as HTMLElement;
-    if (t.closest('[data-x="newspace"]')) { close(); return newSpaceSheet(); }
-    const nw = t.closest("[data-new]") as HTMLElement | null;
-    if (nw) { e.stopPropagation(); close(); return newSheet(nw.dataset.new!); }
-    const g = t.closest("[data-go]") as HTMLElement | null;
-    if (g) { close(); go(`/spaces/${g.dataset.go}`); }
-  });
-}
 /** Pick a folder or enter a path, then pick the agent. */
 function newSpaceSheet() {
+  if (!ME.features.app) return toast("New space needs the Herdr app on the server.");
   const { el, close } = sheet(`<h2>New space</h2><label class="search">${I.search}<input id="fq" type="search" aria-label="Search folders" placeholder="Search folders or enter a path" autocomplete="off" enterkeyhint="next"></label>
     <button class="btn wide" id="fnext" data-f="~">Next in ~</button>
     <div class="label" id="folder-label">Recent folders</div><div id="fl" class="group scroll"><div class="empty">Loading…</div></div>`);

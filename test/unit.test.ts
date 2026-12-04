@@ -7,7 +7,8 @@ import { encodeMuxFrame, decodeMuxFrame, formatPastePayload } from "../shared/mu
 import { lastSaid } from "../server/peek.ts";
 import { slimTerminal, subsOf } from "../server/state.ts";
 import { observeScreen, screenForks } from "../shared/activity.js";
-import { kindOf, inbox, leadOf, userSpaces, userTerminals, homeLink, linkPattern, findTerm, type State, type T } from "../web/src/model.ts";
+import { AGENTS as SERVER_AGENTS } from "../server/app.ts";
+import { AGENTS, kindOf, inbox, leadOf, userSpaces, userTerminals, homeLink, linkPattern, findTerm, type State, type T } from "../web/src/model.ts";
 import { mkdtempSync, mkdirSync, writeFileSync, symlinkSync, rmSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -253,6 +254,12 @@ test("mux frames round-trip channel id and binary payload", () => {
 test("formatPastePayload normalizes newlines and honors bracketed paste mode", () => {
   expect(formatPastePayload("line1\nline2\r\nline3", false)).toBe("line1\rline2\rline3");
   expect(formatPastePayload("hello\nworld", true)).toBe("\x1b[200~hello\rworld\x1b[201~");
+});
+
+test("agent pickers put Antigravity first and match the server agent table", () => {
+  expect(AGENTS[0]).toEqual({ label: "Antigravity", cmd: "agy" });
+  expect(Object.keys(SERVER_AGENTS)[0]).toBe("agy");
+  expect(Object.keys(SERVER_AGENTS)).toEqual(AGENTS.map((a) => a.cmd || "shell"));
 });
 
 test("ReportIndex incremental cache detects added files and deleted folders", async () => {

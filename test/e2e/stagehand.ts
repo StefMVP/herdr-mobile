@@ -62,21 +62,21 @@ facts.inboxRowsAll = await page.evaluate(() => document.querySelectorAll(".sw").
 await shot("01b-inbox-all");
 await page.evaluate(() => (document.querySelector('#mode [data-v="leads"]') as HTMLElement).click());
 
-// The + button stays on the inbox and opens the space jumper
+// The + button goes straight to the folder picker, then the agent picker with Antigravity first
 await page.locator("#plus").click();
-await ms(".sheet .act");
-await page.waitForTimeout(400);
-await shot("02-plus-sheet");
-facts.plusSheetSpaces = await page.evaluate(() => document.querySelectorAll(".sheet [data-go]").length);
-await page.evaluate(() => (document.querySelector('.sheet [data-x="newspace"]') as HTMLElement).click());
 await ms(".sheet [data-f]");
 await page.waitForTimeout(400);
-await shot("02b-new-space");
+await shot("02-new-space");
 facts.newSpaceFolders = await page.evaluate(() => document.querySelectorAll(".sheet [data-f]").length);
+await page.evaluate(() => (document.querySelector(".sheet [data-f]") as HTMLElement).click());
+await ms(".sheet [data-agent]");
+await page.waitForTimeout(300);
+await shot("02b-new-space-agent");
+facts.firstAgent = await page.evaluate(() => (document.querySelector(".sheet [data-agent]") as HTMLElement | null)?.dataset.agent ?? null);
 await page.evaluate(() => (document.querySelector(".scrim") as HTMLElement).click());
-await page.locator("#plus").click();
-await ms(".sheet [data-go]");
-await page.evaluate(() => (document.querySelector(".sheet [data-go]") as HTMLElement)?.click());
+await page.goto(`${base}/spaces`);
+await ms(".group .row");
+await page.evaluate(() => (document.querySelector(".group .row") as HTMLElement)?.click());
 await ms(".leadcard, .empty");
 await page.waitForTimeout(600);
 await shot("03-space");
