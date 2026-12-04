@@ -318,9 +318,10 @@ export function openTerm(wrap: HTMLElement, addr: string, o: Opts): Term {
   let kbOpen = false;
   let timer = 0;
   const onResize = () => {
+    if (document.querySelector(".scrim")) return;
     clearTimeout(timer);
     timer = window.setTimeout(() => {
-      if (p!.wide) return;
+      if (p!.wide || document.querySelector(".scrim")) return;
       const { cols, rows } = p!.resizeToFit();
       p!.channel.resize(cols, rows);
     }, 80);
@@ -330,6 +331,7 @@ export function openTerm(wrap: HTMLElement, addr: string, o: Opts): Term {
   ro.observe(wrap);
   const vv = window.visualViewport;
   const onVV = () => {
+    if (document.querySelector(".scrim")) return;
     const termEl = wrap.closest(".term") as HTMLElement | null;
     if (termEl && vv) {
       termEl.style.height = `${vv.height}px`;
