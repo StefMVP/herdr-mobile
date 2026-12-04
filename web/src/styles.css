@@ -85,7 +85,6 @@ svg { display: block; }
 .act.red { color: var(--red); }
 .act .grow { flex: 1; min-width: 0; }
 .act small { display: block; color: var(--mut); font-size: 14px; margin-top: 1px; }
-.act .mini { padding: 7px 12px; border-radius: 16px; background: var(--card2); color: var(--accent); font-size: 14px; font-weight: 600; flex: none; }
 .sheet .group + .group, .sheet .group + .label { margin-top: 12px; }
 
 /* terminal */

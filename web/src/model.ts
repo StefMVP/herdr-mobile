@@ -174,6 +174,14 @@ export function linkPattern(me: Me): RegExp {
 export function findTerm(s: State, key: string): T | undefined {
   return s.terminals.find((x) => x.a === key || x.name === key);
 }
+export const AGENTS = [
+  { label: "Antigravity", cmd: "agy" },
+  { label: "Claude Code", cmd: "claude" },
+  { label: "Codex", cmd: "codex" },
+  { label: "OpenCode", cmd: "opencode" },
+  { label: "Shell", cmd: "" },
+] as const;
+
 export type FolderList = {
   recent: { path: string; name: string }[];
   projects: { path: string; name: string }[];

@@ -49,7 +49,7 @@ export async function closeTerminal(addr: string, kill: (t: string) => Promise<u
   return { closed: "terminal" };
 }
 
-export const AGENTS: Record<string, string[]> = { claude: ["claude"], codex: ["codex"], opencode: ["opencode"], agy: ["agy"], shell: [] };
+export const AGENTS: Record<string, string[]> = { agy: ["agy"], claude: ["claude"], codex: ["codex"], opencode: ["opencode"], shell: [] };
 
 export async function newSpace(b: { folder?: unknown; name?: unknown; agent?: unknown }) {
   const home = homedir();
