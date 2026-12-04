@@ -268,6 +268,7 @@ function sheet(html: string, onClose?: () => void, cls = "") {
     vv?.removeEventListener("resize", pin);
     vv?.removeEventListener("scroll", pin);
     scrim.remove();
+    if (window.scrollY || window.scrollX) window.scrollTo(0, 0);
     onClose?.();
   };
   scrim.addEventListener("click", (e) => { if (e.target === scrim) close(); });
@@ -478,20 +479,19 @@ function actions(addr: string) {
   if (!t) return;
   const { project, task } = rowTitle(S, t);
   const sp = placeOf(S, t).space;
+  const canManageSpace = !!sp && ME.features.app;
+  const multiTermSpace = !!sp && spaceTerminals(S, sp).length > 1;
+  const showGoSpace = !!sp && route().name !== "space";
   const { el, close } = sheet(`<h2>${esc(project)} <span style="color:var(--mut);font-weight:500">${esc(task)}</span></h2><div class="group">
-    <button class="act" data-x="open">Open</button>
     <button class="act" data-x="pin">${t.pin ? "Unpin" : "Pin"}</button>
-    <button class="act" data-x="read">${kindOf(t) === "done" ? "Mark read" : "Mark unread"}</button>
-    <button class="act" data-x="continue">Send “continue”</button>
-    <button class="act" data-x="esc">Press Esc</button>
-    ${sp ? `<button class="act" data-x="space">Go to ${esc(sp.name)}</button>` : ""}</div>
-    <div class="group" style="margin-top:12px"><button class="act red" data-x="interrupt">Interrupt</button><button class="act red" data-x="close">Close terminal</button>${sp && ME.features.app ? `<button class="act red" data-x="closespace">Close space ${esc(sp.name)}</button>` : ""}</div>`);
+    ${canManageSpace ? `<button class="act" data-x="rename">Rename space</button>` : ""}
+    ${showGoSpace ? `<button class="act" data-x="space">Go to ${esc(sp!.name)}</button>` : ""}</div>
+    <div class="group" style="margin-top:12px"><button class="act red" data-x="interrupt">Interrupt</button>${!canManageSpace || multiTermSpace ? `<button class="act red" data-x="close">Close terminal</button>` : ""}${canManageSpace ? `<button class="act red" data-x="closespace">Close space</button>` : ""}</div>`);
   el.addEventListener("click", async (e) => {
     const x = ((e.target as HTMLElement).closest("[data-x]") as HTMLElement | null)?.dataset.x;
     if (!x) return;
     close();
     try {
-      if (x === "open") go(`/t/${t.a}`);
       if (x === "pin") {
         const nextPin = !t.pin;
         mutateTerm(t.a, (it) => { it.pin = nextPin; });
@@ -500,15 +500,59 @@ function actions(addr: string) {
           throw err;
         });
       }
-      if (x === "read") await toggleRead(t);
-      if (x === "continue") { await post("send", { terminal: t.a, text: "continue" }); toast("Sent"); }
-      if (x === "esc") { await post("keys", { terminal: t.a, keys: ["esc"] }); toast("Esc sent"); }
+      if (x === "rename" && sp) renameSpaceFlow(sp.id);
       if (x === "interrupt") { await post("interrupt", { terminal: t.a }); toast("Interrupted"); }
       if (x === "space" && sp) go(`/spaces/${sp.id}`);
       if (x === "close") closeTerminalFlow(t.a);
       if (x === "closespace" && sp) closeSpaceFlow(sp.id);
     } catch (err) { toast((err as Error).message); }
   });
+}
+function spaceActions(id: string) {
+  const sp = S.spaces.find((x) => x.id === id);
+  if (!sp || !ME.features.app) return;
+  const { el, close } = sheet(`<h2>${esc(sp.name)}</h2><div class="group">
+    <button class="act" data-x="rename">Rename space</button></div>
+    <div class="group" style="margin-top:12px"><button class="act red" data-x="closespace">Close space</button></div>`);
+  el.addEventListener("click", (e) => {
+    const x = ((e.target as HTMLElement).closest("[data-x]") as HTMLElement | null)?.dataset.x;
+    if (!x) return;
+    close();
+    if (x === "rename") renameSpaceFlow(sp.id);
+    if (x === "closespace") closeSpaceFlow(sp.id);
+  });
+}
+function renameSpaceFlow(id: string) {
+  const sp = S.spaces.find((x) => x.id === id);
+  if (!sp) return;
+  const { el, close } = sheet(`<h2>Rename space</h2>
+    <label class="search"><input id="rn" type="text" aria-label="Space name" placeholder="Space name" autocomplete="off" maxlength="60" value="${esc(sp.name)}"></label>
+    <div class="crow"><button class="btn ghost ctool" id="rcancel">Cancel</button><button class="btn csend" id="rsave">Save</button></div>`);
+  const input = $("#rn", el) as HTMLInputElement;
+  const saveBtn = $("#rsave", el) as HTMLButtonElement;
+  input.focus({ preventScroll: true });
+  input.select();
+  const submit = async () => {
+    const name = input.value.trim();
+    if (!name || name === sp.name) { close(); return; }
+    saveBtn.disabled = true;
+    saveBtn.textContent = "Saving…";
+    try {
+      await post("space/rename", { id: sp.id, name });
+      sp.name = name;
+      persistState(S);
+      for (const fn of listeners) fn();
+      close();
+      toast("Space renamed");
+    } catch (err) {
+      toast(`Could not rename: ${(err as Error).message}`);
+      saveBtn.disabled = false;
+      saveBtn.textContent = "Save";
+    }
+  };
+  saveBtn.onclick = () => void submit();
+  $("#rcancel", el)!.onclick = close;
+  input.onkeydown = (e) => { if (e.key === "Enter") { e.preventDefault(); void submit(); } };
 }
 function confirmSheet(title: string, body: string, label: string): Promise<boolean> {
   return new Promise((res) => {
@@ -590,12 +634,27 @@ function viewSpaces() {
       const c = counts(S, spaceTerminals(S, sp));
       const active = activeInSpace(S, sp.id);
       const mark = c.needs ? `<span class="pill">${c.needs}</span>` : c.done ? `<span class="blue"></span>` : active ? I.spin : "";
-      return `<a class="row" href="/spaces/${esc(sp.id)}">${badge(active)}<div class="rb"><div class="l1"><b>${esc(sp.name)}</b><span>${sp.tabs.length} tab${sp.tabs.length === 1 ? "" : "s"}</span></div>
+      return `<a class="row" data-sp="${esc(sp.id)}" href="/spaces/${esc(sp.id)}">${badge(active)}<div class="rb"><div class="l1"><b>${esc(sp.name)}</b><span>${sp.tabs.length} tab${sp.tabs.length === 1 ? "" : "s"}</span></div>
         <div class="l2">${esc(home(sp.folder))}</div></div><div class="end">${mark}<span class="chev">›</span></div></a>`;
     }).join("")}</div>` : emptyRetry(S.up ? "No spaces. Spaces come from the Herdr app." : "Connecting to the server…");
     if (html !== drawn) main.innerHTML = drawn = html;
   };
   draw(); listeners.add(draw);
+  let holdTimer = 0, held = false, sx = 0, sy = 0;
+  main.addEventListener("touchstart", (e) => {
+    const row = (e.target as HTMLElement).closest("[data-sp]") as HTMLElement | null;
+    if (!row || !ME.features.app) return;
+    held = false; sx = e.touches[0].clientX; sy = e.touches[0].clientY;
+    clearTimeout(holdTimer);
+    holdTimer = window.setTimeout(() => { held = true; spaceActions(row.dataset.sp!); }, 500);
+  }, { passive: true });
+  main.addEventListener("touchmove", (e) => {
+    if (!holdTimer) return;
+    if (Math.abs(e.touches[0].clientX - sx) > 8 || Math.abs(e.touches[0].clientY - sy) > 8) { clearTimeout(holdTimer); holdTimer = 0; }
+  }, { passive: true });
+  const clearHold = () => { clearTimeout(holdTimer); holdTimer = 0; };
+  main.addEventListener("touchend", (e) => { clearHold(); if (held) { e.preventDefault(); held = false; } });
+  main.addEventListener("touchcancel", clearHold);
 }
 function mapHtml(n: Node, me = ""): string {
   if (n.t) {
@@ -819,11 +878,12 @@ function viewTerm(r: Route) {
   $("#kbd")!.onclick = () => { const on = term?.toggleKeyboard() ?? false; $("#kbd")!.classList.toggle("on", on); };
   $("#cmp")!.onclick = () => {
     const addr = findTerm(key)?.a ?? key;
+    const unlockScroll = term?.lockScroll();
     compose(addr, async (text) => {
       const res = term ? await term.paste(text, true) : { ok: false, error: "Terminal is loading" };
       if (res.ok) return;
       await post("send", { terminal: addr, text });
-    });
+    }, "", unlockScroll);
   };
   return () => { closed = true; stopMic(); term?.dispose(); document.removeEventListener("visibilitychange", onVis); };
 }
@@ -873,7 +933,7 @@ function saveLastMsg(text: string) {
   try { localStorage.setItem(LAST_MSG_KEY, JSON.stringify({ text: trimmed, at: Date.now() })); } catch {}
 }
 
-function compose(addr: string, deliver: (text: string) => Promise<void>, initial = "") {
+function compose(addr: string, deliver: (text: string) => Promise<void>, initial = "", onDone?: () => void) {
   const dk = `draft:${addr}`;
   const files: PhotoItem[] = [];
   let nextPhotoId = 1;
@@ -899,6 +959,7 @@ function compose(addr: string, deliver: (text: string) => Promise<void>, initial
     </div></div>`, () => {
     stopMic();
     for (const f of files) URL.revokeObjectURL(f.url);
+    onDone?.();
   }, "compose-sheet");
   const ta = $("#ta", el) as HTMLTextAreaElement;
   if (initial) localStorage.setItem(dk, draft);

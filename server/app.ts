@@ -66,6 +66,13 @@ export async function closeSpace(id: string) {
   return appDo("space.close", { id, confirmed: true });
 }
 
+export async function renameSpace(id: string, name: unknown) {
+  const cleanId = id.trim();
+  if (!cleanId) throw new Error("missing space id");
+  const cleanName = String(name ?? "").trim().slice(0, 60);
+  return appDo("space.rename", { id: cleanId, name: cleanName });
+}
+
 /** Local desktop recents and the visible folders under the configured project roots. */
 export async function folders({ env = process.env, shared = join(env.HERDR_APP_HOME ?? join(homedir(), ".config/herdr-app"), "shared.json"), open = [] }: { env?: NodeJS.ProcessEnv; shared?: string; open?: string[] } = {}) {
   const home = homedir();

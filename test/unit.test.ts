@@ -7,7 +7,7 @@ import { encodeMuxFrame, decodeMuxFrame, formatPastePayload } from "../shared/mu
 import { lastSaid } from "../server/peek.ts";
 import { slimTerminal, subsOf } from "../server/state.ts";
 import { observeScreen, screenForks } from "../shared/activity.js";
-import { AGENTS as SERVER_AGENTS } from "../server/app.ts";
+import { AGENTS as SERVER_AGENTS, renameSpace } from "../server/app.ts";
 import { AGENTS, kindOf, inbox, leadOf, userSpaces, userTerminals, homeLink, linkPattern, findTerm, type State, type T } from "../web/src/model.ts";
 import { mkdtempSync, mkdirSync, writeFileSync, symlinkSync, rmSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -260,6 +260,10 @@ test("agent pickers put Antigravity first and match the server agent table", () 
   expect(AGENTS[0]).toEqual({ label: "Antigravity", cmd: "agy" });
   expect(Object.keys(SERVER_AGENTS)[0]).toBe("agy");
   expect(Object.keys(SERVER_AGENTS)).toEqual(AGENTS.map((a) => a.cmd || "shell"));
+});
+
+test("renameSpace rejects an empty space id", async () => {
+  await expect(renameSpace("   ", "new-name")).rejects.toThrow("missing space id");
 });
 
 test("ReportIndex incremental cache detects added files and deleted folders", async () => {

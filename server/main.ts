@@ -8,7 +8,7 @@ import { SCREEN_INTERVAL } from "../shared/activity.js";
 import { encodeMuxFrame, decodeMuxFrame } from "../shared/mux.ts";
 import { refreshBots } from "./bots.ts";
 import { lastSaid } from "./peek.ts";
-import { closeTerminal, closeSpace, newSpace, folders, dictate, dictationRequest } from "./app.ts";
+import { closeTerminal, closeSpace, renameSpace, newSpace, folders, dictate, dictationRequest } from "./app.ts";
 import { join, extname, basename } from "node:path";
 import { stat } from "node:fs/promises";
 import { homedir } from "node:os";
@@ -400,6 +400,8 @@ async function handleAction(action: string, b: any, req: Request): Promise<Respo
       case "close": return json(req, await closeTerminal(t, (x) => core.call("terminal.kill", { terminal: x })));
       case "space/close": if (!FEATURES.app) return json(req, { error: "needs the Herdr app (herdr-app)" }, 501);
         return json(req, await closeSpace(String(b.id ?? "")));
+      case "space/rename": if (!FEATURES.app) return json(req, { error: "needs the Herdr app (herdr-app)" }, 501);
+        return json(req, await renameSpace(String(b.id ?? ""), b.name));
       case "bot/read": {
         if (!FEATURES.botRead) return json(req, { error: "needs herdr-bot" }, 501);
         const name = String(b.name ?? "");

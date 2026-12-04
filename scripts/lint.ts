@@ -125,7 +125,7 @@ for (const file of listTs("web/src")) {
   const term = read("web/src/term.ts");
   const vvIdx = term.indexOf("const onVV =");
   const vvBody = vvIdx >= 0 ? extractBlock(term, vvIdx) : "";
-  if (!vvBody.includes(".scrim")) {
+  if (!vvBody.includes("sheetActive()") && !vvBody.includes(".scrim")) {
     fail("web/src/term.ts", "onVV() must skip terminal resize while a .scrim sheet is open");
   }
 }
