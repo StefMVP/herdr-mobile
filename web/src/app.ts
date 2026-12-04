@@ -30,6 +30,11 @@ const I = {
   bot: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="8" width="16" height="12" rx="3"/><path d="M12 4v4M9 13h.01M15 13h.01M9.5 17h5"/></svg>',
   retry: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 11a8 8 0 1 0-2.3 5.7"/><path d="M20 4v7h-7"/></svg>',
   text: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 6h16M4 12h16M4 18h10"/></svg>',
+  desktop: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg>',
+  pin: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 17v5"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16h14v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V6a1 1 0 0 1 1-1 1.5 1.5 0 0 0 0-3H8a1.5 1.5 0 0 0 0 3 1 1 0 0 1 1 1z"/></svg>',
+  unread: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="3.5" fill="currentColor" stroke="none"/></svg>',
+  stop: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><rect x="9" y="9" width="6" height="6" rx="1" fill="currentColor" stroke="none"/></svg>',
+  xcircle: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="m15 9-6 6M9 9l6 6"/></svg>',
 };
 /** Like the Herdr desktop sidebar: green with the number of agents at work, gray at 0. */
 const badge = (n: number) => `<span class="wk ${n ? "on" : ""}">${n}</span>`;
@@ -656,16 +661,50 @@ function viewSpaces() {
   main.addEventListener("touchend", (e) => { clearHold(); if (held) { e.preventDefault(); held = false; } });
   main.addEventListener("touchcancel", clearHold);
 }
+function paneMeta(t: T | undefined) {
+  if (!t) return { msg: "", ctx: "ended" };
+  const msg = (plain(t.msg) || t.peek || t.title || "").replace(/\s+/g, " ").trim();
+  const wt = t.cwd.split("/.worktrees/")[1]?.split("/")[0];
+  const ctx = t.branch ?? wt ?? home(t.cwd);
+  return { msg, ctx };
+}
+function statusMark(k: Kind) {
+  if (k === "needs") return `<span class="pill sm">Needs you</span>`;
+  if (k === "done") return `<span class="blue"></span>`;
+  if (k === "working") return I.spin.replace('class="spin"', 'class="spin sm"');
+  return "";
+}
 function mapHtml(n: Node, me = ""): string {
   if (n.t) {
     const t = findTerm(n.t);
     const k = t?.st ? kindOf(t) : "idle";
-    const mark = k === "needs" ? `<span class="pill" style="font-size:11px;padding:1px 6px">Needs you</span>` : k === "done" ? `<span class="blue"></span>` : k === "working" ? I.spin.replace('class="spin"', 'class="spin" style="width:14px;height:14px"') : "";
-    return `<a class="pane ${k}" href="/t/${esc(n.t)}" style="flex:${n.w ?? 1}${n.t === me ? ";border-color:var(--accent)" : ""}"><b>${esc(t?.app ?? "shell")}${mark}</b><span>${esc(plain(t?.msg) || t?.title || (t ? home(t.cwd) : "ended"))}</span></a>`;
+    const { msg, ctx } = paneMeta(t);
+    const active = n.t === me ? " on" : "";
+    return `<a class="pane ${k}${active}" href="/t/${esc(n.t)}" style="flex:${n.w ?? 1}"><b><span class="pname">${esc(t?.app ?? "shell")}</span>${statusMark(k)}</b><span>${esc(msg || ctx)}</span></a>`;
   }
   return `<div class="split ${n.d === "column" ? "column" : ""}" style="flex:${n.w ?? 1}">${(n.c ?? []).map((c) => mapHtml(c, me)).join("")}</div>`;
 }
 function tabName(n: string) { return /^\d+$/.test(n) ? `Tab ${n}` : n.replace(/^Brief:\s*/, "").replace(/`/g, ""); }
+function tabItemHtml(tab: Space["tabs"][number], me: string): string {
+  const ids = terminalsIn(tab.root);
+  if (ids.length === 1) {
+    const id = ids[0]!;
+    const t = findTerm(id);
+    const k = t?.st ? kindOf(t) : "idle";
+    const active = id === me;
+    const custom = !/^\d+$/.test(tab.name) ? tabName(tab.name) : "";
+    const { msg, ctx } = paneMeta(t);
+    const title = custom || msg || ctx || tabName(tab.name);
+    const detail = custom ? (msg && msg !== custom ? msg : ctx) : (!msg ? "" : tabName(tab.name));
+    const meta = [t?.app ?? "shell", detail].filter(Boolean).join(" · ");
+    const mark = statusMark(k);
+    return `<a class="tmrow ${k}${active ? " on" : ""}" href="/t/${esc(id)}"${active ? ' aria-current="page"' : ""}>
+      <div class="tmbody"><div class="tmtitle">${esc(title)}</div><div class="tmmeta">${esc(meta)}</div></div>
+      <div class="tmend">${mark}${active ? '<span class="tmcur">Current</span>' : ""}</div>
+    </a>`;
+  }
+  return `<div class="tmsplit"><div class="tmsplit-h">${esc(tabName(tab.name))}</div><div class="map">${mapHtml(tab.root, me)}</div></div>`;
+}
 function spaceRowHtml(t: T, lead: boolean) {
   const kind = t.st != null ? kindOf(t) : "idle";
   const { project, task } = rowTitle(S, t);
@@ -819,8 +858,21 @@ function viewTerm(r: Route) {
   $("#tm")!.onclick = () => {
     const t = findTerm(key);
     const sp = t && placeOf(S, t).space;
-    const { el, close } = sheet(`${sp ? `<h2>${esc(sp.name)}</h2>${sp.tabs.map((tab) => `<div class="tabcard"><h3>${esc(tabName(tab.name))}</h3><div class="map">${mapHtml(tab.root, t!.a)}</div></div>`).join("")}` : `<h2>${esc(key)}</h2>`}
-      <div class="group"><button class="act" data-x="wide">${settings().wide ? "Fit to phone width" : "Keep desktop size"}</button>${t ? `<button class="act" data-x="pin">${t.pin ? "Unpin" : "Pin"}</button><button class="act" data-x="unread">Mark unread</button>` : ""}${sp ? `<button class="act" data-x="space">Open space</button>` : ""}<button class="act red" data-x="interrupt">Interrupt</button>${t ? `<button class="act red" data-x="close">Close terminal</button>` : ""}</div>`);
+    const wide = settings().wide;
+    const head = sp
+      ? `<div class="tmhead"><div><h2>${esc(sp.name)}</h2>${sp.tabs.length > 1 ? `<span class="tmsub">${sp.tabs.length} tabs</span>` : ""}</div><button class="tmopen" data-x="space">Open space<span aria-hidden="true">›</span></button></div>`
+      : `<div class="tmhead"><h2>${esc(key)}</h2></div>`;
+    const tabs = sp ? `<div class="group tmlist">${sp.tabs.map((tab) => tabItemHtml(tab, t!.a)).join("")}</div>` : "";
+    const quick = `<div class="tmgrid">
+      <button class="tmtile${wide ? " on" : ""}" data-x="wide" aria-pressed="${wide}">${I.desktop}<span>Desktop size</span></button>
+      ${t ? `<button class="tmtile${t.pin ? " pin" : ""}" data-x="pin" aria-pressed="${!!t.pin}">${I.pin}<span>${t.pin ? "Pinned" : "Pin"}</span></button>
+      <button class="tmtile" data-x="unread">${I.unread}<span>Mark unread</span></button>` : ""}
+    </div>`;
+    const danger = `<div class="group tmdanger">
+      <button class="act red" data-x="interrupt"><span class="actic">${I.stop}</span><span class="grow">Interrupt</span></button>
+      ${t ? `<button class="act red" data-x="close"><span class="actic">${I.xcircle}</span><span class="grow">Close terminal</span></button>` : ""}
+    </div>`;
+    const { el, close } = sheet(`${head}${tabs}${quick}${danger}`);
     el.addEventListener("click", async (e) => {
       if ((e.target as HTMLElement).closest("a")) { close(); return; }
       const x = ((e.target as HTMLElement).closest("[data-x]") as HTMLElement | null)?.dataset.x;
