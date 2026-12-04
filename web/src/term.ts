@@ -15,6 +15,7 @@ export type Term = {
   setMod(mod: "ctrl" | "alt", on: boolean, used: () => void): void;
   toggleKeyboard(): boolean;
   focusStream(on: boolean): void;
+  lockScroll(): () => void;
   dispose(): void;
 };
 
@@ -122,14 +123,26 @@ function createPooled(poolKey: string, addr: string, wrap: HTMLElement, o: Opts)
       if (h > 0 && term.rows > 0) p.cellH = h / term.rows;
     },
     resizeToFit: () => {
+      const resizePreservingScroll = (cols: number, rows: number) => {
+        if (term.cols === cols && term.rows === rows) return;
+        const buf = term.buffer.active;
+        const isNormal = buf.type === "normal";
+        const wasAtBottom = buf.viewportY >= buf.baseY;
+        const savedY = buf.viewportY;
+        term.resize(cols, rows);
+        if (isNormal) {
+          if (wasAtBottom) term.scrollToBottom();
+          else term.scrollToLine(Math.min(savedY, term.buffer.active.baseY));
+        }
+      };
       if (p.wide) {
-        if (term.cols !== p.cols || term.rows !== p.rows) term.resize(p.cols, p.rows);
+        resizePreservingScroll(p.cols, p.rows);
         p.measureCell();
         return { cols: p.cols, rows: p.rows };
       }
       const d = fit.proposeDimensions();
       const cols = Math.max(30, d?.cols ?? 60), rows = Math.max(8, d?.rows ?? 30);
-      if (term.cols !== cols || term.rows !== rows) term.resize(cols, rows);
+      resizePreservingScroll(cols, rows);
       p.measureCell();
       return { cols, rows };
     },
@@ -317,11 +330,18 @@ export function openTerm(wrap: HTMLElement, addr: string, o: Opts): Term {
 
   let kbOpen = false;
   let timer = 0;
+  let scrollLocked = false;
+  let unlockUntil = 0;
+  let restoreTimer = 0;
+  let userTouched = false;
+  const sheetActive = () => scrollLocked || !!document.querySelector(".scrim") || performance.now() < unlockUntil;
+  const onUserTouch = () => { userTouched = true; clearTimeout(restoreTimer); };
+  p!.host.addEventListener("touchstart", onUserTouch, { passive: true });
   const onResize = () => {
-    if (document.querySelector(".scrim")) return;
+    if (sheetActive()) return;
     clearTimeout(timer);
     timer = window.setTimeout(() => {
-      if (p!.wide || document.querySelector(".scrim")) return;
+      if (p!.wide || sheetActive()) return;
       const { cols, rows } = p!.resizeToFit();
       p!.channel.resize(cols, rows);
     }, 80);
@@ -331,7 +351,7 @@ export function openTerm(wrap: HTMLElement, addr: string, o: Opts): Term {
   ro.observe(wrap);
   const vv = window.visualViewport;
   const onVV = () => {
-    if (document.querySelector(".scrim")) return;
+    if (sheetActive()) return;
     const termEl = wrap.closest(".term") as HTMLElement | null;
     if (termEl && vv) {
       termEl.style.height = `${vv.height}px`;
@@ -367,9 +387,45 @@ export function openTerm(wrap: HTMLElement, addr: string, o: Opts): Term {
       return true;
     },
     focusStream(on) { p!.channel.focus(on); },
+    lockScroll() {
+      scrollLocked = true;
+      clearTimeout(restoreTimer);
+      const buf = p!.term.buffer.active;
+      const isNormal = buf.type === "normal";
+      const wasAtBottom = buf.viewportY >= buf.baseY;
+      const savedY = buf.viewportY;
+      const vp = p!.host.querySelector(".xterm-viewport") as HTMLElement | null;
+      const savedTop = vp?.scrollTop ?? 0;
+      const restore = () => {
+        if (userTouched) return;
+        if (window.scrollY || window.scrollX) window.scrollTo(0, 0);
+        if (!isNormal) return;
+        const cur = p!.term.buffer.active;
+        if (wasAtBottom && cur.viewportY < cur.baseY) p!.term.scrollToBottom();
+        else if (!wasAtBottom && cur.viewportY !== savedY) p!.term.scrollToLine(Math.min(savedY, cur.baseY));
+        if (vp && savedTop > 0 && vp.scrollTop === 0) vp.scrollTop = savedTop;
+      };
+      userTouched = false;
+      requestAnimationFrame(restore);
+      const openTimer = window.setTimeout(restore, 120);
+      return () => {
+        clearTimeout(openTimer);
+        scrollLocked = false;
+        unlockUntil = performance.now() + 450;
+        restore();
+        requestAnimationFrame(restore);
+        restoreTimer = window.setTimeout(() => {
+          restore();
+          const termEl = wrap.closest(".term") as HTMLElement | null;
+          if (termEl) { termEl.style.height = ""; termEl.style.transform = ""; }
+        }, 460);
+      };
+    },
     dispose() {
       // Keep the terminal warm in the pool instead of destroying it.
       clearTimeout(timer);
+      clearTimeout(restoreTimer);
+      p!.host.removeEventListener("touchstart", onUserTouch);
       ro.disconnect();
       vv?.removeEventListener("resize", onVV);
       vv?.removeEventListener("scroll", onVV);
