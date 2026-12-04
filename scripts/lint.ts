@@ -114,8 +114,24 @@ for (const file of listTs("web/src")) {
   }
 }
 
+// 8. Smooth compose open: do not resize xterm behind an open sheet, and defer warmMic() past the open animation.
+{
+  const app = read("web/src/app.ts");
+  const composeIdx = app.indexOf("function compose(");
+  const composeBody = composeIdx >= 0 ? extractBlock(app, composeIdx) : "";
+  if (/\n\s*if\s*\(ME\.features\.dictate\)\s*warmMic\(\);/.test(composeBody)) {
+    fail("web/src/app.ts", "defer warmMic() in compose() so iOS audio session setup does not hitch the sheet open");
+  }
+  const term = read("web/src/term.ts");
+  const vvIdx = term.indexOf("const onVV =");
+  const vvBody = vvIdx >= 0 ? extractBlock(term, vvIdx) : "";
+  if (!vvBody.includes(".scrim")) {
+    fail("web/src/term.ts", "onVV() must skip terminal resize while a .scrim sheet is open");
+  }
+}
+
 if (errors.length) {
   console.error("Structural lint failed:\n" + errors.map((e) => `  - ${e}`).join("\n"));
   process.exit(1);
 }
-console.log("lint ok (7 structural checks passed)");
+console.log("lint ok (8 structural checks passed)");

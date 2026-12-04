@@ -281,6 +281,9 @@ function recentSpaces(): Space[] {
   return [...userSpaces(S)].sort((a, b) => last(b) - last(a));
 }
 /** Pick a folder or enter a path, then pick the agent. */
+let foldersCache: FolderList | null = (() => {
+  try { const raw = localStorage.getItem("hm.folders"); return raw ? JSON.parse(raw) as FolderList : null; } catch { return null; }
+})();
 function newSpaceSheet() {
   if (!ME.features.app) return toast("New space needs the Herdr app on the server.");
   const { el, close } = sheet(`<h2>New space</h2><label class="search">${I.search}<input id="fq" type="search" aria-label="Search folders" placeholder="Search folders or enter a path" autocomplete="off" enterkeyhint="next"></label>
@@ -288,7 +291,8 @@ function newSpaceSheet() {
     <div class="label" id="folder-label">Recent folders</div><div id="fl" class="group scroll"><div class="empty">Loading…</div></div>`);
   const next = $("#fnext", el)!;
   const results = $("#fl", el)!;
-  let list: FolderList | null = null;
+  let list: FolderList | null = foldersCache;
+  let lastFoldersJson = list ? JSON.stringify(list) : "";
   const draw = (q: string) => {
     const typedPath = q === "~" || q.startsWith("~/") || q.startsWith("/");
     const hits = list ? matchFolders(list, q).slice(0, 40) : [];
@@ -301,10 +305,20 @@ function newSpaceSheet() {
     results.innerHTML = hits.map((f) => `<button class="act" data-f="${esc(f.path)}"><span class="grow">${esc(f.name)}<small>${esc(home(f.path))}</small></span></button>`).join("") || `<div class="empty">${q ? "No matching folders." : "No folders found."}</div>`;
   };
   const fq = $("#fq", el) as HTMLInputElement;
+  if (list) draw("");
   fetch("/api/folders").then((r) => {
     if (!r.ok) throw new Error(`HTTP ${r.status}`);
     return r.json();
-  }).then((l) => { list = l; draw(fq.value.trim()); }).catch(() => { results.innerHTML = `<div class="empty">Could not load folders.</div>`; });
+  }).then((l: FolderList) => {
+    const nextJson = JSON.stringify(l);
+    foldersCache = l;
+    try { localStorage.setItem("hm.folders", nextJson); } catch {}
+    list = l;
+    if (el.isConnected && nextJson !== lastFoldersJson) {
+      lastFoldersJson = nextJson;
+      draw(fq.value.trim());
+    }
+  }).catch(() => { if (!list && el.isConnected) results.innerHTML = `<div class="empty">Could not load folders.</div>`; });
   fq.oninput = () => draw(fq.value.trim());
   fq.onkeydown = (e) => { if (e.key === "Enter") { e.preventDefault(); next.click(); } };
   el.addEventListener("click", (e) => {
@@ -886,7 +900,6 @@ function compose(addr: string, deliver: (text: string) => Promise<void>, initial
     stopMic();
     for (const f of files) URL.revokeObjectURL(f.url);
   }, "compose-sheet");
-  if (ME.features.dictate) warmMic();
   const ta = $("#ta", el) as HTMLTextAreaElement;
   if (initial) localStorage.setItem(dk, draft);
   // Focus synchronously inside the tap gesture so iOS opens the keyboard immediately.
@@ -988,6 +1001,7 @@ function compose(addr: string, deliver: (text: string) => Promise<void>, initial
         drawRecover();
       },
     };
+    cmic.addEventListener("pointerdown", () => { if (!rec) void warmMic(); }, { passive: true });
     cmic.onclick = () => {
       if (Date.now() - lastTranscribeEnd < 400) return;
       ta.blur();
@@ -1104,9 +1118,10 @@ async function audioTx<T>(mode: IDBTransactionMode, fn: (s: IDBObjectStore) => I
     } finally { db.close(); }
   } catch { return undefined; }
 }
-const keepAudio = (b: Blob) => audioTx("readwrite", (s) => s.put(b, "pending"));
-const pendingAudio = () => audioTx<Blob>("readonly", (s) => s.get("pending"));
-const clearAudio = () => audioTx("readwrite", (s) => s.delete("pending"));
+const HAS_AUDIO_KEY = "hm.hasAudio";
+const keepAudio = (b: Blob) => { try { localStorage.setItem(HAS_AUDIO_KEY, "1"); } catch {} return audioTx("readwrite", (s) => s.put(b, "pending")); };
+const pendingAudio = () => localStorage.getItem(HAS_AUDIO_KEY) === "1" ? audioTx<Blob>("readonly", (s) => s.get("pending")) : Promise.resolve(undefined);
+const clearAudio = () => { try { localStorage.removeItem(HAS_AUDIO_KEY); } catch {} return audioTx("readwrite", (s) => s.delete("pending")); };
 /** Sends the kept recording; tries twice. On failure the recording stays and the button offers a retry. */
 async function transcribe(ui: MicUI, onText: (text: string) => void, fresh?: Blob) {
   micLook(ui, "busy");
@@ -1267,7 +1282,14 @@ async function shrink(f: File): Promise<string> {
 // ---------- reports ----------
 type GroupRow = { k: string; n: string; r: string; m: number; main: { p: string; k: string; t?: string } | null; d: number; i: number };
 type ReportsData = { scannedAt: number; roots: { id: string; label: string; path: string }[]; groups: GroupRow[] };
-let rcache: { at: number; etag: string; data: ReportsData } | null = null;
+let rcache: { at: number; etag: string; data: ReportsData } | null = (() => {
+  try {
+    const raw = localStorage.getItem("hm.reports");
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { etag?: string; data?: ReportsData };
+    return parsed?.data ? { at: 0, etag: parsed.etag ?? "", data: parsed.data } : null;
+  } catch { return null; }
+})();
 async function reportsData(fresh = false): Promise<ReportsData> {
   if (!fresh && rcache && Date.now() - rcache.at < 30_000) return rcache.data;
   const headers: Record<string, string> = {};
@@ -1275,7 +1297,9 @@ async function reportsData(fresh = false): Promise<ReportsData> {
   const r = await fetch(`/api/reports${fresh ? "?fresh=1" : ""}`, { headers });
   if (r.status === 304 && rcache) { rcache.at = Date.now(); return rcache.data; }
   const data = await r.json();
-  rcache = { at: Date.now(), etag: r.headers.get("etag") ?? "", data };
+  const etag = r.headers.get("etag") ?? "";
+  rcache = { at: Date.now(), etag, data };
+  try { localStorage.setItem("hm.reports", JSON.stringify({ etag, data })); } catch {}
   return data;
 }
 const pins = () => new Set<string>(JSON.parse(localStorage.getItem("report.pins") ?? "[]"));

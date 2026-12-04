@@ -61,8 +61,8 @@ svg { display: block; }
 .pinmark { color: var(--needs); font-size: 11px; margin-right: 2px; }
 .chev { color: var(--faint); font-size: 20px; margin-left: -4px; }
 .sw { position: relative; overflow: hidden; content-visibility: auto; contain-intrinsic-size: 58px; }
-.sw .row { transition: transform .18s ease; z-index: 1; will-change: transform; }
-.sw.drag .row { transition: none; }
+.sw .row { transition: transform .18s ease; z-index: 1; }
+.sw.drag .row { transition: none; will-change: transform; }
 .swbg { position: absolute; inset: 0; display: flex; align-items: center; justify-content: space-between; padding: 0 22px; font-weight: 600; font-size: 15px; color: #fff; }
 
 /* floating tab bar */
@@ -73,10 +73,10 @@ svg { display: block; }
 .tabs .badge { position: absolute; top: 1px; left: 42px; min-width: 20px; height: 20px; padding: 0 6px; border-radius: 10px; background: var(--red); color: #fff; font-size: 12px; font-weight: 700; display: grid; place-items: center; }
 
 /* sheets — pinned to visualViewport so mobile keyboards never push them off screen */
-.scrim { position: fixed; top: 0; left: 0; right: 0; height: 100%; z-index: 40; background: var(--scrim); display: flex; align-items: flex-end; justify-content: center; animation: fade .14s ease-out; touch-action: none; overscroll-behavior: none; }
+.scrim { position: fixed; top: 0; left: 0; right: 0; height: 100%; z-index: 40; background: var(--scrim); display: flex; align-items: flex-end; justify-content: center; animation: fade .09s ease-out; touch-action: none; overscroll-behavior: none; }
 @keyframes fade { from { opacity: 0; } }
-.sheet { width: 100%; max-width: 560px; max-height: 90%; overflow-y: auto; overscroll-behavior: contain; -webkit-overflow-scrolling: touch; touch-action: pan-y; background: var(--bg); border-radius: 22px 22px 0 0; padding: 6px 16px calc(var(--bot) + 16px); animation: up .18s cubic-bezier(.2,.8,.2,1); }
-@keyframes up { from { transform: translateY(32%); } }
+.sheet { width: 100%; max-width: 560px; max-height: 90%; overflow-y: auto; overscroll-behavior: contain; -webkit-overflow-scrolling: touch; touch-action: pan-y; background: var(--bg); border-radius: 22px 22px 0 0; padding: 6px 16px calc(var(--bot) + 16px); animation: up .11s cubic-bezier(.2,.9,.3,1); will-change: transform, opacity; }
+@keyframes up { from { opacity: 0; transform: translateY(16%); } }
 .grab { width: 38px; height: 5px; border-radius: 3px; background: var(--faint); opacity: .5; margin: 4px auto 10px; }
 .sheet h2 { font-size: 18px; font-weight: 700; margin: 4px 4px 12px; }
 .act { display: flex; align-items: center; gap: 12px; width: 100%; min-height: 52px; padding: 8px 16px; background: var(--card); text-align: left; font-size: 17px; position: relative; }
