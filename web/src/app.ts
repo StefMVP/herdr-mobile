@@ -35,6 +35,7 @@ const I = {
   unread: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="3.5" fill="currentColor" stroke="none"/></svg>',
   stop: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><rect x="9" y="9" width="6" height="6" rx="1" fill="currentColor" stroke="none"/></svg>',
   xcircle: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="m15 9-6 6M9 9l6 6"/></svg>',
+  photo: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="2.5"/><circle cx="8.5" cy="10" r="1.5"/><path d="m21 15-4.5-4.5a1.5 1.5 0 0 0-2.1 0L7 18"/></svg>',
 };
 /** Like the Herdr desktop sidebar: green with the number of agents at work, gray at 0. */
 const badge = (n: number) => `<span class="wk ${n ? "on" : ""}">${n}</span>`;
@@ -996,18 +997,20 @@ function compose(addr: string, deliver: (text: string) => Promise<void>, initial
     <textarea id="ta" placeholder="Message" enterkeyhint="send">${esc(draft)}</textarea>
     <div class="thumbs" id="th"></div>
     <div class="recover" id="recov" hidden></div>
-    <div class="micstage" id="ms">
-      <div class="micstatus"><span class="micdot"></span><span id="mstat">Listening…</span><span class="mictime" id="mtime">0:00</span></div>
-      <div class="lv big" id="mlv">${"<i></i>".repeat(9)}</div>
-      <div class="micacts">
-        <button class="btn stop" id="mstop">Stop &amp; Transcribe</button>
-        <button class="btn ghost cancel" id="mcancel">Cancel</button>
+    <div class="cfoot">
+      <div class="crow">
+        <label class="btn ghost cicon" aria-label="Add photo">${I.photo}<input id="file" type="file" accept="image/*" multiple hidden></label>
+        <button class="btn ghost cicon" id="ckbd" type="button" aria-label="Toggle keyboard" aria-pressed="false">${I.kbd}</button>
+        ${ME.features.dictate ? `<button class="micbar" id="cmic" type="button" aria-label="Dictate">${I.mic}<span>Dictate</span></button>` : ""}
+        <button class="btn csend" id="send" type="button">Send</button>
       </div>
-    </div>
-    <div class="crow">
-      <label class="btn ghost ctool">Photo<input id="file" type="file" accept="image/*" multiple hidden></label>
-      ${ME.features.dictate ? `<button class="micbar" id="cmic" aria-label="Dictate">${I.mic}<span>Dictate</span></button>` : ""}
-      <button class="btn csend" id="send">Send</button>
+      <div class="microw" id="ms">
+        <button class="btn ghost mcancel" id="mcancel" type="button">Cancel</button>
+        <button class="btn mstop" id="mstop" type="button" aria-label="Stop dictation">
+          <span class="mrec"><span class="micdot"></span><span class="mictime" id="mtime">0:00</span><span class="lv" id="mlv">${"<i></i>".repeat(7)}</span><span class="mstat">Stop</span></span>
+          <span class="mbusy">${I.spin}<span>Transcribing…</span></span>
+        </button>
+      </div>
     </div></div>`, () => {
     stopMic();
     for (const f of files) URL.revokeObjectURL(f.url);
@@ -1015,9 +1018,26 @@ function compose(addr: string, deliver: (text: string) => Promise<void>, initial
   }, "compose-sheet");
   const ta = $("#ta", el) as HTMLTextAreaElement;
   if (initial) localStorage.setItem(dk, draft);
-  // Focus synchronously inside the tap gesture so iOS opens the keyboard immediately.
-  ta.focus({ preventScroll: true });
-  ta.setSelectionRange(ta.value.length, ta.value.length);
+  // Keep the keyboard closed by default for dictation; close any active terminal keyboard.
+  if (document.activeElement instanceof HTMLElement && document.activeElement !== ta) {
+    document.activeElement.blur();
+  }
+  const ckbd = $("#ckbd", el) as HTMLButtonElement;
+  const syncKbd = (on: boolean) => {
+    ckbd.classList.toggle("on", on);
+    ckbd.setAttribute("aria-pressed", String(on));
+  };
+  ta.addEventListener("focus", () => syncKbd(true));
+  ta.addEventListener("blur", () => syncKbd(false));
+  ckbd.addEventListener("mousedown", (e) => e.preventDefault());
+  ckbd.onclick = () => {
+    if (document.activeElement === ta) {
+      ta.blur();
+    } else {
+      ta.focus({ preventScroll: true });
+      ta.setSelectionRange(ta.value.length, ta.value.length);
+    }
+  };
   const send = $("#send", el) as HTMLButtonElement;
   const cmic = $("#cmic", el);
   const thumbs = $("#th", el)!;
@@ -1031,11 +1051,9 @@ function compose(addr: string, deliver: (text: string) => Promise<void>, initial
 
   let ui: MicUI | null = null;
   const drawRecover = () => {
-    if (micState === "rec" || micState === "busy") {
-      recov.hidden = true;
-      recov.innerHTML = "";
-      return;
-    }
+    const activeMic = micState === "rec" || micState === "busy";
+    recov.classList.toggle("dim", activeMic);
+    if (activeMic) return;
     if (micState === "retry" && ui) {
       recov.hidden = false;
       recov.innerHTML = `<button class="rchip warn" type="button" data-recov="retry">${I.retry}<span>Retry audio</span></button><button class="rchip" type="button" data-recov="discard">Discard</button>`;
@@ -1104,7 +1122,6 @@ function compose(addr: string, deliver: (text: string) => Promise<void>, initial
       sheet: el,
       btn: cmic,
       barsHost: $("#mlv", el)!,
-      statusEl: $("#mstat", el)!,
       timeEl: $("#mtime", el)!,
       stopBtn: $("#mstop", el) as HTMLButtonElement,
       cancelBtn: $("#mcancel", el) as HTMLButtonElement,
@@ -1114,7 +1131,6 @@ function compose(addr: string, deliver: (text: string) => Promise<void>, initial
         drawRecover();
       },
     };
-    cmic.addEventListener("pointerdown", () => { if (!rec) void warmMic(); }, { passive: true });
     cmic.onclick = () => {
       if (Date.now() - lastTranscribeEnd < 400) return;
       ta.blur();
@@ -1185,7 +1201,6 @@ type MicUI = {
   sheet: HTMLElement;
   btn: HTMLElement;
   barsHost: HTMLElement;
-  statusEl: HTMLElement;
   timeEl: HTMLElement;
   stopBtn: HTMLButtonElement;
   cancelBtn: HTMLButtonElement;
@@ -1195,22 +1210,15 @@ let rec: { mr: MediaRecorder; stream: MediaStream; ui: MicUI; meter: () => void;
 let lastTranscribeEnd = 0;
 type MicState = "idle" | "rec" | "busy" | "retry";
 function micLook(ui: MicUI, state: MicState) {
-  const { sheet: sh, btn, statusEl, stopBtn, cancelBtn } = ui;
+  const { sheet: sh, btn, stopBtn, cancelBtn } = ui;
   sh.classList.toggle("listening", state === "rec" || state === "busy");
+  sh.classList.toggle("busy", state === "busy");
   btn.classList.toggle("busy", state === "busy");
-  btn.innerHTML = state === "busy" ? `${I.spin}<span>Transcribing…</span>` : `${I.mic}<span>Dictate</span>`;
+  btn.dataset.state = state === "rec" ? "recording" : state;
   btn.setAttribute("aria-label", { idle: "Dictate", rec: "Stop dictation", busy: "Transcribing", retry: "Dictate" }[state]);
-  if (state === "rec") {
-    statusEl.textContent = "Listening…";
-    stopBtn.disabled = false;
-    stopBtn.textContent = "Stop & Transcribe";
-    cancelBtn.hidden = false;
-  } else if (state === "busy") {
-    statusEl.textContent = "Transcribing…";
-    stopBtn.disabled = true;
-    stopBtn.innerHTML = `${I.spin} Transcribing…`;
-    cancelBtn.hidden = true;
-  }
+  stopBtn.disabled = state === "busy";
+  stopBtn.setAttribute("aria-label", state === "busy" ? "Transcribing" : "Stop dictation");
+  cancelBtn.hidden = state === "busy";
   ui.onState?.(state);
 }
 const audioDb = () => new Promise<IDBDatabase>((res, rej) => {
@@ -1287,22 +1295,9 @@ function meter(ctx: AudioContext, stream: MediaStream, host: HTMLElement) {
   tick();
   return () => { cancelAnimationFrame(raf); bars.forEach((b) => { b.style.transform = "scaleY(.15)"; }); ctx.close().catch(() => {}); };
 }
-// Warm the mic stream while Write is open so a tap starts recording at once (including on iOS Safari).
+// Keep the acquired mic stream warm within a compose session so follow-up dictations start at once.
 let warm: MediaStream | null = null;
 const live = (st: MediaStream | null) => !!st && st.getAudioTracks().some((t) => t.readyState === "live");
-async function warmMic() {
-  if (live(warm) || !navigator.mediaDevices?.getUserMedia) return;
-  let granted = localStorage.getItem("hm.micGranted") === "1";
-  if (!granted) {
-    const perm = await navigator.permissions?.query({ name: "microphone" as PermissionName }).catch(() => null);
-    granted = perm?.state === "granted";
-  }
-  if (!granted) return;
-  const st = await navigator.mediaDevices.getUserMedia({ audio: true }).catch(() => null);
-  if (!st) return;
-  if (!document.querySelector("#cmic")) { st.getTracks().forEach((t) => t.stop()); return; }
-  warm = st;
-}
 function coolMic() { warm?.getTracks().forEach((t) => t.stop()); warm = null; }
 function cancelMic(ui: MicUI) {
   if (micStarting) { micCancel = true; micLook(ui, "idle"); return; }
@@ -1317,6 +1312,7 @@ function cancelMic(ui: MicUI) {
   micLook(ui, "idle");
 }
 function stopMic() {
+  if (micStarting) micCancel = true;
   if (rec) {
     clearInterval(rec.tick);
     rec.mr.onstop = null;
@@ -1330,23 +1326,23 @@ function stopMic() {
 let micStarting = false, micCancel = false;
 async function mic(ui: MicUI, onText: (text: string) => void) {
   if (rec) { if (rec.mr.state === "recording") rec.mr.stop(); return; }
-  if (ui.btn.classList.contains("busy")) return;
-  if (micStarting) { micCancel = true; micLook(ui, "idle"); return; }
+  if (micStarting || ui.btn.classList.contains("busy")) return;
   if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined") return toast("This browser cannot record audio");
   const ctx = new AudioContext();
   ctx.resume().catch(() => {});
   let stream: MediaStream;
   micStarting = true; micCancel = false;
-  ui.timeEl.textContent = "0:00";
-  micLook(ui, "rec");
   if (live(warm)) stream = warm!;
   else {
-    try { stream = await navigator.mediaDevices.getUserMedia({ audio: true }); localStorage.setItem("hm.micGranted", "1"); }
+    try { stream = await navigator.mediaDevices.getUserMedia({ audio: true }); }
     catch { micStarting = false; ctx.close().catch(() => {}); micLook(ui, "idle"); return toast("Microphone access was refused"); }
     warm = stream;
   }
   micStarting = false;
   if (micCancel || !ui.btn.isConnected) { if (!ui.btn.isConnected) coolMic(); ctx.close().catch(() => {}); micLook(ui, "idle"); return; }
+  ctx.resume().catch(() => {});
+  ui.timeEl.textContent = "0:00";
+  micLook(ui, "rec");
   const mr = new MediaRecorder(stream, { audioBitsPerSecond: 24_000 });
   const chunks: Blob[] = [];
   const startedAt = Date.now();
