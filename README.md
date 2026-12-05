@@ -85,6 +85,27 @@ bun install && bun run build && bun scripts/demo.ts   # sample data on http://12
 
 Open it at phone size in your browser's device mode. `HM_DEMO_TICK=50` also sends the state every 50 ms, like busy agents.
 
+## Compared with other tools
+
+Other Herdr phone apps:
+
+| | Phones | Install | Network | Push alerts |
+|---|---|---|---|---|
+| **herdr-mobile** | Phone browser | Home-screen web app | Tailscale only | No |
+| [Herdr mobile](https://herdr.dev/mobile) | iPhone, iPad, Android | App Store, Google Play | SSH | No |
+| [Heeler](https://apps.apple.com/app/id6797263135) | iPhone, iPad | App Store | SSH | Yes |
+| [Herdr Mobile Relay](https://github.com/0cv/herdr-mobile-relay) | iPhone, Android | Home-screen web app | WebRTC gateway, Cloudflare or Tailscale | Yes |
+
+Not for Herdr:
+
+| | Works with | Install | Network |
+|---|---|---|---|
+| [Claude Code Remote Control](https://code.claude.com/docs/en/remote-control) | Claude Code, paid plan | Claude app or web | Anthropic API |
+| [Happy Coder](https://github.com/slopus/happy) | Claude Code, Codex and more | App Store, Google Play | Happy relay server |
+| [T3 Code](https://github.com/pingdotgg/t3code) | Claude Code, Codex, OpenCode and more | App Store, Google Play, web | LAN, Tailscale or T3 Connect |
+
+Use herdr-mobile when you use Herdr and want voice replies, reports and no app store. Use a store app when you need push alerts. Use a tool from the second table when you do not use Herdr.
+
 ## Configure
 
 Put the settings in `~/.config/herdr-mobile/env`. The server does not start without the first two.
@@ -113,11 +134,14 @@ Seen and pinned state use the `herdr.seen` and `herdr.pinned` labels, so the des
 
 </details>
 
-## Security
+<details>
+<summary><b>Security</b></summary>
 
 - The server listens on `127.0.0.1` only. `tailscale serve` is the only way in.
 - A request must have a `Tailscale-User-Login` in the allowed logins, and `tailscale whois` of the caller must give the same login and an allowed device.
 - Hidden files and folders are never served.
+
+</details>
 
 ## Develop
 
