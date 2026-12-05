@@ -102,11 +102,17 @@ for (const file of listTs("web/src")) {
   }
 }
 
-// 7. Mobile resume durability: WebSocket connect timeout, HTTP fallback, and touch-redraw failsafe.
+// 7. Mobile resume durability: WebSocket connect timeout, abortable HTTP fallback, focus/pageshow resume, watchdog recovery, and touch-redraw failsafe.
 {
   const mux = read("web/src/mux.ts");
-  if (!mux.includes("CONNECT_TIMEOUT_MS") || !mux.includes("pageshow")) {
-    fail("web/src/mux.ts", "mux must guard WebSocket.CONNECTING with a timeout and handle pageshow restore");
+  if (!mux.includes("CONNECT_TIMEOUT_MS") || !mux.includes("pageshow") || !mux.includes('"focus"')) {
+    fail("web/src/mux.ts", "mux must guard WebSocket.CONNECTING with a timeout and handle pageshow and focus resume");
+  }
+  if (!mux.includes("FETCH_TIMEOUT_MS") || !mux.includes("AbortController")) {
+    fail("web/src/mux.ts", "refreshState() must bound /api/state fetches with AbortController so a hung mobile fetch cannot lock out recovery");
+  }
+  if (mux.includes("!ws || ws.readyState !== WebSocket.OPEN) return;")) {
+    fail("web/src/mux.ts", "livenessTimer must recover disconnected/null/connecting sockets instead of returning early");
   }
   const app = read("web/src/app.ts");
   if (!app.includes("touchTimer") || !app.includes("pointercancel")) {
