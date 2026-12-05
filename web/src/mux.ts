@@ -52,21 +52,26 @@ type PendingAck = {
 };
 
 const PASTE_TIMEOUT_MS = 2500;
-const PONG_TIMEOUT_MS = 2500;
+const PONG_TIMEOUT_MS = 2000;
 const CONNECT_TIMEOUT_MS = 4500;
+const FETCH_TIMEOUT_MS = 4000;
 const FALLBACK_DELAY_MS = 450;
-const STALE_MS = 45_000;
+const LIVENESS_MS = 5_000;
+const STALE_MS = 30_000;
 
 let ws: WebSocket | null = null;
 let retry = 0;
 let retryTimer = 0;
 let connectTimer = 0;
+let connectStartedAt = 0;
 let fallbackTimer = 0;
 let pongTimer = 0;
 let livenessTimer = 0;
 let lastRx = 0;
 let lastStateAt = 0;
-let refreshing = false;
+let lastResumeAt = 0;
+let disconnected = true;
+let refreshCtrl: AbortController | null = null;
 let nextId = 1;
 let nextReq = 1;
 const channels = new Map<number, ChannelEntry>();
@@ -79,8 +84,12 @@ let handlers: {
 
 function sendJson(obj: unknown): boolean {
   if (ws?.readyState !== WebSocket.OPEN) return false;
-  ws.send(JSON.stringify(obj));
-  return true;
+  try {
+    ws.send(JSON.stringify(obj));
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function rejectPendingAcks(error: string) {
@@ -99,24 +108,46 @@ function clearFallbackTimer() {
   if (fallbackTimer) { clearTimeout(fallbackTimer); fallbackTimer = 0; }
 }
 
+function clearRetryTimer() {
+  if (retryTimer) { clearTimeout(retryTimer); retryTimer = 0; }
+}
+
+function scheduleRetry() {
+  clearRetryTimer();
+  const delay = Math.min(4000, 200 * 2 ** retry++);
+  retryTimer = window.setTimeout(() => {
+    retryTimer = 0;
+    connect();
+  }, delay);
+}
+
 /** Fast HTTP fallback when /ws/mux is slow to handshake or resume on mobile. */
-export async function refreshState(): Promise<boolean> {
-  if (refreshing || !handlers) return false;
-  refreshing = true;
+export async function refreshState(force = false): Promise<boolean> {
+  if (!handlers) return false;
+  if (refreshCtrl) {
+    if (!force) return false;
+    refreshCtrl.abort();
+    refreshCtrl = null;
+  }
+  const ctrl = new AbortController();
+  refreshCtrl = ctrl;
+  const abortTimer = window.setTimeout(() => ctrl.abort(), FETCH_TIMEOUT_MS);
   const before = lastStateAt;
   try {
-    const r = await fetch("/api/state", { cache: "no-store" });
+    const r = await fetch("/api/state", { cache: "no-store", signal: ctrl.signal });
     if (!r.ok) return false;
     const data = await r.json() as State;
-    if (data && Array.isArray(data.spaces) && lastStateAt === before) {
+    if (data && Array.isArray(data.spaces) && (lastStateAt === before || disconnected)) {
       lastStateAt = Date.now();
+      disconnected = !data.up;
       handlers.onState(data);
     }
     return true;
   } catch {
     return false;
   } finally {
-    refreshing = false;
+    clearTimeout(abortTimer);
+    if (refreshCtrl === ctrl) refreshCtrl = null;
   }
 }
 
@@ -125,17 +156,19 @@ function scheduleFallback() {
   const started = lastStateAt;
   fallbackTimer = window.setTimeout(() => {
     fallbackTimer = 0;
-    if (lastStateAt === started) void refreshState();
+    if (lastStateAt === started || disconnected) void refreshState();
   }, FALLBACK_DELAY_MS);
 }
 
 function forceReconnect() {
+  clearRetryTimer();
   clearConnectTimer();
   clearTimeout(pongTimer);
   pongTimer = 0;
   const sock = ws;
   if (sock) {
     ws = null;
+    disconnected = true;
     try { sock.close(); } catch {}
     rejectPendingAcks("Connection reset");
     handlers?.onDisconnect();
@@ -147,17 +180,23 @@ function forceReconnect() {
 
 export function reconnectMux() {
   forceReconnect();
-  void refreshState();
+  void refreshState(true);
 }
 
-function probeSocket() {
+function probeSocket(fromResume = false) {
   if (!ws || ws.readyState > WebSocket.OPEN) {
     retry = 0;
     connect();
-    scheduleFallback();
+    if (fromResume) void refreshState(true);
+    else scheduleFallback();
     return;
   }
   if (ws.readyState === WebSocket.CONNECTING) {
+    if (fromResume && Date.now() - connectStartedAt > 1500) {
+      forceReconnect();
+      void refreshState(true);
+      return;
+    }
     if (!connectTimer) {
       const sock = ws;
       connectTimer = window.setTimeout(() => {
@@ -165,16 +204,32 @@ function probeSocket() {
         if (ws === sock && sock.readyState === WebSocket.CONNECTING) forceReconnect();
       }, CONNECT_TIMEOUT_MS);
     }
-    scheduleFallback();
+    if (fromResume) void refreshState(true);
+    else scheduleFallback();
     return;
   }
+  if (fromResume && pongTimer) {
+    clearTimeout(pongTimer);
+    pongTimer = 0;
+  }
   if (pongTimer) return;
-  if (Date.now() - lastStateAt > 2000) scheduleFallback();
-  if (!sendJson({ t: "ping" })) return;
+  if (fromResume && (disconnected || Date.now() - lastStateAt > 2000)) void refreshState(true);
+  else if (disconnected || Date.now() - lastStateAt > 2000) scheduleFallback();
+  if (!sendJson({ t: "ping" })) {
+    forceReconnect();
+    return;
+  }
   pongTimer = window.setTimeout(() => {
     pongTimer = 0;
     forceReconnect();
   }, PONG_TIMEOUT_MS);
+}
+
+function onResume() {
+  const now = Date.now();
+  if (now - lastResumeAt < 250) return;
+  lastResumeAt = now;
+  probeSocket(true);
 }
 
 function sendAttach(entry: ChannelEntry) {
@@ -191,12 +246,19 @@ function sendAttach(entry: ChannelEntry) {
 }
 
 function connect() {
-  clearTimeout(retryTimer);
+  clearRetryTimer();
   if (ws && (ws.readyState === WebSocket.CONNECTING || ws.readyState === WebSocket.OPEN)) return;
   const proto = location.protocol === "https:" ? "wss" : "ws";
-  const sock = new WebSocket(`${proto}://${location.host}/ws/mux`);
+  let sock: WebSocket;
+  try {
+    sock = new WebSocket(`${proto}://${location.host}/ws/mux`);
+  } catch {
+    scheduleRetry();
+    return;
+  }
   sock.binaryType = "arraybuffer";
   ws = sock;
+  connectStartedAt = Date.now();
   clearConnectTimer();
   connectTimer = window.setTimeout(() => {
     connectTimer = 0;
@@ -227,9 +289,11 @@ function connect() {
     let m: any;
     try { m = JSON.parse(e.data); } catch { return; }
     if (m.t === "state" && m.data) {
+      const next = m.data as State;
       lastStateAt = Date.now();
+      disconnected = !next.up;
       clearFallbackTimer();
-      handlers?.onState(m.data as State);
+      handlers?.onState(next);
       return;
     }
     if (m.t === "me" && m.data) { handlers?.onMe(m.data as MeInfo); return; }
@@ -256,14 +320,14 @@ function connect() {
   sock.onclose = () => {
     if (ws !== sock) return;
     ws = null;
+    disconnected = true;
     clearConnectTimer();
     clearTimeout(pongTimer);
     pongTimer = 0;
     rejectPendingAcks("Connection closed");
     handlers?.onDisconnect();
     for (const entry of channels.values()) entry.cb.onReconnect();
-    const delay = Math.min(4000, 200 * 2 ** retry++);
-    retryTimer = window.setTimeout(connect, delay);
+    scheduleRetry();
   };
 }
 
@@ -272,17 +336,35 @@ export function startMux(h: NonNullable<typeof handlers>) {
   connect();
   scheduleFallback();
   document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState === "visible") probeSocket();
+    if (document.visibilityState === "visible") onResume();
   });
-  window.addEventListener("pageshow", (e) => {
-    if (e.persisted) probeSocket();
+  window.addEventListener("focus", () => {
+    if (document.visibilityState === "visible") onResume();
   });
-  window.addEventListener("online", () => probeSocket());
+  window.addEventListener("pageshow", () => {
+    if (document.visibilityState === "visible") onResume();
+  });
+  window.addEventListener("online", () => onResume());
   if (!livenessTimer) {
     livenessTimer = window.setInterval(() => {
-      if (document.visibilityState !== "visible" || !ws || ws.readyState !== WebSocket.OPEN) return;
+      if (document.visibilityState !== "visible") return;
+      if (!ws || ws.readyState > WebSocket.OPEN) {
+        if (!retryTimer) { retry = 0; connect(); }
+        if (disconnected) void refreshState();
+        return;
+      }
+      if (ws.readyState === WebSocket.CONNECTING) {
+        if (Date.now() - connectStartedAt > CONNECT_TIMEOUT_MS) forceReconnect();
+        if (disconnected) void refreshState();
+        return;
+      }
+      if (disconnected) {
+        probeSocket();
+        void refreshState();
+        return;
+      }
       if (lastRx && Date.now() - lastRx > STALE_MS) probeSocket();
-    }, 15_000);
+    }, LIVENESS_MS);
   }
 }
 
