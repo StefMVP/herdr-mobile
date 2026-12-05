@@ -72,7 +72,7 @@ for (const file of listTs("web/src")) {
 // 5. Service Worker + build contract: navigate stays network-first, immutable chunks stay cache-first and precached.
 {
   const sw = read("web/public/sw.js");
-  if (!/mode === ["']navigate["'][\s\S]{0,200}fetch\(e\.request\)/.test(sw)) {
+  if (!/mode === ["']navigate["']\)\s*\{\s*e\.respondWith\(fetch\(e\.request\)/.test(sw)) {
     fail("web/public/sw.js", "navigate requests must stay network-first so phones pick up new builds");
   }
   if (!/chunk-/.test(sw)) {
