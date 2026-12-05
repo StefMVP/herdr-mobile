@@ -114,13 +114,19 @@ for (const file of listTs("web/src")) {
   }
 }
 
-// 8. Smooth compose open: do not resize xterm behind an open sheet, and defer warmMic() past the open animation.
+// 8. Smooth compose open: do not resize xterm behind an open sheet, do not pre-warm mic on pointerdown, and do not auto-focus the textarea.
 {
   const app = read("web/src/app.ts");
   const composeIdx = app.indexOf("function compose(");
   const composeBody = composeIdx >= 0 ? extractBlock(app, composeIdx) : "";
-  if (/\n\s*if\s*\(ME\.features\.dictate\)\s*warmMic\(\);/.test(composeBody)) {
-    fail("web/src/app.ts", "defer warmMic() in compose() so iOS audio session setup does not hitch the sheet open");
+  if (/\bwarmMic\s*\(/.test(composeBody)) {
+    fail("web/src/app.ts", "do not call warmMic() in compose() (causes iOS open hitch and swallows click after permission prompt)");
+  }
+  if (/cmic\.addEventListener\(\s*["']pointerdown["']/.test(composeBody)) {
+    fail("web/src/app.ts", "do not request mic on pointerdown (permission prompt swallows click and forces a second tap)");
+  }
+  if (/\n  ta\.focus\(/.test(composeBody)) {
+    fail("web/src/app.ts", "do not auto-focus textarea on compose open; let the keyboard button or tap open it");
   }
   const term = read("web/src/term.ts");
   const vvIdx = term.indexOf("const onVV =");
