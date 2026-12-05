@@ -13,23 +13,31 @@ const t = (a: string, o: Record<string, unknown>) => ({
   active: Number(o.st === "working"), space: null, tab: null, role: null, parent: null, lead: false, branch: null, cols: 60, rows: 30, created: now - 90 * min, changed: now - 5 * min, ...o,
 });
 const terminals = [
-  t("t1", { space: "s1", lead: true, st: "working", msg: "Adding the checkout page tests", cwd: "/home/user/code/shop", branch: "main", changed: now - 20_000 }),
-  t("t2", { space: "s1", st: "working", app: "codex", cwd: "/home/user/code/shop/.worktrees/cart-totals", branch: "feat/cart-totals", changed: now - 2 * min }),
-  t("t3", { space: "s1", st: "idle", turn: 6, seen: 5, app: "opencode", cwd: "/home/user/code/shop/.worktrees/fix-coupon", branch: "fix/coupon-rounding", changed: now - 7 * min }),
-  t("t4", { space: "s2", lead: true, st: "blocked", msg: "Approve the database migration?", cwd: "/home/user/code/api", branch: "feat/invoices", changed: now - 1 * min }),
-  t("t5", { space: "s3", lead: true, st: "idle", turn: 9, seen: 8, msg: "Docs site deployed to staging", cwd: "/home/user/code/docs", branch: "main", changed: now - 12 * min }),
-  t("t7", { space: "s5", lead: true, st: "idle", turn: 2, seen: 1, app: "codex", msg: "Nightly checks done", cwd: "/home/user/code/ops", changed: now - 40 * min }),
+  t("t1", { space: "s1", lead: true, st: "working", msg: "Adding checkout tests", cwd: "/home/user/code/storefront", branch: "main", changed: now - 20_000 }),
+  t("t2", { space: "s1", st: "working", app: "codex", cwd: "/home/user/code/storefront/.worktrees/cart-totals", branch: "feat/cart-totals", changed: now - 2 * min }),
+  t("t3", { space: "s1", st: "idle", turn: 6, seen: 6, app: "opencode", cwd: "/home/user/code/storefront/.worktrees/fix-coupon", branch: "fix/coupon-rounding", changed: now - 7 * min }),
+  t("t8", { space: "s1", st: "working", cwd: "/home/user/code/storefront/.worktrees/image-cdn", branch: "perf/image-cdn", changed: now - 1 * min }),
+  t("t4", { space: "s2", lead: true, st: "working", msg: "Invoice PDFs", cwd: "/home/user/code/billing-api", branch: "feat/invoice-pdf", changed: now - 1 * min }),
+  t("t9", { space: "s2", st: "working", app: "codex", cwd: "/home/user/code/billing-api/.worktrees/webhooks", branch: "fix/webhook-retry", changed: now - 3 * min }),
+  t("t10", { space: "s6", lead: true, st: "working", msg: "Offline mode", cwd: "/home/user/code/ios-app", branch: "feat/offline", changed: now - 4 * min }),
+  t("t11", { space: "s7", lead: true, st: "working", msg: "Pricing page", cwd: "/home/user/code/marketing-site", branch: "feat/pricing", changed: now - 2 * min }),
+  t("t12", { space: "s8", lead: true, st: "idle", turn: 5, seen: 5, app: "codex", msg: "Backfill finished", cwd: "/home/user/code/data-pipeline", branch: "main", changed: now - 95 * min }),
+  t("t5", { space: "s3", lead: true, st: "idle", turn: 9, seen: 8, msg: "Docs site deployed to staging", cwd: "/home/user/code/docs-site", branch: "main", changed: now - 12 * min }),
+  t("t7", { space: "s5", lead: true, st: "idle", turn: 2, seen: 1, app: "codex", msg: "Nightly checks done", cwd: "/home/user/code/infra", changed: now - 40 * min }),
   t("t6", { space: "s4", lead: true, st: "idle", turn: 3, seen: 3, app: "codex", msg: "Benchmarks finished", cwd: "/home/user/code/bench", branch: "main", changed: now - 3 * 3600_000 }),
 ];
 const tab = (id: string, name: string, ...ts: string[]) => ({ id, name, root: { d: "row", c: ts.map((x) => ({ t: x })) } });
 const state = {
-  up: true, core: "devbox", at: now, terminals, active: { s1: 2, s2: 0, s3: 0, s4: 0, s5: 0 },
+  up: true, core: "devbox", at: now, terminals, active: { s1: 3, s2: 2, s3: 0, s4: 0, s5: 0, s6: 1, s7: 1, s8: 0 },
   spaces: [
-    { id: "s1", name: "shop", folder: "/home/user/code/shop", tabs: [tab("a", "Checkout tests", "t1"), tab("b", "cart-totals", "t2"), tab("c", "fix-coupon", "t3")] },
-    { id: "s2", name: "api", folder: "/home/user/code/api", tabs: [tab("d", "Invoices", "t4")] },
-    { id: "s3", name: "docs", folder: "/home/user/code/docs", tabs: [tab("e", "Release notes", "t5")] },
+    { id: "s1", name: "storefront", folder: "/home/user/code/storefront", tabs: [tab("a", "Checkout tests", "t1"), tab("b", "cart-totals", "t2"), tab("c", "fix-coupon", "t3"), tab("h", "image-cdn", "t8")] },
+    { id: "s2", name: "billing-api", folder: "/home/user/code/billing-api", tabs: [tab("d", "Invoice PDFs", "t4"), tab("i", "webhooks", "t9")] },
+    { id: "s6", name: "ios-app", folder: "/home/user/code/ios-app", tabs: [tab("j", "Offline mode", "t10")] },
+    { id: "s7", name: "marketing-site", folder: "/home/user/code/marketing-site", tabs: [tab("k", "Pricing page", "t11")] },
+    { id: "s8", name: "data-pipeline", folder: "/home/user/code/data-pipeline", tabs: [tab("l", "Backfill", "t12")] },
+    { id: "s3", name: "docs-site", folder: "/home/user/code/docs-site", tabs: [tab("e", "Release notes", "t5")] },
     { id: "s4", name: "bench", folder: "/home/user/code/bench", tabs: [tab("f", "1", "t6")] },
-    { id: "s5", name: "nightly", folder: "/home/user/code/ops", tabs: [tab("g", "Lead", "t7")] },
+    { id: "s5", name: "nightly", folder: "/home/user/code/infra", tabs: [tab("g", "Lead", "t7")] },
   ],
   bots: [
     { name: "nightly", space: "s5", unread: true, summary: "All checks pass. The API error rate is back under 0.1%.", at: now - 40 * min, outcome: "notify" },
@@ -40,29 +48,63 @@ const peek: Record<string, string> = {
   t1: "The cart and payment steps pass. I am adding tests for the address form next.",
   t2: "Totals now include tax per line. Running the price tests again.",
   t3: "Coupons now round to the cent. PR #42 is open.",
+  t8: "Product images now load from the CDN. Measuring page weight.",
+  t4: "The invoice PDF renders. Adding the line-item table.",
+  t9: "Webhook retries back off up to 1 hour. 31 tests pass.",
+  t10: "Cached orders show with no network. Testing sync on reconnect.",
 };
 const group = (k: string, n: string, r: string, title: string, m: number, d = 1, i = 0) =>
   ({ k: `0:${k}`, n, r, m: now - m, main: { p: `${k}/index.html`, k: "html", t: title }, d, i });
 const reports = {
   scannedAt: now,
-  roots: [{ id: "0", label: "shop", path: "/home/user/code/shop/reports" }],
+  roots: [{ id: "0", label: "storefront", path: "/home/user/code/storefront/reports" }],
   groups: [
-    group("perf", "perf", "shop", "Checkout speed: before and after", 25 * min, 3, 12),
-    group("a11y", "a11y", "shop", "Accessibility review of the cart", 2 * 3600_000),
-    group("deps", "deps", "api", "Dependency update plan", 5 * 3600_000, 2),
-    group("errors", "errors", "api", "Error budget for November", 26 * 3600_000),
-    group("release", "release", "docs", "Release 2.4 notes", 3 * 86400_000, 1, 4),
+    group("perf", "perf", "storefront", "Checkout speed: before and after", 25 * min, 3, 12),
+    group("a11y", "a11y", "storefront", "Accessibility review of the cart", 2 * 3600_000),
+    group("invoices", "invoices", "billing-api", "Invoice PDF samples", 3 * 3600_000, 2, 6),
+    group("deps", "deps", "billing-api", "Dependency update plan", 5 * 3600_000, 2),
+    group("offline", "offline", "ios-app", "Offline sync test matrix", 9 * 3600_000),
+    group("errors", "errors", "billing-api", "Error budget for November", 26 * 3600_000),
+    group("release", "release", "docs-site", "Release 2.4 notes", 3 * 86400_000, 1, 4),
   ],
 };
+const C = (s: string) => `\x1b[36m●\x1b[0m ${s}`, DIM = (s: string) => `\x1b[2m${s}\x1b[0m`, ADD = (s: string) => `\x1b[32m${s}\x1b[0m`;
 const TRANSCRIPT = [
   "\x1b[1m> Add tests for the checkout page\x1b[0m", "",
-  "\x1b[36m●\x1b[0m I read the checkout flow: cart, address, payment, confirm.", "",
-  "\x1b[36m●\x1b[0m Bash(bun test checkout)",
-  "  \x1b[2m⎿  12 pass, 0 fail\x1b[0m", "",
-  "\x1b[36m●\x1b[0m The cart and payment steps pass. I am adding tests",
-  "  for the address form next.", "",
+  C("I read the checkout flow: cart,"), "  address, payment, confirm.", "",
+  C("Update(test/checkout.test.ts)"),
+  DIM("  ⎿  Added 24 lines"),
+  ADD("     + test(\"keeps the cart\", async () => {"),
+  ADD("     +   await pay(card(\"4242\"));"),
+  ADD("     +   expect(cart.items).toHaveLength(3);"),
+  ADD("     + });"), "",
+  C("Bash(bun test checkout)"),
+  DIM("  ⎿  12 pass, 0 fail (1.4s)"), "",
+  C("The cart and payment steps pass."),
+  "  Adding tests for the address form.", "",
   "\x1b[35m✻\x1b[0m Writing tests… \x1b[2m(42s)\x1b[0m", "",
 ].join("\r\n");
+const DICTATED = "Good. Also cover a declined card, then open a PR.";
+const REPLY = [
+  C("Adding a declined-card test."), "",
+  C("Bash(bun test checkout)"),
+  DIM("  ⎿  14 pass, 0 fail (1.6s)"), "",
+  C("All checkout tests pass. PR #57 is open."), "",
+];
+const REPORT = `<!doctype html><meta name="viewport" content="width=device-width"><style>
+body{font:15px/1.5 -apple-system,system-ui,sans-serif;margin:0;padding:20px;color:#1c1c1e;background:#fff}h1{font-size:22px;margin:0 0 4px}p{color:#6e6e73;margin:0 0 18px}
+.k{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:22px}.k div{background:#f2f2f7;border-radius:12px;padding:12px}.k b{display:block;font-size:24px}.k small{color:#6e6e73}
+.r{display:grid;grid-template-columns:72px 1fr 52px;align-items:center;gap:8px;margin:10px 0;font-size:13px}.r i{display:block;height:10px;border-radius:5px}
+.a{background:#d1d1d6}.b{background:#30a46c}h2{font-size:15px;margin:20px 0 6px}li{margin:4px 0}</style>
+<h1>Checkout speed</h1><p>Before and after the image CDN change, 50 runs each.</p>
+<div class="k"><div><b>-38%</b><small>Time to interactive</small></div><div><b>-412 KB</b><small>Page weight</small></div></div>
+<div class="r"><span>Cart</span><i class="a" style="width:90%"></i><span>2.1 s</span></div>
+<div class="r"><span></span><i class="b" style="width:55%"></i><span>1.3 s</span></div>
+<div class="r"><span>Address</span><i class="a" style="width:70%"></i><span>1.6 s</span></div>
+<div class="r"><span></span><i class="b" style="width:46%"></i><span>1.1 s</span></div>
+<div class="r"><span>Payment</span><i class="a" style="width:80%"></i><span>1.9 s</span></div>
+<div class="r"><span></span><i class="b" style="width:50%"></i><span>1.2 s</span></div>
+<h2>Changes</h2><ul><li>Product images load from the CDN at the size shown.</li><li>The payment form loads after the cart paints.</li></ul>`;
 
 const json = (v: unknown) => new Response(JSON.stringify(v), { headers: { "content-type": "application/json" } });
 const demoMe = { login: "demo@example.com", device: "phone", core: "devbox", up: true, home: null, links: [], features: { app: true, dictate: true, botRead: true } };
@@ -79,14 +121,14 @@ Bun.serve<{ timer?: Timer }>({
     if (p === "/api/me") return json(demoMe);
     if (p === "/api/reports") return json(reports);
     if (p === "/api/folders") return json({
-      recent: [{ path: "/home/user/code/shop", name: "shop" }, { path: "/home/user/Work/localexile", name: "localexile" }],
-      projects: [{ path: "/home/user/code/api", name: "api" }, { path: "/home/user/Work/localexile", name: "localexile" }],
+      recent: [{ path: "/home/user/code/storefront", name: "storefront" }, { path: "/home/user/code/ios-app", name: "ios-app" }],
+      projects: [{ path: "/home/user/code/billing-api", name: "billing-api" }, { path: "/home/user/code/docs-site", name: "docs-site" }],
     });
     if (p === "/api/read") return json({ text: TRANSCRIPT.replace(/\x1b\[[0-9;]*m/g, "") });
     if (p === "/api/put") return json({ path: "/tmp/demo-photo.jpg" });
-    if (p === "/api/dictate") return json({ text: "Ship the mobile speed update and run checks." });
+    if (p === "/api/dictate") return (await req.arrayBuffer(), await Bun.sleep(600), json({ text: DICTATED }));
     if (req.method === "POST") return json({ ok: true });
-    if (p.startsWith("/f/")) return new Response("<h1>Sample report</h1>", { headers: { "content-type": "text/html" } });
+    if (p.startsWith("/f/")) return new Response(REPORT, { headers: { "content-type": "text/html" } });
     const file = Bun.file(join(DIST, p === "/" ? "index.html" : p.slice(1)));
     return (await file.exists()) && !p.includes("..") ? new Response(file) : new Response(Bun.file(join(DIST, "index.html")));
   },
@@ -113,6 +155,8 @@ Bun.serve<{ timer?: Timer }>({
         const clean = String(m.data ?? "").replace(/\x1b\[20[01]~/g, "");
         ws.sendBinary(encodeMuxFrame(m.id, new TextEncoder().encode(`\r\n\x1b[1m> ${clean}\x1b[0m\r\n`)));
         ws.sendText(JSON.stringify({ t: "ack", req: m.req, ok: true }));
+        const out = (x: string) => { try { ws.sendBinary(encodeMuxFrame(m.id, new TextEncoder().encode(x))); } catch {} };
+        REPLY.forEach((line, i) => setTimeout(() => out(`\r\n${line}`), 700 + i * 260));
       }
     },
     close(ws) { clearInterval(ws.data.timer); },
