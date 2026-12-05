@@ -1,5 +1,5 @@
 // Structural performance and mobile-responsiveness checks run by `bun run check`.
-import { readdirSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 
 const root = join(import.meta.dir, "..");
@@ -142,8 +142,20 @@ for (const file of listTs("web/src")) {
   }
 }
 
+// README media: every local image exists and stays small enough to load fast on a phone.
+{
+  const MAX = 1_000_000;
+  const refs = [...read("README.md").matchAll(/(?:src|srcset)="([^"]+)"/g)].map((m) => m[1]).filter((u) => !/^https?:/.test(u));
+  if (!refs.length) fail("README.md", "no local images found; the media check is not running");
+  for (const ref of new Set(refs)) {
+    const f = join(root, ref);
+    if (!existsSync(f)) fail("README.md", `missing image ${ref}`);
+    else if (statSync(f).size > MAX) fail(ref, `is ${statSync(f).size} bytes; keep README media under ${MAX}`);
+  }
+}
+
 if (errors.length) {
   console.error("Structural lint failed:\n" + errors.map((e) => `  - ${e}`).join("\n"));
   process.exit(1);
 }
-console.log("lint ok (8 structural checks passed)");
+console.log("lint ok (9 structural checks passed)");
