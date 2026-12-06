@@ -8,7 +8,7 @@ import type { AgentReport, Observation, ThreadPhase } from "../shared/activity.j
 export type SlimTerminal = {
   a: string; name: string | null; title: string; cwd: string; live: boolean;
   st: string | null; msg: string | null; peek?: string; app: string | null; turn: number; seen: number | null; pin: boolean;
-  space: string | null; tab: string | null; role: string | null; parent: string | null; lead: boolean; branch: string | null;
+  space: string | null; taskSpace: string | null; tab: string | null; role: string | null; parent: string | null; lead: boolean; branch: string | null;
   cols: number; rows: number; created: number; changed: number;
   /** Words of its in-process forks and background agents (core `records`), as the desktop tree reads sub-agents. */
   subs: string[]; active: number; phase: ThreadPhase;
@@ -35,7 +35,9 @@ export function slimTerminal(t: Terminal, screen: Observation | null = null, con
     msg: t.status?.msg ?? null, ...(peek ? { peek } : {}),
     app: screen?.app ?? interactiveApp(t.foreground?.name) ?? t.status?.app ?? t.foreground?.name ?? null,
     turn: t.turn ?? 0, seen, pin: !!l["herdr.pinned"],
-    space: l["herdr.space"] || null, tab: l["herdr.tab"] || null, role: l["herdr.role"] ?? null, parent: t.parent ?? null,
+    space: l["herdr.space"] || null,
+    taskSpace: l["herdr.task.space"] || l["herdr.lead.space"] || null,
+    tab: l["herdr.tab"] || null, role: l["herdr.role"] ?? null, parent: t.parent ?? null,
     lead: l["herdr.role"] === "coordinator" || l["herdr.role"] === "lead" || !!l["herdr.lead.space"], branch: branchOf(t.cwd ?? ""),
     cols: t.cols ?? 80, rows: t.rows ?? 24, created: t.created_ms ?? 0, changed: t.status_ms ?? t.created_ms ?? 0,
     subs: thread.phase === "unavailable" ? [] : subsOf(t, screen?.forks ?? 0),

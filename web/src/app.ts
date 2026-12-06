@@ -1,6 +1,6 @@
 import "@xterm/xterm/css/xterm.css";
 import "./styles.css";
-import { type State, type T, type Space, type Node, type Kind, AGENTS, inbox, kindOf, disconnectedState, counts, activeInSpace, spaceTerminals, ago, placeOf, homeLink, findTerm as findTermIn, linkPattern, rowTitle, terminalsIn, leadOf, type Bot, userSpaces, userTerminals, matchFolders, type FolderList } from "./model.ts";
+import { type State, type T, type Space, type Node, type Kind, AGENTS, inbox, kindOf, disconnectedState, counts, activeInSpace, spaceTerminals, isUnattachedChild, ago, placeOf, homeLink, findTerm as findTermIn, linkPattern, rowTitle, terminalsIn, leadOf, type Bot, userSpaces, userTerminals, matchFolders, type FolderList } from "./model.ts";
 import { startMux, reconnectMux, type MeInfo } from "./mux.ts";
 
 // ---------- helpers ----------
@@ -333,7 +333,8 @@ function newSpaceSheet() {
     if (!f) return;
     close();
     const name = f === "~" ? "home folder" : f.split("/").pop()!;
-    const s2 = sheet(`<h2>Start in ${esc(name)}</h2><div class="group">${AGENTS.map((a) => `<button class="act" data-agent="${a.cmd || "shell"}"><span class="grow">${a.label}<small>${esc(a.cmd || "login shell")} · ${esc(home(f))}</small></span></button>`).join("")}</div>`);
+    const agentChoices = ME.agents?.length ? ME.agents : AGENTS;
+    const s2 = sheet(`<h2>Start in ${esc(name)}</h2><div class="group">${agentChoices.map((a) => `<button class="act" data-agent="${a.cmd || "shell"}"><span class="grow">${a.label}<small>${esc(a.cmd || "login shell")} · ${esc(home(f))}</small></span></button>`).join("")}</div>`);
     s2.el.addEventListener("click", async (ev) => {
       const agent = ((ev.target as HTMLElement).closest("[data-agent]") as HTMLElement | null)?.dataset.agent;
       if (!agent) return;
@@ -347,7 +348,8 @@ function newSpaceSheet() {
 function newSheet(spaceId: string) {
   const sp = S.spaces.find((s) => s.id === spaceId);
   if (!sp) return;
-  const { el, close } = sheet(`<h2>New in ${esc(sp.name)}</h2><div class="group">${AGENTS.map((a) => `<button class="act" data-cmd="${esc(a.cmd)}"><span class="grow">${a.label}<small>${esc(a.cmd || "login shell")} · ${esc(home(sp.folder))}</small></span></button>`).join("")}</div>`);
+  const agentChoices = ME.agents?.length ? ME.agents : AGENTS;
+  const { el, close } = sheet(`<h2>New in ${esc(sp.name)}</h2><div class="group">${agentChoices.map((a) => `<button class="act" data-cmd="${esc(a.cmd)}"><span class="grow">${a.label}<small>${esc(a.cmd || "login shell")} · ${esc(home(sp.folder))}</small></span></button>`).join("")}</div>`);
   el.addEventListener("click", async (e) => {
     const b = (e.target as HTMLElement).closest("[data-cmd]") as HTMLElement | null;
     if (!b) return;
@@ -488,8 +490,10 @@ function actions(addr: string) {
   const canManageSpace = !!sp && ME.features.app;
   const multiTermSpace = !!sp && spaceTerminals(S, sp).length > 1;
   const showGoSpace = !!sp && route().name !== "space";
+  const unattached = !!sp && isUnattachedChild(S, t);
   const { el, close } = sheet(`<h2>${esc(project)} <span style="color:var(--mut);font-weight:500">${esc(task)}</span></h2><div class="group">
     <button class="act" data-x="pin">${t.pin ? "Unpin" : "Pin"}</button>
+    ${unattached ? `<button class="act" data-x="attach">Attach as tab in ${esc(sp!.name)}</button>` : ""}
     ${canManageSpace ? `<button class="act" data-x="rename">Rename space</button>` : ""}
     ${showGoSpace ? `<button class="act" data-x="space">Go to ${esc(sp!.name)}</button>` : ""}</div>
     <div class="group" style="margin-top:12px"><button class="act red" data-x="interrupt">Interrupt</button>${!canManageSpace || multiTermSpace ? `<button class="act red" data-x="close">Close terminal</button>` : ""}${canManageSpace ? `<button class="act red" data-x="closespace">Close space</button>` : ""}</div>`);
@@ -506,6 +510,7 @@ function actions(addr: string) {
           throw err;
         });
       }
+      if (x === "attach" && sp) { await post("attach", { terminal: t.a, space: sp.id, name: t.name || task }); toast(`Attached to ${sp.name}`); }
       if (x === "rename" && sp) renameSpaceFlow(sp.id);
       if (x === "interrupt") { await post("interrupt", { terminal: t.a }); toast("Interrupted"); }
       if (x === "space" && sp) go(`/spaces/${sp.id}`);
@@ -712,9 +717,10 @@ function spaceRowHtml(t: T, lead: boolean) {
   const recent = (t.peek || plain(t.msg)).replace(/\s+/g, " ").trim();
   const wt = t.cwd.split("/.worktrees/")[1]?.split("/")[0];
   const branch = t.branch ?? wt ?? "";
+  const hidden = isUnattachedChild(S, t);
   const mark = kind === "needs" ? `<span class="pill">Needs you</span>` : kind === "done" ? `<span class="blue"></span>` : kind === "working" ? I.spin : "";
   return `<div class="sw" data-a="${esc(t.a)}"><div class="swbg"></div><div class="row srow ${kind === "idle" && !lead ? "read" : ""}">
-    <div class="rb"><div class="l1"><b>${esc(task || project)}</b>${lead ? '<i class="tag">Lead</i>' : ""}</div>
+    <div class="rb"><div class="l1"><b>${esc(task || project)}</b>${lead ? '<i class="tag">Lead</i>' : ""}${hidden ? '<i class="tag">Child</i>' : ""}</div>
     ${recent && recent !== task ? `<div class="recent">${esc(recent)}</div>` : ""}
     <div class="l2">${branch ? `${I.branch}${esc(branch)} · ` : ""}${esc(t.app ?? "shell")}</div></div>
     <div class="end">${mark}<span>${kind === "working" ? "" : ago(t.changed)}</span></div></div></div>`;

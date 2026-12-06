@@ -7,8 +7,9 @@ import { encodeMuxFrame, decodeMuxFrame, formatPastePayload } from "../shared/mu
 import { lastSaid } from "../server/peek.ts";
 import { slimTerminal, subsOf } from "../server/state.ts";
 import { observeScreen, screenForks } from "../shared/activity.js";
-import { AGENTS as SERVER_AGENTS, renameSpace } from "../server/app.ts";
-import { AGENTS, kindOf, inbox, leadOf, userSpaces, userTerminals, homeLink, linkPattern, findTerm, type State, type T } from "../web/src/model.ts";
+import { AGENTS as SERVER_AGENTS, discoverAgents, renameSpace } from "../server/app.ts";
+import { AGENTS, kindOf, inbox, leadOf, spaceTerminals, isUnattachedChild, placeOf, userSpaces, userTerminals, homeLink, linkPattern, findTerm, type State, type T } from "../web/src/model.ts";
+import { countBySpace } from "../shared/activity.js";
 import { mkdtempSync, mkdirSync, writeFileSync, symlinkSync, rmSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -264,6 +265,49 @@ test("agent pickers put Antigravity first and match the server agent table", () 
 
 test("renameSpace rejects an empty space id", async () => {
   await expect(renameSpace("   ", "new-name")).rejects.toThrow("missing space id");
+});
+
+test("spaceTerminals includes unattached child descendants and taskSpace terminals matching countBySpace", () => {
+  const sp = { id: "sp-fleet", name: "fleet", folder: "/work/fleet", tabs: [{ id: "tb1", name: "1", root: { d: "row" as const, c: [{ t: "t62p" }] } }] };
+  const s: State = {
+    up: true, core: "lab", at: 0, spaces: [sp],
+    terminals: [
+      t({ a: "t62p", space: "sp-fleet", st: "done", active: 0 }),
+      // Five unattached children (no herdr.space, parent=t62p) — the exact bug scenario!
+      t({ a: "t634", parent: "lab/t62p", st: "working", active: 1 }),
+      t({ a: "t635", parent: "t62p", st: "working", active: 1 }),
+      t({ a: "t636", parent: "t635", st: "working", active: 1 }), // 2-hop grandchild
+      t({ a: "t637", taskSpace: "sp-fleet", st: "working", active: 1 }), // herdr-task worker
+      t({ a: "t999", parent: "t999", st: "working", active: 1 }), // self-cycle outside space
+    ],
+  };
+  const listed = spaceTerminals(s, sp).map((x) => x.a).sort();
+  expect(listed).toEqual(["t62p", "t634", "t635", "t636", "t637"]);
+  expect(isUnattachedChild(s, s.terminals[0])).toBe(false);
+  expect(isUnattachedChild(s, s.terminals[1])).toBe(true);
+  expect(placeOf(s, s.terminals[1]).space?.id).toBe("sp-fleet");
+
+  // Parity with countBySpace: sum of active units in spaceTerminals equals countBySpace(sp).
+  const counts = countBySpace(
+    [{ id: sp.id }],
+    s.terminals.map((x) => ({
+      address: x.a,
+      paneSpace: x.a === "t62p" ? sp.id : null,
+      labelSpace: x.space ?? x.taskSpace ?? null,
+      parent: x.parent ? x.parent.split("/").pop()! : null,
+      units: x.active ?? 0,
+    })),
+  );
+  const spaceActiveSum = spaceTerminals(s, sp).reduce((acc, x) => acc + (x.active ?? 0), 0);
+  expect(spaceActiveSum).toBe(counts.get(sp.id)!);
+});
+
+test("discoverAgents finds installed CLIs and custom HM_AGENTS without hardcoding", () => {
+  const found = discoverAgents(
+    { HM_AGENTS: "Goose:goose,Aider:aider" },
+    (cmd) => (cmd === "agy" || cmd === "codex" ? `/usr/bin/${cmd}` : null),
+  );
+  expect(found.map((a) => a.cmd)).toEqual(["goose", "aider", "agy", "codex", ""]);
 });
 
 test("ReportIndex incremental cache detects added files and deleted folders", async () => {

@@ -8,7 +8,7 @@ import { SCREEN_INTERVAL } from "../shared/activity.js";
 import { encodeMuxFrame, decodeMuxFrame } from "../shared/mux.ts";
 import { refreshBots } from "./bots.ts";
 import { lastSaid } from "./peek.ts";
-import { closeTerminal, closeSpace, renameSpace, newSpace, folders, dictate, dictationRequest } from "./app.ts";
+import { closeTerminal, closeSpace, renameSpace, newSpace, folders, dictate, dictationRequest, discoverAgents, appDo } from "./app.ts";
 import { join, extname, basename } from "node:path";
 import { stat } from "node:fs/promises";
 import { homedir } from "node:os";
@@ -211,7 +211,7 @@ function getReportsPayload() {
 type MuxWsData = { login: string; device: string; channels: Map<number, number> };
 
 function mePayload(login: string, device: string) {
-  return { login, device, core: core.hello?.core?.name ?? null, up: core.up, home: HOME_FILES ? HOME.path : null, links: LINK_PREFIXES, features: FEATURES };
+  return { login, device, core: core.hello?.core?.name ?? null, up: core.up, home: HOME_FILES ? HOME.path : null, links: LINK_PREFIXES, features: FEATURES, agents: discoverAgents() };
 }
 
 const hexColor = (v: unknown, d: string) => (typeof v === "string" && /^#[0-9a-f]{6}$/i.test(v) ? v : d);
@@ -416,6 +416,28 @@ async function handleAction(action: string, b: any, req: Request): Promise<Respo
       }
       case "space/new": if (!FEATURES.app) return json(req, { error: "needs the Herdr app (herdr-app)" }, 501);
         return json(req, await newSpace(b));
+      case "attach": {
+        const space = (core.doc?.spaces ?? []).find((s: any) => s.id === b.space);
+        if (!space) return json(req, { error: "unknown space" }, 400);
+        await core.call("terminal.label", { terminal: t, labels: { "herdr.space": space.id } });
+        const name = String(b.name ?? "").trim().slice(0, 48);
+        if (FEATURES.app && name) {
+          // Best-effort rename once Herdr mounts the tab for the newly labeled terminal.
+          void (async () => {
+            for (let i = 0; i < 15; i++) {
+              const found = (core.doc?.spaces ?? [])
+                .find((s: any) => s.id === space.id)?.tabs
+                ?.find((tb: any) => JSON.stringify(tb.root ?? {}).includes(`"${t}"`));
+              if (found?.id) {
+                await appDo("tab.rename", { id: found.id, name }).catch(() => {});
+                break;
+              }
+              await new Promise((r) => setTimeout(r, 150));
+            }
+          })();
+        }
+        return json(req, { ok: true, terminal: t, space: space.id });
+      }
       case "run": {
         const space = (core.doc?.spaces ?? []).find((s: any) => s.id === b.space);
         if (!space) return json(req, { error: "unknown space" }, 400);

@@ -3,7 +3,7 @@ import { threadKind, type ThreadPhase } from "../../shared/activity.js";
 export type T = {
   a: string; name: string | null; title: string; cwd: string; live: boolean;
   st: string | null; msg: string | null; peek?: string; app: string | null; turn: number; seen: number | null; pin: boolean;
-  space: string | null; tab: string | null; role: string | null; parent: string | null; lead?: boolean; branch?: string | null;
+  space: string | null; taskSpace?: string | null; tab: string | null; role: string | null; parent: string | null; lead?: boolean; branch?: string | null;
   cols: number; rows: number; created: number; changed: number; subs?: string[]; active?: number; phase?: ThreadPhase;
 };
 export type Node = { d?: "row" | "column"; c?: Node[]; t?: string; w?: number };
@@ -49,13 +49,60 @@ export function terminalsIn(n: Node, out: string[] = []): string[] {
   return out;
 }
 
-/** Where a terminal sits: its space and tab, by label first, then by layout. */
+function localAddr(addr: string | null | undefined): string | null {
+  if (!addr) return null;
+  const i = addr.lastIndexOf("/");
+  return i >= 0 ? addr.slice(i + 1) : addr;
+}
+
+/** Resolve which space owns each terminal: layout pane > herdr.space > taskSpace > ancestor parent chain. */
+function terminalSpaceMap(s: State): Map<string, string> {
+  const byAddr = new Map(s.terminals.map((t) => [t.a, t]));
+  const spaceIds = new Set(s.spaces.map((sp) => sp.id));
+  const owner = new Map<string, string>();
+  for (const sp of s.spaces) {
+    for (const tab of sp.tabs) {
+      for (const addr of terminalsIn(tab.root)) owner.set(localAddr(addr) ?? addr, sp.id);
+    }
+  }
+  for (const t of s.terminals) {
+    if (owner.has(t.a)) continue;
+    const direct = t.space ?? t.taskSpace ?? null;
+    if (direct && spaceIds.has(direct)) owner.set(t.a, direct);
+  }
+  for (const t of s.terminals) {
+    if (owner.has(t.a)) continue;
+    const seen = new Set<string>();
+    let cur: string | null = t.a;
+    let found: string | undefined;
+    while (cur && !seen.has(cur)) {
+      if (owner.has(cur)) { found = owner.get(cur); break; }
+      seen.add(cur);
+      const node = byAddr.get(cur);
+      cur = localAddr(node?.parent);
+    }
+    if (found) for (const addr of seen) owner.set(addr, found);
+  }
+  return owner;
+}
+
+/** Where a terminal sits: its space and tab, by layout first, then label or ancestor space. */
 export function placeOf(s: State, t: T): { space?: Space; tab?: { id: string; name: string } } {
   for (const sp of s.spaces) {
     for (const tab of sp.tabs) if (terminalsIn(tab.root).includes(t.a)) return { space: sp, tab };
   }
-  const space = s.spaces.find((x) => x.id === t.space);
+  const resolved = t.space ?? t.taskSpace ?? terminalSpaceMap(s).get(t.a);
+  const space = resolved ? s.spaces.find((x) => x.id === resolved) : undefined;
   return { space, tab: space?.tabs.find((x) => x.id === t.tab) };
+}
+
+/** True when a terminal belongs to a space (via parent or task label) without being mounted as a tab/pane. */
+export function isUnattachedChild(s: State, t: T): boolean {
+  if (t.space) return false;
+  for (const sp of s.spaces) {
+    for (const tab of sp.tabs) if (terminalsIn(tab.root).includes(t.a)) return false;
+  }
+  return terminalSpaceMap(s).has(t.a);
 }
 
 export function labelOf(s: State, t: T): string {
@@ -140,8 +187,8 @@ export function counts(s: State, ts = s.terminals) {
 }
 
 export function spaceTerminals(s: State, sp: Space): T[] {
-  const inLayout = new Set(sp.tabs.flatMap((tab) => terminalsIn(tab.root)));
-  return s.terminals.filter((t) => inLayout.has(t.a) || t.space === sp.id);
+  const owners = terminalSpaceMap(s);
+  return s.terminals.filter((t) => owners.get(t.a) === sp.id);
 }
 
 export function ago(ms: number, now = Date.now()): string {
@@ -154,7 +201,8 @@ export function ago(ms: number, now = Date.now()): string {
 }
 
 const reEsc = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-export type Me = { home: string | null; links: string[] };
+export type AgentOption = { label: string; cmd: string };
+export type Me = { home: string | null; links: string[]; agents?: AgentOption[] };
 
 /** Links an agent prints: home paths and the configured URL prefixes, as a path below home. */
 export function homeLink(text: string, me: Me): string | null {
@@ -174,11 +222,13 @@ export function linkPattern(me: Me): RegExp {
 export function findTerm(s: State, key: string): T | undefined {
   return s.terminals.find((x) => x.a === key || x.name === key);
 }
-export const AGENTS = [
+export const AGENTS: readonly AgentOption[] = [
   { label: "Antigravity", cmd: "agy" },
   { label: "Claude Code", cmd: "claude" },
   { label: "Codex", cmd: "codex" },
   { label: "OpenCode", cmd: "opencode" },
+  { label: "Cursor", cmd: "cursor-agent" },
+  { label: "Pi", cmd: "pi" },
   { label: "Shell", cmd: "" },
 ] as const;
 

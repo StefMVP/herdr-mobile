@@ -49,14 +49,65 @@ export async function closeTerminal(addr: string, kill: (t: string) => Promise<u
   return { closed: "terminal" };
 }
 
-export const AGENTS: Record<string, string[]> = { agy: ["agy"], claude: ["claude"], codex: ["codex"], opencode: ["opencode"], shell: [] };
+export type AgentChoice = { label: string; cmd: string };
+
+const KNOWN_AGENTS: AgentChoice[] = [
+  { label: "Antigravity", cmd: "agy" },
+  { label: "Claude Code", cmd: "claude" },
+  { label: "Codex", cmd: "codex" },
+  { label: "OpenCode", cmd: "opencode" },
+  { label: "Cursor", cmd: "cursor-agent" },
+  { label: "Pi", cmd: "pi" },
+];
+
+export const AGENTS: Record<string, string[]> = {
+  agy: ["agy"],
+  claude: ["claude"],
+  codex: ["codex"],
+  opencode: ["opencode"],
+  "cursor-agent": ["cursor-agent"],
+  pi: ["pi"],
+  shell: [],
+};
+
+/** Discover installed agent CLIs dynamically from PATH + optional HM_AGENTS (`Label:cmd,...`), ending with Shell. */
+export function discoverAgents(
+  env: NodeJS.ProcessEnv = process.env,
+  which: (cmd: string) => string | null = (cmd) => Bun.which(cmd),
+): AgentChoice[] {
+  const custom: AgentChoice[] = [];
+  for (const raw of (env.HM_AGENTS ?? "").split(",")) {
+    const item = raw.trim();
+    if (!item) continue;
+    const sep = item.indexOf(":");
+    const label = (sep >= 0 ? item.slice(0, sep) : item).trim();
+    const cmd = (sep >= 0 ? item.slice(sep + 1) : item).trim();
+    if (cmd && /^[\w.-]+$/.test(cmd)) custom.push({ label: label || cmd, cmd });
+  }
+  const seen = new Set<string>();
+  const out: AgentChoice[] = [];
+  for (const item of [...custom, ...KNOWN_AGENTS]) {
+    if (seen.has(item.cmd)) continue;
+    if (custom.some((c) => c.cmd === item.cmd) || which(item.cmd)) {
+      seen.add(item.cmd);
+      out.push(item);
+    }
+  }
+  if (!out.length) out.push(...KNOWN_AGENTS.slice(0, 4));
+  out.push({ label: "Shell", cmd: "" });
+  return out;
+}
 
 export async function newSpace(b: { folder?: unknown; name?: unknown; agent?: unknown }) {
   const home = homedir();
   const folder = String(b.folder ?? "").replace(/^~(?=\/|$)/, home);
   if (!folder.startsWith(home + "/") && folder !== home) throw new Error("folder must be in your home");
   if (!(await stat(folder).catch(() => null))?.isDirectory()) throw new Error("folder not found");
-  const argv = AGENTS[String(b.agent ?? "shell")];
+  const rawAgent = String(b.agent ?? "shell").trim();
+  const discovered = discoverAgents();
+  const argv = rawAgent === "shell" || rawAgent === ""
+    ? []
+    : AGENTS[rawAgent] ?? (discovered.some((a) => a.cmd === rawAgent) ? [rawAgent] : undefined);
   if (!argv) throw new Error("unknown agent");
   const name = String(b.name ?? "").trim().slice(0, 60);
   return appDo("space.new", { folder, focus: false, ...(name ? { name } : {}), ...(argv.length ? { argv } : {}) });
