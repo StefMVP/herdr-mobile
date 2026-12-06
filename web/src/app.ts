@@ -1,7 +1,7 @@
 import "@xterm/xterm/css/xterm.css";
 import "./styles.css";
 import { type State, type T, type Space, type Node, type Kind, AGENTS, inbox, kindOf, disconnectedState, counts, activeInSpace, spaceTerminals, isUnattachedChild, ago, placeOf, homeLink, findTerm as findTermIn, linkPattern, rowTitle, terminalsIn, leadOf, type Bot, userSpaces, userTerminals, matchFolders, type FolderList } from "./model.ts";
-import { startMux, reconnectMux, type MeInfo } from "./mux.ts";
+import { startMux, reconnectMux, muxStats, type MeInfo } from "./mux.ts";
 
 // ---------- helpers ----------
 const $ = <E extends Element = HTMLElement>(sel: string, root: ParentNode = document) => root.querySelector(sel) as E | null;
@@ -1540,9 +1540,11 @@ function viewSettings() {
         <button class="act" id="rescan" style="color:var(--accent)">Rescan now</button></div>
       <div class="label">Connection</div><div class="group">
         <div class="set"><span class="grow">Machine</span><span class="val">${esc(S.core ?? ME.core ?? "—")} · ${S.up ? "connected" : "offline"}</span></div>
+        <div class="set"><span class="grow">Socket</span><span class="val">${esc(socketSummary())}</span></div>
         <div class="set"><span class="grow">This device</span><span class="val">${esc(ME.device ?? "")}</span></div>
         <div class="set"><span class="grow">Access</span><span class="val">Your Tailscale devices only</span></div>
-        <div class="set"><span class="grow">Dictation</span><span class="val">${ME.features.dictate ? "Hex on the server" : "Off (needs hex and ffmpeg)"}</span></div></div>`;
+        <div class="set"><span class="grow">Dictation</span><span class="val">${ME.features.dictate ? "Hex on the server" : "Off (needs hex and ffmpeg)"}</span></div>
+        <button class="act" id="diag" style="color:var(--accent)">Connection log</button></div>`;
   };
   draw();
   listeners.add(draw);
@@ -1560,8 +1562,17 @@ function viewSettings() {
     if (f) { save({ font: Math.max(10, Math.min(18, settings().font + Number(f.dataset.font))) }); return draw(); }
     if (t.closest("[data-toggle]")) { save({ banners: !settings().banners }); return draw(); }
     if (t.closest("#rescan")) { toast("Scanning…"); const d = await reportsData(true); reportsCount = `${d.roots.length} folders · ${d.groups.length} reports`; toast("Done"); draw(); }
+    if (t.closest("#diag")) { void import("./diag.ts").then(({ openDiagSheet }) => openDiagSheet(sheet, toast, socketSummary())); }
   });
   return () => { meListeners.delete(draw); };
+}
+
+function socketSummary() {
+  const st = muxStats();
+  const parts: string[] = [st.state];
+  if (st.lastRttMs != null) parts.push(`${st.lastRttMs} ms`);
+  if (st.reconnects) parts.push(`${st.reconnects} reconnect${st.reconnects === 1 ? "" : "s"}`);
+  return parts.join(" · ");
 }
 
 // ---------- boot ----------

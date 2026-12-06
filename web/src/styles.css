@@ -307,3 +307,5 @@ svg { display: block; }
 .ptr.busy svg { animation: spin 1s steps(8) infinite; }
 .tabs [hidden] { display: none; }
 button.row { width: 100%; text-align: left; }
+.diag-bar { display: flex; gap: 8px; margin-bottom: 4px; }
+.diag-pre { margin: 0; padding: 10px 12px; border-radius: 14px; background: var(--card); font: 12px/1.45 var(--mono); color: var(--fg); max-height: 28vh; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; -webkit-user-select: text; }

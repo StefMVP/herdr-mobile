@@ -119,6 +119,7 @@ Bun.serve<{ timer?: Timer }>({
     if (p === "/ws/mux") return server.upgrade(req, { data: {} }) ? undefined : new Response("upgrade", { status: 400 });
     if (p === "/api/state") return json(state);
     if (p === "/api/me") return json(demoMe);
+    if (p === "/api/diag") return json({ now: Date.now(), uptimeSec: 120, wsClients: 1, coreUp: true, logPolicy: { maxFiles: 3, maxBytes: 2 * 1024 * 1024, maxAgeDays: 7 }, events: [{ at: Date.now() - 4000, ev: "ws.open", conn: 1, device: "phone" }, { at: Date.now() - 1200, ev: "ws.attach", conn: 1, term: "t1", ms: 3.4, history: 400, ok: true }] });
     if (p === "/api/reports") return json(reports);
     if (p === "/api/folders") return json({
       recent: [{ path: "/home/user/code/storefront", name: "storefront" }, { path: "/home/user/code/ios-app", name: "ios-app" }],

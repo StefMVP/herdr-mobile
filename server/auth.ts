@@ -10,17 +10,44 @@ export function authConfig(env = process.env): AuthConfig {
 }
 
 type Who = { device: string; login: string; at: number };
-const cache = new Map<string, Who>();
+export type WhoisLookup = { ip: string; device: string | null; ms: number; ok: boolean };
 
-export async function whois(ip: string, run = runWhois): Promise<Who | null> {
+const cache = new Map<string, Who>();
+const inflight = new Map<string, Promise<Who | null>>();
+
+export function clearWhoisCache() {
+  cache.clear();
+  inflight.clear();
+}
+
+export async function whois(
+  ip: string,
+  run = runWhois,
+  onLookup?: (info: WhoisLookup) => void,
+): Promise<Who | null> {
   const hit = cache.get(ip);
   if (hit && Date.now() - hit.at < 10 * 60_000) return hit;
-  const j = await run(ip);
-  if (!j) return null;
-  const device = String(j.Node?.ComputedName ?? j.Node?.Hostinfo?.Hostname ?? j.Node?.Name ?? "").split(".")[0].toLowerCase();
-  const who = { device, login: String(j.UserProfile?.LoginName ?? "").toLowerCase(), at: Date.now() };
-  cache.set(ip, who);
-  return who;
+  // Coalesce concurrent cold-load / cache-expiry lookups for the same IP into one `tailscale whois`.
+  const pending = inflight.get(ip);
+  if (pending) return pending;
+  const startedAt = performance.now();
+  const promise = (async () => {
+    const j = await run(ip);
+    const ms = Math.round((performance.now() - startedAt) * 10) / 10;
+    if (!j) {
+      onLookup?.({ ip, device: null, ms, ok: false });
+      return null;
+    }
+    const device = String(j.Node?.ComputedName ?? j.Node?.Hostinfo?.Hostname ?? j.Node?.Name ?? "").split(".")[0].toLowerCase();
+    const who = { device, login: String(j.UserProfile?.LoginName ?? "").toLowerCase(), at: Date.now() };
+    cache.set(ip, who);
+    onLookup?.({ ip, device, ms, ok: true });
+    return who;
+  })().finally(() => {
+    inflight.delete(ip);
+  });
+  inflight.set(ip, promise);
+  return promise;
 }
 
 async function runWhois(ip: string): Promise<any> {
@@ -33,13 +60,19 @@ async function runWhois(ip: string): Promise<any> {
 
 export type Verdict = { ok: true; login: string; device: string } | { ok: false; why: string };
 
-export async function check(req: Request, peer: string | undefined, cfg: AuthConfig, run = runWhois): Promise<Verdict> {
+export async function check(
+  req: Request,
+  peer: string | undefined,
+  cfg: AuthConfig,
+  run = runWhois,
+  onLookup?: (info: WhoisLookup) => void,
+): Promise<Verdict> {
   if (peer !== "127.0.0.1" && peer !== "::1" && peer !== "::ffff:127.0.0.1") return { ok: false, why: "not via tailscale serve" };
   const login = (req.headers.get("tailscale-user-login") ?? "").toLowerCase();
   if (!login || !cfg.logins.has(login)) return { ok: false, why: "login not allowed" };
   const ip = (req.headers.get("x-forwarded-for") ?? "").split(",")[0].trim();
   if (!ip) return { ok: false, why: "no client address" };
-  const who = await whois(ip, run);
+  const who = await whois(ip, run, onLookup);
   if (!who || who.login !== login) return { ok: false, why: "unknown device" };
   if (!cfg.devices.has(who.device)) return { ok: false, why: `device ${who.device} not allowed` };
   return { ok: true, login, device: who.device };

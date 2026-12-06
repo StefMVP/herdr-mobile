@@ -2,8 +2,9 @@
 // for instant switching and native-feeling touch inertia scrolling.
 import { Terminal, type ITheme } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
-import { openChannel, type MuxChannel, type PasteResult } from "./mux.ts";
+import { openChannel, recordMuxEvent, type MuxChannel, type PasteResult } from "./mux.ts";
 import { formatPastePayload } from "../../shared/mux.ts";
+import { captureScroll, findRestoredViewportY, reattachHistoryLines, type ScrollSnapshot } from "../../shared/scroll.ts";
 
 const KEYS: Record<string, string> = {
   esc: "\x1b", tab: "\t", stab: "\x1b[Z", enter: "\r", up: "\x1b[A", down: "\x1b[B", right: "\x1b[C", left: "\x1b[D", "ctrl+c": "\x03", "/": "/",
@@ -42,6 +43,9 @@ type Pooled = {
   attached: boolean;
   destroyed: boolean;
   fresh: boolean;
+  savedScroll: ScrollSnapshot | null;
+  restoreScroll: ScrollSnapshot | null;
+  restoreUntil: number;
   reattachTimer: number;
   reattachTry: number;
   lastNote: string;
@@ -104,6 +108,9 @@ function createPooled(poolKey: string, addr: string, wrap: HTMLElement, o: Opts)
     attached: false,
     destroyed: false,
     fresh: true,
+    savedScroll: null,
+    restoreScroll: null,
+    restoreUntil: 0,
     reattachTimer: 0,
     reattachTry: 0,
     lastNote: "Connecting…",
@@ -196,6 +203,8 @@ function createPooled(poolKey: string, addr: string, wrap: HTMLElement, o: Opts)
 
   host.addEventListener("touchstart", (e) => {
     stopInertia();
+    p.restoreScroll = null;
+    p.restoreUntil = 0;
     ty = e.touches[0].clientY; tx = e.touches[0].clientX;
     lastX = tx; lastY = ty; lastT = performance.now();
     acc = 0; vy = 0; lock = "";
@@ -248,8 +257,21 @@ function createPooled(poolKey: string, addr: string, wrap: HTMLElement, o: Opts)
       p.reattachTimer = 0;
       if (p.destroyed || p.attached) return;
       const { cols: c, rows: r } = p.resizeToFit();
-      p.channel.reattach(c, r);
+      p.channel.reattach(c, r, reattachHistoryLines(p.savedScroll, r));
     }, delay);
+  };
+
+  const applySavedScroll = () => {
+    const snap = p.restoreScroll;
+    if (!snap || p.destroyed) return;
+    const res = findRestoredViewportY(term.buffer.active, snap);
+    if (res) {
+      term.scrollToLine(res.y);
+      if (performance.now() >= p.restoreUntil) {
+        recordMuxEvent("scroll.restore", `fromBottom=${snap.linesFromBottom} y=${res.y} match=${res.matched ? 1 : 0}`);
+        p.restoreScroll = null;
+      }
+    }
   };
 
   const { cols, rows } = p.resizeToFit();
@@ -265,12 +287,34 @@ function createPooled(poolKey: string, addr: string, wrap: HTMLElement, o: Opts)
       p.onNote("");
     },
     onData(bytes) {
-      if (p.fresh) { term.reset(); p.fresh = false; }
+      if (p.fresh) {
+        const snap = p.savedScroll;
+        p.savedScroll = null;
+        term.reset();
+        p.fresh = false;
+        if (snap) {
+          p.restoreScroll = snap;
+          p.restoreUntil = performance.now() + 260;
+        }
+      }
+      if (p.restoreScroll) {
+        const activeSnap = p.restoreScroll;
+        if (performance.now() <= p.restoreUntil) {
+          term.write(bytes, () => applySavedScroll());
+          return;
+        }
+        recordMuxEvent("scroll.restore", `fromBottom=${activeSnap.linesFromBottom} done`);
+        p.restoreScroll = null;
+      }
       term.write(bytes);
     },
     onClosed(why: any) {
       p.attached = false;
       const exited = why?.reason === "exited";
+      if (!exited && !p.savedScroll) {
+        p.savedScroll = captureScroll(term.buffer.active, term.rows);
+        p.fresh = true;
+      }
       p.lastNote = exited ? "The program exited." : "Reconnecting…";
       p.onNote(p.lastNote);
       if (!exited) scheduleReattach();
@@ -283,6 +327,10 @@ function createPooled(poolKey: string, addr: string, wrap: HTMLElement, o: Opts)
     },
     onReconnect() {
       p.attached = false;
+      if (!p.savedScroll) {
+        p.savedScroll = p.restoreScroll ?? captureScroll(term.buffer.active, term.rows);
+      }
+      p.channel?.setHistory(reattachHistoryLines(p.savedScroll, term.rows));
       p.fresh = true;
       p.reattachTry = 0;
       clearTimeout(p.reattachTimer);

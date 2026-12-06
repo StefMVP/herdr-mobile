@@ -1,6 +1,8 @@
 import { test, expect } from "bun:test";
 import { encode, FrameReader, applyEvent, type Terminal } from "../server/core.ts";
-import { check, authConfig, type AuthConfig } from "../server/auth.ts";
+import { check, authConfig, whois, clearWhoisCache, type AuthConfig } from "../server/auth.ts";
+import { EventLog } from "../server/log.ts";
+import { captureScroll, findRestoredViewportY, reattachHistoryLines, type ScrollBufferLike } from "../shared/scroll.ts";
 import { prepareHtml, renderMarkdownPage } from "../server/render.ts";
 import { resolveUnder, pickMain, titleOf, rootsFromEnv, labelRoots, ReportIndex } from "../server/reports.ts";
 import { encodeMuxFrame, decodeMuxFrame, formatPastePayload } from "../shared/mux.ts";
@@ -10,7 +12,7 @@ import { observeScreen, screenForks } from "../shared/activity.js";
 import { AGENTS as SERVER_AGENTS, discoverAgents, renameSpace } from "../server/app.ts";
 import { AGENTS, kindOf, inbox, leadOf, spaceTerminals, isUnattachedChild, placeOf, userSpaces, userTerminals, homeLink, linkPattern, findTerm, type State, type T } from "../web/src/model.ts";
 import { countBySpace } from "../shared/activity.js";
-import { mkdtempSync, mkdirSync, writeFileSync, symlinkSync, rmSync, utimesSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, symlinkSync, rmSync, utimesSync, readdirSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -343,5 +345,89 @@ test("ReportIndex incremental cache detects added files and deleted folders", as
     expect(idx.groups.map((g) => g.name)).toEqual(["alpha"]);
   } finally {
     rmSync(rootDir, { recursive: true, force: true });
+  }
+});
+
+function makeBuf(lines: string[], viewportY: number, baseY: number, type: "normal" | "alternate" = "normal"): ScrollBufferLike {
+  return {
+    type,
+    baseY,
+    viewportY,
+    length: lines.length,
+    getLine: (y) => (y >= 0 && y < lines.length ? { translateToString: () => lines[y] } : undefined),
+  };
+}
+
+test("scroll snapshot preserves reader position across reconnect history replay", () => {
+  const lines = Array.from({ length: 120 }, (_, i) => `line-${i}`);
+  // At bottom or alternate screen: no snapshot.
+  expect(captureScroll(makeBuf(lines, 90, 90), 30)).toBeNull();
+  expect(captureScroll(makeBuf(lines, 10, 90, "alternate"), 30)).toBeNull();
+
+  // Scrolled up 40 lines from bottom (viewportY=50, baseY=90).
+  const snap = captureScroll(makeBuf(lines, 50, 90), 30)!;
+  expect(snap.linesFromBottom).toBe(40);
+  expect(snap.anchor).toBe("line-50");
+  expect(snap.anchorOffset).toBe(0);
+
+  // 8 new lines arrived during reconnect -> buffer grew to 128, baseY=98; anchor finds exact line-50.
+  const grown = [...lines, ...Array.from({ length: 8 }, (_, i) => `new-${i}`)];
+  expect(findRestoredViewportY(makeBuf(grown, 98, 98), snap)).toEqual({ y: 50, matched: true });
+
+  // Anchor evicted (history truncated to 30 lines above viewport): falls back to clamping at top (0), not bottom.
+  const short = Array.from({ length: 50 }, (_, i) => `other-${i}`);
+  expect(findRestoredViewportY(makeBuf(short, 20, 20), snap)).toEqual({ y: 0, matched: false });
+
+  // Adaptive reattach history scales up when scrolled deep, capped at 2000.
+  expect(reattachHistoryLines(null, 30)).toBe(400);
+  expect(reattachHistoryLines(snap, 30)).toBe(400);
+  expect(reattachHistoryLines({ linesFromBottom: 600, anchor: "x", anchorOffset: 0 }, 30)).toBe(730);
+  expect(reattachHistoryLines({ linesFromBottom: 3000, anchor: "x", anchorOffset: 0 }, 30)).toBe(2000);
+});
+
+test("whois coalesces concurrent lookups for the same IP", async () => {
+  clearWhoisCache();
+  let calls = 0;
+  let lookupCount = 0;
+  const run = async (_ip: string) => {
+    calls++;
+    await Bun.sleep(15);
+    return { Node: { ComputedName: "ana-phone.example.com" }, UserProfile: { LoginName: "ana@example.com" } };
+  };
+  const [a, b, c] = await Promise.all([
+    whois("100.99.0.1", run, () => { lookupCount++; }),
+    whois("100.99.0.1", run, () => { lookupCount++; }),
+    whois("100.99.0.1", run, () => { lookupCount++; }),
+  ]);
+  expect(calls).toBe(1);
+  expect(lookupCount).toBe(1);
+  expect(a?.device).toBe("ana-phone");
+  expect(b?.device).toBe("ana-phone");
+  expect(c?.device).toBe("ana-phone");
+});
+
+test("EventLog rotates by size, caps file count, bounds ring buffer, and prunes aged backups", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "hm-log-"));
+  try {
+    const log = new EventLog({ dir, maxBytes: 180, maxFiles: 3, maxAgeDays: 7, ringMax: 5 });
+    for (let i = 0; i < 12; i++) {
+      log.emit("ws.close", { conn: i, device: "iphone", durMs: i * 1000, msg: "x".repeat(40) });
+      await log.flush();
+    }
+    expect(log.recent(10).length).toBe(5);
+    expect(log.recent(5)[0].conn).toBe(7);
+
+    const files = readdirSync(dir).sort();
+    expect(files).toEqual(["events.1.jsonl", "events.2.jsonl", "events.jsonl"]);
+    expect(readFileSync(join(dir, "events.jsonl"), "utf8").trim().length).toBeGreaterThan(0);
+
+    // Age events.2.jsonl past 7 days and add an extra events.5.jsonl beyond maxFiles; cleanup removes both.
+    const oldDate = new Date(Date.now() - 10 * 24 * 60 * 60 * 1000);
+    utimesSync(join(dir, "events.2.jsonl"), oldDate, oldDate);
+    writeFileSync(join(dir, "events.5.jsonl"), "{}\n");
+    await log.cleanup();
+    expect(readdirSync(dir).sort()).toEqual(["events.1.jsonl", "events.jsonl"]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });

@@ -9,6 +9,7 @@ import { encodeMuxFrame, decodeMuxFrame } from "../shared/mux.ts";
 import { refreshBots } from "./bots.ts";
 import { lastSaid } from "./peek.ts";
 import { closeTerminal, closeSpace, renameSpace, newSpace, folders, dictate, dictationRequest, discoverAgents, appDo } from "./app.ts";
+import { EventLog } from "./log.ts";
 import { join, extname, basename } from "node:path";
 import { stat } from "node:fs/promises";
 import { homedir } from "node:os";
@@ -32,6 +33,10 @@ if (!cfg.logins.size || !cfg.devices.size) {
 }
 const core = new Core(process.env.HM_HC ?? "hc");
 const index = new ReportIndex(rootsFromEnv());
+const obs = new EventLog();
+const startedAt = Date.now();
+let nextConnId = 1;
+obs.startCleanup();
 core.run();
 index.refresh();
 setInterval(() => index.refresh(), 120_000);
@@ -88,6 +93,7 @@ function pollAgentScreens() {
 }
 core.onChange(what => {
   if (what === "up") {
+    obs.emit("core.state", { up: core.up, terminals: core.terminals.size });
     activityScreens.reset();
     pollAgentScreens();
   }
@@ -97,7 +103,12 @@ setInterval(pollAgentScreens, SCREEN_INTERVAL);
 refreshBots();
 setInterval(() => { if (refreshBots()) schedulePush(); }, 3000);
 setInterval(() => {
-  for (const ws of muxClients) { try { ws.sendText('{"t":"ping"}'); } catch {} }
+  for (const ws of muxClients) {
+    try {
+      ws.sendText('{"t":"ping"}');
+      ws.data.pings++;
+    } catch {}
+  }
 }, 20_000);
 
 // ---- small gzip cache for text bodies ----
@@ -208,7 +219,15 @@ function getReportsPayload() {
 }
 
 // ---- multiplexed WebSocket (/ws/mux) ----
-type MuxWsData = { login: string; device: string; channels: Map<number, number> };
+type MuxWsData = {
+  connId: number;
+  login: string;
+  device: string;
+  openedAt: number;
+  pings: number;
+  pongs: number;
+  channels: Map<number, number>;
+};
 
 function mePayload(login: string, device: string) {
   return { login, device, core: core.hello?.core?.name ?? null, up: core.up, home: HOME_FILES ? HOME.path : null, links: LINK_PREFIXES, features: FEATURES, agents: discoverAgents() };
@@ -221,19 +240,46 @@ const server = Bun.serve<MuxWsData>({
   port: PORT,
   idleTimeout: 120,
   async fetch(req, server) {
+    const reqStart = performance.now();
     const url = new URL(req.url);
-    const verdict = await check(req, server.requestIP(req)?.address, cfg);
+    const verdict = await check(req, server.requestIP(req)?.address, cfg, undefined, (info) => obs.emit("auth.whois", info));
     if (!verdict.ok) return new Response(`Forbidden: ${verdict.why}\n`, { status: 403 });
     const p = url.pathname;
 
     if (p === "/ws/mux") {
       const origin = req.headers.get("origin");
       if (origin && origin !== `https://${req.headers.get("host")}`) return new Response("bad origin", { status: 403 });
-      if (server.upgrade(req, { data: { login: verdict.login, device: verdict.device, channels: new Map() } })) return;
+      const data: MuxWsData = {
+        connId: nextConnId++,
+        login: verdict.login,
+        device: verdict.device,
+        openedAt: Date.now(),
+        pings: 0,
+        pongs: 0,
+        channels: new Map(),
+      };
+      if (server.upgrade(req, { data })) return;
       return new Response("upgrade failed", { status: 400 });
     }
-    if (p === "/api/state") return json(req, slimState(core, peekCache));
-    if (p === "/api/me") return json(req, mePayload(verdict.login, verdict.device));
+    const finish = (res: Response) => {
+      if (p !== "/api/dictate") {
+        const ms = Math.round((performance.now() - reqStart) * 10) / 10;
+        if (ms >= 200) obs.emit("http.slow", { method: req.method, path: p, status: res.status, ms, device: verdict.device });
+      }
+      return res;
+    };
+    if (p === "/api/state") return finish(json(req, slimState(core, peekCache)));
+    if (p === "/api/me") return finish(json(req, mePayload(verdict.login, verdict.device)));
+    if (p === "/api/diag") {
+      return finish(json(req, {
+        now: Date.now(),
+        uptimeSec: Math.round((Date.now() - startedAt) / 1000),
+        wsClients: muxClients.size,
+        coreUp: core.up,
+        logPolicy: obs.policy(),
+        events: obs.recent(60),
+      }));
+    }
     if (p === "/api/reports") {
       if (!index.scannedAt || url.searchParams.has("fresh")) await index.refresh();
       const payload = getReportsPayload();
@@ -290,7 +336,9 @@ const server = Bun.serve<MuxWsData>({
     perMessageDeflate: true,
     open(ws) {
       const d = ws.data;
+      d.openedAt = Date.now();
       muxClients.add(ws);
+      obs.emit("ws.open", { conn: d.connId, device: d.device, clients: muxClients.size });
       ws.sendText(JSON.stringify({ t: "me", data: mePayload(d.login, d.device) }));
       ws.sendText(`{"t":"state","data":${stateJson || JSON.stringify(slimState(core, peekCache))}}`);
     },
@@ -307,6 +355,10 @@ const server = Bun.serve<MuxWsData>({
       try { m = JSON.parse(msg); } catch { return; }
       if (m.t === "ping") {
         try { ws.sendText('{"t":"pong"}'); } catch {}
+        return;
+      }
+      if (m.t === "pong") {
+        d.pongs++;
         return;
       }
       const id = Number(m.id);
@@ -336,6 +388,7 @@ const server = Bun.serve<MuxWsData>({
         const history = clamp(m.history, 0, 2000, 400);
         const fg = hexColor(m.fg, "#e6e6ea");
         const display = { bg: hexColor(m.bg, "#1f2026"), fg, cursor: fg };
+        const attachStart = performance.now();
         try {
           let ch = -1;
           const a = await core.attach(terminal, cols, rows, {
@@ -346,15 +399,20 @@ const server = Bun.serve<MuxWsData>({
             },
             closed: (why) => {
               if (d.channels.get(id) === ch) d.channels.delete(id);
+              obs.emit("ws.ch_closed", { conn: d.connId, id, term: terminal, why: why?.reason ?? null });
               try { ws.sendText(JSON.stringify({ t: "closed", id, why })); } catch {}
             },
           }, history, display);
           ch = a.channel;
           if (!muxClients.has(ws)) { core.detach(ch); return; }
           d.channels.set(id, ch);
+          const ms = Math.round((performance.now() - attachStart) * 10) / 10;
+          obs.emit("ws.attach", { conn: d.connId, id, term: terminal, ms, history, ok: true });
           ws.sendText(JSON.stringify({ t: "attached", id, terminal: a.terminal }));
           core.send(ch, FOCUS, new Uint8Array([1]));
         } catch (e) {
+          const ms = Math.round((performance.now() - attachStart) * 10) / 10;
+          obs.emit("ws.attach", { conn: d.connId, id, term: terminal, ms, history, ok: false, err: (e as Error).message });
           try { ws.sendText(JSON.stringify({ t: "error", id, message: (e as Error).message })); } catch {}
         }
         return;
@@ -375,11 +433,23 @@ const server = Bun.serve<MuxWsData>({
         return;
       }
     },
-    close(ws) {
+    close(ws, code, reason) {
       const d = ws.data;
       muxClients.delete(ws);
+      const chCount = d.channels.size;
       for (const ch of d.channels.values()) core.detach(ch);
       d.channels.clear();
+      obs.emit("ws.close", {
+        conn: d.connId,
+        device: d.device,
+        code,
+        ...(reason ? { reason } : {}),
+        durMs: Date.now() - d.openedAt,
+        pings: d.pings,
+        pongs: d.pongs,
+        channels: chCount,
+        clients: muxClients.size,
+      });
     },
   },
 });

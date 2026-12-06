@@ -69,10 +69,15 @@ for (const file of listTs("web/src")) {
   }
 }
 
-// 5. Service Worker + build contract: navigate stays network-first, immutable chunks stay cache-first and precached.
+// 5. Service Worker + build contract: navigate stays network-first (with bounded fallback), immutable chunks stay cache-first and precached.
 {
   const sw = read("web/public/sw.js");
-  if (!/mode === ["']navigate["']\)\s*\{\s*e\.respondWith\(fetch\(e\.request\)/.test(sw)) {
+  const navIdx = sw.indexOf("function navigateNetworkFirst(");
+  const navBody = navIdx >= 0 ? extractBlock(sw, navIdx) : "";
+  const directNav = /mode === ["']navigate["']\)\s*\{\s*e\.respondWith\(fetch\(e\.request\)/.test(sw);
+  const helperNav = /mode === ["']navigate["']\)\s*\{\s*e\.respondWith\(navigateNetworkFirst\(e\.request\)\)/.test(sw)
+    && /^\{\s*const net = fetch\(req\)/.test(navBody);
+  if (!directNav && !helperNav) {
     fail("web/public/sw.js", "navigate requests must stay network-first so phones pick up new builds");
   }
   if (!/chunk-/.test(sw)) {
@@ -99,6 +104,13 @@ for (const file of listTs("web/src")) {
   const recBody = recIdx >= 0 ? extractBlock(term, recIdx) : "";
   if (!recBody.includes("p.attached = false")) {
     fail("web/src/term.ts", "onReconnect() must reset p.attached = false so detached channels cannot silently drop input");
+  }
+  if (!recBody.includes("captureScroll(") || !term.includes("findRestoredViewportY(")) {
+    fail("web/src/term.ts", "terminal reconnect must capture and restore scroll position instead of snapping readers to the bottom");
+  }
+  const mux = read("web/src/mux.ts");
+  if (!mux.includes('sendJson({ t: "pong" })')) {
+    fail("web/src/mux.ts", "mux must reply pong to server ping frames so passive terminal reading keeps upstream traffic alive");
   }
 }
 
@@ -158,4 +170,4 @@ if (errors.length) {
   console.error("Structural lint failed:\n" + errors.map((e) => `  - ${e}`).join("\n"));
   process.exit(1);
 }
-console.log("lint ok (9 structural checks passed)");
+console.log("lint ok (10 structural checks passed)");
