@@ -1,0 +1,36 @@
+# Declarative check graph (`fleet gate validate`, `fleet gate run --tier pre-submit|land|ci`).
+# External contributors can run `bun run check` directly without fleet.
+presets = ["testing-playbook"]
+
+[defaults]
+quiet_pass = true
+
+[check.actions-policy]
+tier = "pre-submit"
+inputs = ["**"]
+run = "actions-policy check"
+cost_hint_s = 1
+
+[check.repo-guard]
+tier = "pre-submit"
+inputs = ["**"]
+run = "repo-guard check --repo . --mode history"
+cost_hint_s = 2
+
+[check.bun-check]
+tier = "land"
+inputs = [
+  "package.json",
+  "bun.lock",
+  "tsconfig.json",
+  "server/**",
+  "shared/**",
+  "web/**",
+  "scripts/**",
+  "test/**",
+  "README.md",
+  "docs/**",
+]
+run = "bun run check"
+abort_on_fast_fail = true
+cost_hint_s = 5
