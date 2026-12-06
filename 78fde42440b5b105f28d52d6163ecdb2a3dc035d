@@ -1,0 +1,15 @@
+{
+  "base_sha": "bd64dc5730b1ecd30d24feaa51ae74da115d840a",
+  "batch_id": 7,
+  "branch": "main",
+  "ci_config_sha": "8512cd1e95d5807d",
+  "commit_sha": "78fde42440b5b105f28d52d6163ecdb2a3dc035d",
+  "schema": 1,
+  "signature": "-----BEGIN SSH SIGNATURE-----\nU1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAg7mfR4iNJ719sskDhZ37aK+DV4X\nmFbY7t2EprEKTfLY8AAAAPbGFuZC1yZWNlaXB0LXYxAAAAAAAAAAZzaGE1MTIAAABTAAAA\nC3NzaC1lZDI1NTE5AAAAQNNsIQ7S5tMRV7blnTh+9QzLMuvh7u0mi+vZOuv4rpQ2L9yJy0\nr4n+wLknd+f1uzGt83wYCfZlRUJv2fGTpYOA0=\n-----END SSH SIGNATURE-----\n",
+  "submission_ids": [
+    7
+  ],
+  "timestamp": 1796594475,
+  "tree_sha": "0ad9e865d142a9e1f63de37bb882d043a1acc087",
+  "verify_seconds": 0.675
+}
