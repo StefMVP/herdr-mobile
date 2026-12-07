@@ -439,6 +439,18 @@ test("EventLog rotates by size, caps file count, bounds ring buffer, and prunes 
   }
 });
 
+test("early frames with a CLOSE before DATA replay once and do not loop", async () => {
+  const core = new Core("unused") as any;
+  core.send = () => {};
+  core.call = async () => ({ channel: 7 });
+  core.frame(7, CLOSE, new Uint8Array(0)); // frames that arrive before the attach reply
+  core.frame(7, DATA, new Uint8Array(2));
+  const closed: unknown[] = [];
+  await core.attach("t1", 80, 24, { data() {}, closed(w: unknown) { closed.push(w); } });
+  expect(closed.length).toBe(1);
+  expect(core.early.size).toBe(0);
+}, 2000);
+
 test("a late CLOSE for a detached channel does not close a later stream on the same channel", async () => {
   const core = new Core("unused") as any;
   core.send = () => {};

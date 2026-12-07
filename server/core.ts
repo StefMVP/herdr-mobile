@@ -132,8 +132,7 @@ export class Core {
     this.eventChannel = sub.channel;
     this.seq = sub.seq ?? 0;
     this.terminals = new Map((sub.terminals ?? []).map((t: Terminal) => [t.address, t]));
-    for (const [kind, p] of this.early.get(this.eventChannel) ?? []) this.frame(this.eventChannel, kind, p);
-    this.early.delete(this.eventChannel);
+    this.replayEarly(this.eventChannel);
     this.credit(this.eventChannel, 1 << 20);
     await this.loadDoc();
     this.up = true;
@@ -229,9 +228,21 @@ export class Core {
     const r = await this.call("terminal.attach", { terminal, cols, rows, history, ...(display ? { display } : {}) });
     const ch = r.channel as number;
     this.streams.set(ch, handler);
-    for (const [kind, p] of this.early.get(ch) ?? []) this.frame(ch, kind, p);
-    this.early.delete(ch);
+    this.replayEarly(ch);
     return { channel: ch, automatic: r.automatic_input === true, terminal: r.terminal };
+  }
+
+  /**
+   * Deliver frames that came before the attach reply. Take the list out of the map first:
+   * frame() adds to `early` when the stream is gone, and adding to the list being read never ends.
+   */
+  private replayEarly(ch: number) {
+    const frames = this.early.get(ch) ?? [];
+    this.early.delete(ch);
+    for (const [kind, p] of frames) {
+      this.frame(ch, kind, p);
+      if (kind === CLOSE) break; // nothing follows a CLOSE
+    }
   }
 
   /**
