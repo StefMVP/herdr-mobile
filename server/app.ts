@@ -51,7 +51,7 @@ export async function closeTerminal(addr: string, kill: (t: string) => Promise<u
 
 export type AgentChoice = { label: string; cmd: string };
 
-const KNOWN_AGENTS: AgentChoice[] = [
+export const KNOWN_AGENTS: AgentChoice[] = [
   { label: "Antigravity", cmd: "agy" },
   { label: "Claude Code", cmd: "claude" },
   { label: "Codex", cmd: "codex" },
@@ -59,16 +59,6 @@ const KNOWN_AGENTS: AgentChoice[] = [
   { label: "Cursor", cmd: "cursor-agent" },
   { label: "Pi", cmd: "pi" },
 ];
-
-export const AGENTS: Record<string, string[]> = {
-  agy: ["agy"],
-  claude: ["claude"],
-  codex: ["codex"],
-  opencode: ["opencode"],
-  "cursor-agent": ["cursor-agent"],
-  pi: ["pi"],
-  shell: [],
-};
 
 /** Discover installed agent CLIs dynamically from PATH + optional HM_AGENTS (`Label:cmd,...`), ending with Shell. */
 export function discoverAgents(
@@ -98,17 +88,27 @@ export function discoverAgents(
   return out;
 }
 
+/**
+ * Argv for a picker choice. Start the binary by its absolute path (as fleet does), so a spawner
+ * that started with an older or narrower PATH still finds it. Empty or "shell" gives a plain shell.
+ */
+export function agentArgv(
+  raw: string,
+  env: NodeJS.ProcessEnv = process.env,
+  which: (cmd: string) => string | null = (cmd) => Bun.which(cmd),
+): string[] {
+  const cmd = raw.trim();
+  if (cmd === "" || cmd === "shell") return [];
+  if (!discoverAgents(env, which).some((a) => a.cmd === cmd)) throw new Error("unknown agent");
+  return [which(cmd) ?? cmd];
+}
+
 export async function newSpace(b: { folder?: unknown; name?: unknown; agent?: unknown }) {
   const home = homedir();
   const folder = String(b.folder ?? "").replace(/^~(?=\/|$)/, home);
   if (!folder.startsWith(home + "/") && folder !== home) throw new Error("folder must be in your home");
   if (!(await stat(folder).catch(() => null))?.isDirectory()) throw new Error("folder not found");
-  const rawAgent = String(b.agent ?? "shell").trim();
-  const discovered = discoverAgents();
-  const argv = rawAgent === "shell" || rawAgent === ""
-    ? []
-    : AGENTS[rawAgent] ?? (discovered.some((a) => a.cmd === rawAgent) ? [rawAgent] : undefined);
-  if (!argv) throw new Error("unknown agent");
+  const argv = agentArgv(String(b.agent ?? ""));
   const name = String(b.name ?? "").trim().slice(0, 60);
   return appDo("space.new", { folder, focus: false, ...(name ? { name } : {}), ...(argv.length ? { argv } : {}) });
 }

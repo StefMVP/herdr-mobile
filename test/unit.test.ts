@@ -9,7 +9,7 @@ import { encodeMuxFrame, decodeMuxFrame, formatPastePayload } from "../shared/mu
 import { lastSaid } from "../server/peek.ts";
 import { slimTerminal, subsOf } from "../server/state.ts";
 import { observeScreen, screenForks } from "../shared/activity.js";
-import { AGENTS as SERVER_AGENTS, discoverAgents, renameSpace } from "../server/app.ts";
+import { KNOWN_AGENTS, agentArgv, discoverAgents, renameSpace } from "../server/app.ts";
 import { AGENTS, kindOf, inbox, leadOf, spaceTerminals, isUnattachedChild, placeOf, userSpaces, userTerminals, homeLink, linkPattern, findTerm, type State, type T } from "../web/src/model.ts";
 import { countBySpace } from "../shared/activity.js";
 import { mkdtempSync, mkdirSync, writeFileSync, symlinkSync, rmSync, utimesSync, readdirSync, readFileSync } from "node:fs";
@@ -261,8 +261,7 @@ test("formatPastePayload normalizes newlines and honors bracketed paste mode", (
 
 test("agent pickers put Antigravity first and match the server agent table", () => {
   expect(AGENTS[0]).toEqual({ label: "Antigravity", cmd: "agy" });
-  expect(Object.keys(SERVER_AGENTS)[0]).toBe("agy");
-  expect(Object.keys(SERVER_AGENTS)).toEqual(AGENTS.map((a) => a.cmd || "shell"));
+  expect(KNOWN_AGENTS.map((a) => a.cmd)).toEqual(AGENTS.filter((a) => a.cmd).map((a) => a.cmd));
 });
 
 test("renameSpace rejects an empty space id", async () => {
@@ -310,6 +309,14 @@ test("discoverAgents finds installed CLIs and custom HM_AGENTS without hardcodin
     (cmd) => (cmd === "agy" || cmd === "codex" ? `/usr/bin/${cmd}` : null),
   );
   expect(found.map((a) => a.cmd)).toEqual(["goose", "aider", "agy", "codex", ""]);
+});
+
+test("agentArgv starts an installed agent by its absolute path and rejects unknown agents", () => {
+  const which = (cmd: string) => (cmd === "agy" ? "/home/example/.local/share/mise/shims/agy" : null);
+  expect(agentArgv("agy", {}, which)).toEqual(["/home/example/.local/share/mise/shims/agy"]);
+  expect(agentArgv("shell", {}, which)).toEqual([]);
+  expect(agentArgv("", {}, which)).toEqual([]);
+  expect(() => agentArgv("rm", {}, which)).toThrow("unknown agent");
 });
 
 test("ReportIndex incremental cache detects added files and deleted folders", async () => {

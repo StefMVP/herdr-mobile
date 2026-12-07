@@ -820,7 +820,8 @@ function viewTerm(r: Route) {
       <button class="rbtn" id="kbd" aria-label="Keyboard">${I.kbd}</button>
       <button class="rbtn" id="cmp" aria-label="Write">${I.pen}</button>
     </div></div>`;
-  $("#bk")!.onclick = () => back("/inbox");
+  // Go to the main screen, not one step back: the system back gesture still does that.
+  $("#bk")!.onclick = () => go("/inbox");
   let term: import("./term.ts").Term | null = null;
   let closed = false;
   let lastSeen = -1;

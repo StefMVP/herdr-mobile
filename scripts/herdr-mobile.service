@@ -4,7 +4,7 @@ After=network-online.target
 
 [Service]
 WorkingDirectory=%h/herdr-mobile
-Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin
+# PATH comes from the user manager (environment.d), so agent discovery sees the same tools as a login shell.
 Environment=HM_PORT=7791
 # HM_ALLOWED_LOGINS, HM_ALLOWED_DEVICES and the other settings (see README)
 EnvironmentFile=-%h/.config/herdr-mobile/env
