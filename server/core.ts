@@ -234,6 +234,26 @@ export class Core {
     return { channel: ch, automatic: r.automatic_input === true, terminal: r.terminal };
   }
 
+  /**
+   * Attach one live terminal and check that its stream stays open, as a phone would. A stream
+   * that closes at once means this connection has bad stream state, so the caller reconnects.
+   */
+  async streamSelfTest(holdMs = 1000): Promise<{ ok: boolean; term?: string; bytes?: number; ms: number; why?: string }> {
+    const start = Date.now();
+    const t = [...this.terminals.values()].find((x) => x.state === "live");
+    if (!t) return { ok: true, ms: 0, why: "no live terminal" };
+    let bytes = 0, closed: unknown = undefined;
+    const r = await this.attach(t.address, 80, 24, { data: (b) => { bytes += b.length; }, closed: (w) => { closed = w ?? "closed"; } }, 0);
+    await Bun.sleep(holdMs);
+    this.detach(r.channel);
+    const ms = Date.now() - start;
+    if (closed !== undefined) return { ok: false, term: t.address, bytes, ms, why: `stream closed: ${JSON.stringify(closed)}` };
+    return { ok: true, term: t.address, bytes, ms };
+  }
+
+  /** End the current session; run() starts a fresh one. */
+  reconnect() { this.proc?.kill(); }
+
   detach(channel: number) {
     if (!this.streams.delete(channel)) return;
     this.detached.add(channel);

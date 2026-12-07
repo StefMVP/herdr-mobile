@@ -96,9 +96,18 @@ core.onChange(what => {
     obs.emit("core.state", { up: core.up, terminals: core.terminals.size });
     activityScreens.reset();
     pollAgentScreens();
+    if (core.up) void selfTest();
   }
   schedulePush();
 });
+// After each (re)connect, prove terminal streams work; `scripts/smoke.ts` and deploy read the result.
+let lastHeal = 0;
+async function selfTest() {
+  const limit = new Promise<never>((_, no) => setTimeout(() => no(new Error("self-test did not finish in 10 s")), 10_000));
+  const r = await Promise.race([core.streamSelfTest(), limit]).catch((e) => ({ ok: false, ms: 10_000, why: (e as Error).message }));
+  obs.emit("core.selftest", r);
+  if (!r.ok && Date.now() - lastHeal > 60_000) { lastHeal = Date.now(); core.reconnect(); }
+}
 setInterval(pollAgentScreens, SCREEN_INTERVAL);
 refreshBots();
 setInterval(() => { if (refreshBots()) schedulePush(); }, 3000);

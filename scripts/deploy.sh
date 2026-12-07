@@ -23,6 +23,7 @@ for _ in $(seq 100); do curl -s -o /dev/null "http://127.0.0.1:$port/" && break;
 started=$(systemctl --user show herdr-mobile -p ExecMainStartTimestamp --value)
 [ "$(date -d "$started" +%s)" -ge "$(stat -c %Y web/dist/index.html)" ] || { echo "deploy: the service started before the build" >&2; exit 1; }
 systemctl --user is-active -q herdr-mobile || { echo "deploy: the service is not active" >&2; exit 1; }
+bun scripts/smoke.ts --since "$(date -d "$started" +%s%3N)" || { echo "deploy: terminal streams do not work" >&2; exit 1; }
 if [ -f "$app_home/mods/t3-tabs/main.js" ]; then
   tabs_patch="$PWD/scripts/t3-tabs-activity.patch"
   (

@@ -171,8 +171,21 @@ if (/^Environment=PATH=/m.test(read("scripts/herdr-mobile.service"))) {
   fail("scripts/herdr-mobile.service", "remove Environment=PATH=; the user manager PATH (environment.d) must reach agent discovery");
 }
 
+// A restarted core numbers channels from the start again: Core must clear every per-session
+// Map/Set when a session ends, or stale entries hit new streams (stale CLOSE frames did this).
+{
+  const src = read("server/core.ts");
+  const KEEP = new Set(["terminals", "listeners"]); // replaced in ready() / kept for the process life
+  const runBody = extractBlock(src, src.indexOf("async run()"));
+  for (const [, name] of src.matchAll(/^\s+(?:private\s+)?(\w+)\s*=\s*new (?:Map|Set)\b/gm)) {
+    if (!KEEP.has(name) && !runBody.includes(`this.${name}.clear()`)) {
+      fail("server/core.ts", `run() must call this.${name}.clear() when a session ends (or add it to KEEP in scripts/lint.ts with a reason)`);
+    }
+  }
+}
+
 if (errors.length) {
   console.error("Structural lint failed:\n" + errors.map((e) => `  - ${e}`).join("\n"));
   process.exit(1);
 }
-console.log("lint ok (11 structural checks passed)");
+console.log("lint ok (12 structural checks passed)");
