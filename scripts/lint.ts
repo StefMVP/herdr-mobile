@@ -166,8 +166,13 @@ for (const file of listTs("web/src")) {
   }
 }
 
+// The unit takes PATH from the user manager (environment.d). Its own PATH hid mise tools such as agy.
+if (/^Environment=PATH=/m.test(read("scripts/herdr-mobile.service"))) {
+  fail("scripts/herdr-mobile.service", "remove Environment=PATH=; the user manager PATH (environment.d) must reach agent discovery");
+}
+
 if (errors.length) {
   console.error("Structural lint failed:\n" + errors.map((e) => `  - ${e}`).join("\n"));
   process.exit(1);
 }
-console.log("lint ok (10 structural checks passed)");
+console.log("lint ok (11 structural checks passed)");
