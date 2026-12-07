@@ -1,4 +1,4 @@
-// README media from the demo server (sample data only): banner, phone shots in both themes, and the demo animation.
+// README media from the demo server (sample data only): phone shots in both themes and the demo animation.
 // Usage: bun run build && bun scripts/demo.ts & bun scripts/readme-media.ts   -> docs/readme/
 // Needs ImageMagick and ffmpeg with libwebp.
 import { Stagehand, localBrowser } from "@browserbasehq/stagehand";
@@ -110,7 +110,11 @@ for (const t of process.env.HM_SKIP_STILLS ? [] : ["dark", "light"] as const) {
   await go(`/view?r=0&p=${encodeURIComponent("perf/index.html")}&t=${encodeURIComponent("Checkout speed: before and after")}`, "iframe", 1200);
   stills[`report-${t}`] = await snap(`report-${t}`);
 }
-for (const [name, f] of Object.entries(stills)) framed(f, join(OUT, `${name}.png`));
+for (const [name, f] of Object.entries(stills)) {
+  const png = join(tmp, `${name}-framed.png`);
+  framed(f, png);
+  run(["magick", png, "-quality", "85", join(OUT, `${name}.webp`)]);
+}
 
 // ---------- demo animation (dark) ----------
 step("anim theme");
@@ -166,33 +170,7 @@ run(["ffmpeg", "-loglevel", "error", "-y", "-f", "concat", "-safe", "0", "-i", j
   "-filter_complex", `[0:v]fps=20,scale=${W}:${H}:flags=lanczos,format=rgba,pad=${W + 2 * FB}:${H + 2 * FB}:${FB}:${FB}:color=0x00000000[p];[2:v]format=gray[m];[p][m]alphamerge,format=rgba[s];[s][1:v]overlay=0:0:format=auto`,
   "-c:v", "libwebp_anim", "-lossless", "0", "-quality", "82", "-loop", "0", join(OUT, "demo.webp")]);
 
-// ---------- banner ----------
-const img = (f: string) => `data:image/png;base64,${readFileSync(join(OUT, f)).toString("base64")}`;
-const icon = `data:image/svg+xml;base64,${readFileSync(join(import.meta.dir, "../web/public/icon.svg")).toString("base64")}`;
-await page.setViewportSize(1280, 560, { deviceScaleFactor: 2 } as any);
-await page.goto(`${base}/inbox`);
-await page.evaluate(([css, a, b, c, ic]: string[]) => {
-  document.open();
-  document.write(`<!doctype html><style>${css}
-    *{margin:0;box-sizing:border-box}body{width:1280px;height:560px;overflow:hidden;font-family:Inter;background:#0e0f11;color:#f5f5f7;position:relative}
-    .glow{position:absolute;inset:0;background:radial-gradient(700px 420px at 82% 30%,rgba(48,164,108,.22),transparent 70%),radial-gradient(600px 400px at 10% 100%,rgba(70,110,230,.16),transparent 70%)}
-    .grid{position:absolute;inset:0;background-image:linear-gradient(rgba(255,255,255,.035) 1px,transparent 1px),linear-gradient(90deg,rgba(255,255,255,.035) 1px,transparent 1px);background-size:40px 40px;mask-image:linear-gradient(90deg,#000 0,transparent 70%)}
-    .copy{position:absolute;left:88px;top:150px;width:520px}
-    .mark{display:flex;align-items:center;gap:14px;font-size:22px;font-weight:600;letter-spacing:-.01em;color:#c9c9ce}.mark img{width:44px;height:44px}
-    h1{font-size:58px;line-height:1.04;font-weight:700;letter-spacing:-.035em;margin:26px 0 18px}h1 span{color:#3dd68c}
-    p{font-size:21px;line-height:1.45;color:#a1a1aa}
-    .ph{position:absolute;width:262px;filter:drop-shadow(0 30px 50px rgba(0,0,0,.55))}
-    .p1{left:672px;top:132px}.p2{left:952px;top:76px}</style>
-    <div class="glow"></div><div class="grid"></div>
-    <div class="copy"><div class="mark"><img src="${ic}">herdr mobile</div><h1>Your agents,<br><span>in your pocket.</span></h1>
-    <p>Live terminals, voice replies and reports from your phone. Private to your Tailscale network.</p></div>
-    <img class="ph p1" src="${a}"><img class="ph p2" src="${b}">`);
-  document.close();
-}, [FONT_CSS, img("inbox-dark.png"), img("voice-dark.png"), img("report-dark.png"), icon]);
-await wait(800);
-const bannerRaw = join(tmp, "banner.png");
-writeFileSync(bannerRaw, await page.screenshot({ fullPage: false } as any));
-run(["magick", bannerRaw, "(", "+clone", "-alpha", "extract", "-fill", "black", "-colorize", "100", "-fill", "white", "-draw", "roundrectangle 0,0 %[fx:w-1],%[fx:h-1] 36,36", ")", "-alpha", "off", "-compose", "CopyOpacity", "-composite", "-strip", join(OUT, "banner.png")]);
+// The README hero is HTML: render it with `cd docs/readme/hero && design media media.toml`.
 
 console.log(`${frames.length} frames -> ${OUT}`);
 await Promise.race([sh.close(), new Promise((res) => setTimeout(res, 3000))]);

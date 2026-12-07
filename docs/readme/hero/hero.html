@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>herdr-mobile hero</title>
+<link rel="stylesheet" href="hero.css">
+<style>
+  :root { --accent: #4f46e5; --l: block; --d: none; --bezel: #16171a; }
+  @media (prefers-color-scheme: dark) { :root { --accent: #8f8af7; --l: none; --d: block; --bezel: #34353b; } }
+  body {
+    background:
+      radial-gradient(560px 380px at 76% 52%, color-mix(in oklab, var(--accent) 8%, transparent), transparent 70%),
+      var(--bg);
+  }
+  .phone { position: absolute; top: 21px; width: 246px; padding: 9px; border-radius: 42px; background: var(--bezel); box-shadow: var(--shadow), inset 0 0 0 1px rgba(255,255,255,0.12); }
+  .screen { position: relative; border-radius: 34px; overflow: hidden; height: 499px; }
+  .screen img { width: calc(100% + 16px); margin: -8px; }
+  .screen img.l { display: var(--l); }
+  .screen img.d { display: var(--d); }
+  .ring { position: absolute; border-radius: 12px; box-shadow: 0 0 0 2.5px var(--accent), 0 10px 26px -8px color-mix(in oklab, var(--accent) 60%, transparent); }
+  svg.links { position: absolute; left: 0; top: 0; width: 1280px; height: 560px; overflow: visible; }
+  .p { fill: none; stroke: var(--accent); stroke-width: 2.5; stroke-linecap: round; }
+  .dot { fill: var(--accent); }
+</style>
+</head>
+<body>
+  <section class="copy">
+    <div class="word">herdr-mobile<span>.</span></div>
+    <h1>Your coding agents on your phone.</h1>
+    <p class="sub">Watch live terminals and reply by voice, private to Tailscale.</p>
+  </section>
+
+  <div class="phone" style="left:572px">
+    <div class="screen">
+      <img class="l" src="../inbox-light.webp" alt="">
+      <img class="d" src="../inbox-dark.webp" alt="">
+      <div class="ring" style="left:8px; top:166px; width:213px; height:35px"></div>
+    </div>
+  </div>
+
+  <svg class="links" viewBox="0 0 1280 560" aria-hidden="true">
+    <circle class="dot" cx="810" cy="214" r="4.5"/>
+    <path class="p" d="M810 214 C 872 214, 864 470, 914 470"/>
+    <path d="M905 464 L915 470 L905 476" fill="none" stroke="var(--accent)" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+  </svg>
+
+  <div class="phone" style="left:920px">
+    <div class="screen">
+      <img class="l" src="../voice-light.webp" alt="">
+      <img class="d" src="../voice-dark.webp" alt="">
+      <div class="ring" style="left:5px; top:404px; width:218px; height:52px"></div>
+    </div>
+  </div>
+</body>
+</html>

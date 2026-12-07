@@ -1,18 +1,11 @@
-<p align="center">
-  <img src="docs/readme/banner.png" alt="herdr mobile: your agents, in your pocket" width="100%">
-</p>
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/readme/banner-dark.webp">
+  <img src="docs/readme/banner-light.webp" width="100%" alt="herdr-mobile inbox on a phone with the storefront space marked, and its live terminal with a dictated reply">
+</picture>
 
-<p align="center">
-  <b>Your <a href="https://herdr.dev">Herdr</a> coding agents on your phone.</b><br>
-  Watch live terminals, reply by voice and read reports. Private to your Tailscale network.
-</p>
+# herdr-mobile
 
-<p align="center">
-  <img src="https://img.shields.io/badge/license-MIT-3dd68c?style=flat-square" alt="MIT license">
-  <img src="https://img.shields.io/badge/runtime-Bun-f5f5f7?style=flat-square&logo=bun&logoColor=black" alt="Bun">
-  <img src="https://img.shields.io/badge/network-Tailscale%20only-4a7cf0?style=flat-square&logo=tailscale&logoColor=white" alt="Tailscale only">
-  <img src="https://img.shields.io/badge/app-home%20screen%20PWA-8e8e93?style=flat-square" alt="Home screen web app">
-</p>
+Your Herdr coding agents on your phone. Watch live terminals, reply by voice and read reports, private to your Tailscale network.
 
 <img align="right" width="250" src="docs/readme/demo.webp" alt="Open a space, dictate a reply to an agent, then read its report">
 
@@ -32,19 +25,19 @@ It is a web app that you add to your home screen. You do not need an app store.
 <table>
   <tr>
     <td align="center" width="25%">
-      <picture><source media="(prefers-color-scheme: dark)" srcset="docs/readme/inbox-dark.png"><img src="docs/readme/inbox-light.png" alt="Inbox with one row for each space"></picture>
+      <picture><source media="(prefers-color-scheme: dark)" srcset="docs/readme/inbox-dark.webp"><img src="docs/readme/inbox-light.webp" alt="Inbox with one row for each space"></picture>
       <br><b>Inbox</b><br><sub>Every space by state</sub>
     </td>
     <td align="center" width="25%">
-      <picture><source media="(prefers-color-scheme: dark)" srcset="docs/readme/space-dark.png"><img src="docs/readme/space-light.png" alt="A space with its lead and three agents"></picture>
+      <picture><source media="(prefers-color-scheme: dark)" srcset="docs/readme/space-dark.webp"><img src="docs/readme/space-light.webp" alt="A space with its lead and three agents"></picture>
       <br><b>Spaces</b><br><sub>Lead first, then agents</sub>
     </td>
     <td align="center" width="25%">
-      <picture><source media="(prefers-color-scheme: dark)" srcset="docs/readme/voice-dark.png"><img src="docs/readme/voice-light.png" alt="A dictated reply over a live terminal"></picture>
+      <picture><source media="(prefers-color-scheme: dark)" srcset="docs/readme/voice-dark.webp"><img src="docs/readme/voice-light.webp" alt="A dictated reply over a live terminal"></picture>
       <br><b>Voice</b><br><sub>Speak, check, send</sub>
     </td>
     <td align="center" width="25%">
-      <picture><source media="(prefers-color-scheme: dark)" srcset="docs/readme/report-dark.png"><img src="docs/readme/report-light.png" alt="An HTML report with a speed chart"></picture>
+      <picture><source media="(prefers-color-scheme: dark)" srcset="docs/readme/report-dark.webp"><img src="docs/readme/report-light.webp" alt="An HTML report with a speed chart"></picture>
       <br><b>Reports</b><br><sub>Agent reports, rendered</sub>
     </td>
   </tr>
@@ -56,7 +49,7 @@ The phone and your computer show the same agents. herdr-mobile reads the live st
 
 ## Quick start
 
-You need [Bun](https://bun.sh), [herdr-core](https://github.com/herdrdev/herdr-core) (`hc`) on the same machine, and [Tailscale](https://tailscale.com).
+You need Linux with systemd, [Bun](https://bun.sh), [herdr-core](https://github.com/herdrdev/herdr-core) (`hc`) on the same machine, and [Tailscale](https://tailscale.com).
 
 ```sh
 bun install && bun run build
@@ -156,4 +149,4 @@ The Stagehand walkthrough runs a local Chromium at phone size. It opens only the
 
 ## License
 
-MIT
+MIT. See [LICENSE](LICENSE).
