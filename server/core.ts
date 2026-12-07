@@ -52,6 +52,8 @@ export class Core {
   private replies = new Map<number, (msg: any) => void>();
   private streams = new Map<number, StreamHandler>();
   private early = new Map<number, Array<[number, Uint8Array]>>();
+  /** Channels we closed: drop their late frames instead of buffering them as early frames. */
+  private detached = new Set<number>();
   private eventChannel = -1;
   private eventTail = "";
   private seq = 0;
@@ -74,6 +76,8 @@ export class Core {
       this.streams.clear();
       for (const [, r] of this.replies) r({ error: { message: "lost the core" } });
       this.replies.clear();
+      this.early.clear(); // a new core numbers channels from the start again
+      this.detached.clear();
       await Bun.sleep(2000);
     }
   }
@@ -162,6 +166,10 @@ export class Core {
       return;
     }
     const h = this.streams.get(channel);
+    if (!h && this.detached.has(channel)) {
+      if (kind === CLOSE) this.detached.delete(channel);
+      return;
+    }
     if (!h) {
       if (!this.early.has(channel)) this.early.set(channel, []);
       this.early.get(channel)!.push([kind, payload]);
@@ -228,6 +236,7 @@ export class Core {
 
   detach(channel: number) {
     if (!this.streams.delete(channel)) return;
+    this.detached.add(channel);
     this.send(channel, CLOSE, new Uint8Array(0));
   }
 

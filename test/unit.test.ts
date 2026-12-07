@@ -1,5 +1,5 @@
 import { test, expect } from "bun:test";
-import { encode, FrameReader, applyEvent, type Terminal } from "../server/core.ts";
+import { Core, CLOSE, DATA, encode, FrameReader, applyEvent, type Terminal } from "../server/core.ts";
 import { check, authConfig, whois, clearWhoisCache, type AuthConfig } from "../server/auth.ts";
 import { EventLog } from "../server/log.ts";
 import { captureScroll, findRestoredViewportY, reattachHistoryLines, type ScrollBufferLike } from "../shared/scroll.ts";
@@ -437,4 +437,21 @@ test("EventLog rotates by size, caps file count, bounds ring buffer, and prunes 
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("a late CLOSE for a detached channel does not close a later stream on the same channel", async () => {
+  const core = new Core("unused") as any;
+  core.send = () => {};
+  core.call = async () => ({ channel: 5 });
+  const closed: string[] = [];
+  const handler = (name: string) => ({ data() {}, closed() { closed.push(name); } });
+  const first = await core.attach("t1", 80, 24, handler("first"));
+  core.detach(first.channel);
+  core.frame(5, CLOSE, new Uint8Array(0)); // the core acknowledges the detach after the handler is gone
+  // A restarted core numbers channels from the start again, so a new attach can get channel 5.
+  const got: number[] = [];
+  await core.attach("t2", 80, 24, { data(b: Uint8Array) { got.push(b.length); }, closed() { closed.push("second"); } });
+  core.frame(5, DATA, new Uint8Array(3));
+  expect(closed).toEqual([]);
+  expect(got).toEqual([3]);
 });
