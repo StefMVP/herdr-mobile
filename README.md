@@ -67,7 +67,7 @@ Open `https://<machine>.<tailnet>.ts.net:9443` on your phone, then **Share › A
 
 - The [Herdr desktop app](https://github.com/herdrdev/herdr-app) (`herdr-app`) adds **new space** and **close**. Without it, these controls do not show.
 - [Hex](https://github.com/anomalyco/hex) with Labs › Transcribe files on, and `ffmpeg`, add dictation. Without them, the mic does not show.
-- Reports are built in and need no other server. The app lists the files in the folders of `HM_REPORT_ROOTS` (default `~/reports`). Optionally set `HM_FOLIO_URL` (for example `http://127.0.0.1:7795`) to read reports from a local Folio HTTP API, falling back to `HM_REPORT_ROOTS` if unreachable.
+- Reports are built in and need no other server. The app lists the files in the folders of `HM_REPORT_ROOTS` (default `~/reports`). Optionally set `HM_FOLIO_URL` (for example `http://127.0.0.1:7795`) to read reports from a local [Folio](https://github.com/StefMVP/folio) HTTP API, falling back to `HM_REPORT_ROOTS` if unreachable.
 
 </details>
 
@@ -118,7 +118,7 @@ HM_PORT=7791
 <details>
 <summary><b>How each screen works</b></summary>
 
-- **Inbox.** Agents that report status, in this order: pinned, needs you, done, working, idle. **Leads** (the default) shows one row for each space. **All agents** shows every agent. The lead of a space has the `herdr.role=coordinator` label; without it, the lead is the first pane of the first tab. Swipe right to mark read or unread, swipe left to send Esc, hold for more actions.
+- **Inbox.** Agents that report status, in this order: pinned, needs you, done, working, idle. **Leads** (the default) shows one row for each space. **All agents** shows every agent. The lead of a space has `herdr.role=lead` or `herdr.role=coordinator`; without either label, the lead is the first pane of the first tab. Swipe right to mark read or unread, swipe left to send Esc, hold for more actions.
 - **Bots.** Bot spaces (made by `herdr-bot`) are not in the inbox or the spaces list. The **Bots** tab shows each bot with its newest summary; a tap opens its lead and marks it read. The app reads `~/.local/share/herdr-bots/state.json` (`HM_BOTS_STATE`).
 - **Spaces.** The lead first, then the other terminals. Each row shows the newest text from the agent, the git branch, and a spinner or the time of the last change.
 - **Terminal.** The live terminal (xterm.js) with a key bar. **Write** sends text and photos as one paste. The mic in **Write** dictates text.
