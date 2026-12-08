@@ -72,7 +72,7 @@ applyTheme();
 matchMedia("(prefers-color-scheme: light)").addEventListener("change", applyTheme);
 
 // ---------- this server: home folder for links, optional tools (hydrated from cache, updated over mux) ----------
-const DEFAULT_ME: MeInfo = { home: null, links: [], features: { app: false, dictate: false, botRead: false } };
+const DEFAULT_ME: MeInfo = { home: null, links: [], features: { app: false, dictate: false, botRead: false, intake: false } };
 function loadCached<X>(key: string, fallback: X): X {
   try { const raw = localStorage.getItem(key); return raw ? { ...fallback, ...JSON.parse(raw) } : fallback; } catch { return fallback; }
 }
@@ -224,6 +224,7 @@ const VIEWS: Record<string, (r: Route) => (() => void) | void> = {
 function page(tab: "inbox" | "spaces" | "bots" | "reports" | "", title: string, sub = "", leftBack = "") {
   app.innerHTML = `<div class="page" id="pg">
     <div class="bar">${leftBack ? `<button class="round left" id="bk" aria-label="Back">${I.back}</button>` : ""}
+      ${tab ? `<button class="round intake-btn" id="voice-intake" aria-label="Voice dispatch">${I.mic}</button>` : ""}
       ${tab === "inbox" || tab === "spaces" ? `<button class="round" id="plus" aria-label="New space">${I.plus}</button>` : ""}
       ${tab ? `<a class="round" href="/settings" aria-label="Settings">${I.gear}</a>` : ""}</div>
     <h1 class="big" id="bigt">${esc(title)}${sub ? `<small>${esc(sub)}</small>` : ""}</h1>
@@ -233,6 +234,7 @@ function page(tab: "inbox" | "spaces" | "bots" | "reports" | "", title: string, 
       <a href="/spaces" class="${tab === "spaces" ? "on" : ""}">${I.spaces}Spaces</a>
       <a href="/bots" id="bt" class="${tab === "bots" ? "on" : ""}" hidden>${I.bot}Bots<span id="bb"></span></a>
       <a href="/reports" class="${tab === "reports" ? "on" : ""}">${I.reports}Reports</a></nav>` : ""}`;
+  $("#voice-intake")?.addEventListener("click", () => voiceIntakeSheet());
   $("#plus")?.addEventListener("click", newSpaceSheet);
   if (leftBack) $("#bk")!.onclick = () => back(leftBack);
   const badge = () => {
@@ -280,6 +282,21 @@ function sheet(html: string, onClose?: () => void, cls = "") {
   scrim.addEventListener("click", (e) => { if (e.target === scrim) close(); });
   document.body.append(scrim);
   return { el, close };
+}
+
+// ---------- voice-to-space intake (lazy chunk) ----------
+function voiceIntakeSheet(opts?: { autoRecord?: boolean }) {
+  void import("./intake.ts").then(({ openVoiceIntakeSheet }) => openVoiceIntakeSheet({
+    sheet, post, toast, go, esc,
+    icons: { mic: I.mic, spin: I.spin },
+    canDictate: ME.features.dictate,
+    canApp: ME.features.app,
+    startMic: (ui, onText) => mic(ui, onText),
+    stopRecording: () => { if (rec && rec.mr.state === "recording") rec.mr.stop(); },
+    cancelRecording: (ui) => cancelMic(ui),
+    stopAllMic: () => stopMic(),
+    lastTranscribeEnd: () => lastTranscribeEnd,
+  }, opts));
 }
 
 // ---------- + : pick a folder and start an agent in a new space ----------
@@ -1163,7 +1180,7 @@ function compose(addr: string, deliver: (text: string) => Promise<void>, initial
         name,
         url: URL.createObjectURL(f),
         status: "uploading",
-        promise: shrink(f).then((data) => post("put", { terminal: addr, name, data })).then((r) => {
+        promise: import("./shrink.ts").then(({ shrink }) => shrink(f)).then((data) => post("put", { terminal: addr, name, data })).then((r) => {
           item.path = r.path;
           item.status = "ready";
           drawThumbs();
@@ -1371,28 +1388,6 @@ async function mic(ui: MicUI, onText: (text: string) => void) {
   };
   mr.start(250);
   rec = { mr, stream, ui, meter: meter(ctx, stream, ui.barsHost), tick, discarded: false };
-}
-async function shrink(f: File): Promise<string> {
-  const b64 = (b: Blob) => new Promise<string>((res) => { const r = new FileReader(); r.onload = () => res(String(r.result).split(",")[1]); r.readAsDataURL(b); });
-  try {
-    const bmp = await createImageBitmap(f);
-    const k = Math.min(1, 1600 / Math.max(bmp.width, bmp.height));
-    if (k === 1 && f.size < 900_000 && /png|jpe?g/.test(f.type)) { bmp.close(); return b64(f); }
-    const w = Math.round(bmp.width * k), h = Math.round(bmp.height * k);
-    let blob: Blob;
-    if (typeof OffscreenCanvas !== "undefined") {
-      const c = new OffscreenCanvas(w, h);
-      c.getContext("2d")!.drawImage(bmp, 0, 0, w, h);
-      blob = await c.convertToBlob({ type: "image/jpeg", quality: 0.8 });
-    } else {
-      const c = document.createElement("canvas");
-      c.width = w; c.height = h;
-      c.getContext("2d")!.drawImage(bmp, 0, 0, w, h);
-      blob = await new Promise<Blob>((res) => c.toBlob((b) => res(b!), "image/jpeg", 0.8));
-    }
-    bmp.close();
-    return b64(blob);
-  } catch { return b64(f); }
 }
 
 // ---------- reports ----------

@@ -10,6 +10,7 @@ import { encodeMuxFrame, decodeMuxFrame } from "../shared/mux.ts";
 import { refreshBots } from "./bots.ts";
 import { lastSaid } from "./peek.ts";
 import { closeTerminal, closeSpace, renameSpace, newSpace, folders, dictate, dictationRequest, discoverAgents, appDo } from "./app.ts";
+import { createIntakeRunner, handleIntakeRequest } from "./intake.ts";
 import { EventLog } from "./log.ts";
 import { join, extname, basename } from "node:path";
 import { stat } from "node:fs/promises";
@@ -23,7 +24,13 @@ const HOME_FILES = process.env.HM_HOME_FILES === "1";
 const LINK_PREFIXES = (process.env.HM_LINK_PREFIXES ?? "").split(",").map((s) => s.trim()).filter(Boolean);
 // Optional tools: the Herdr app (new and close space) and Hex with ffmpeg (dictation).
 const HERDR_BOT = process.env.HM_HERDR_BOT ?? "herdr-bot";
-const FEATURES = { app: !!Bun.which(process.env.HM_APP ?? "herdr-app"), dictate: !!Bun.which(process.env.HM_HEX ?? "hex") && !!Bun.which("ffmpeg"), botRead: !!Bun.which(HERDR_BOT) };
+const FEATURES = {
+  app: !!Bun.which(process.env.HM_APP ?? "herdr-app"),
+  dictate: !!Bun.which(process.env.HM_HEX ?? "hex") && !!Bun.which("ffmpeg"),
+  botRead: !!Bun.which(HERDR_BOT),
+  intake: !!Bun.which(process.env.HM_FLEET ?? "fleet"),
+};
+const intakeRunner = createIntakeRunner();
 
 const PORT = Number(process.env.HM_PORT ?? 7791);
 const DIST = join(import.meta.dir, "../web/dist");
@@ -525,6 +532,10 @@ async function handleAction(action: string, b: any, req: Request): Promise<Respo
       }
       case "space/new": if (!FEATURES.app) return json(req, { error: "needs the Herdr app (herdr-app)" }, 501);
         return json(req, await newSpace(b));
+      case "intake": {
+        const res = await handleIntakeRequest(b, intakeRunner);
+        return json(req, res.body, res.status);
+      }
       case "attach": {
         const space = (core.doc?.spaces ?? []).find((s: any) => s.id === b.space);
         if (!space) return json(req, { error: "unknown space" }, 400);

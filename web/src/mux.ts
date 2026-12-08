@@ -7,7 +7,7 @@ export type MeInfo = Me & {
   device?: string;
   core?: string | null;
   up?: boolean;
-  features: { app: boolean; dictate: boolean; botRead: boolean };
+  features: { app: boolean; dictate: boolean; botRead: boolean; intake?: boolean };
 };
 
 export type AttachParams = {

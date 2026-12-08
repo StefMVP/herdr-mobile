@@ -107,7 +107,7 @@ body{font:15px/1.5 -apple-system,system-ui,sans-serif;margin:0;padding:20px;colo
 <h2>Changes</h2><ul><li>Product images load from the CDN at the size shown.</li><li>The payment form loads after the cart paints.</li></ul>`;
 
 const json = (v: unknown) => new Response(JSON.stringify(v), { headers: { "content-type": "application/json" } });
-const demoMe = { login: "demo@example.com", device: "phone", core: "devbox", up: true, home: null, links: [], features: { app: true, dictate: true, botRead: true } };
+const demoMe = { login: "demo@example.com", device: "phone", core: "devbox", up: true, home: null, links: [], features: { app: true, dictate: true, botRead: true, intake: true } };
 for (const term of terminals) {
   const p = peek[String(term.a)];
   if (p) (term as Record<string, unknown>).peek = p;
@@ -128,6 +128,29 @@ Bun.serve<{ timer?: Timer }>({
     if (p === "/api/read") return json({ text: TRANSCRIPT.replace(/\x1b\[[0-9;]*m/g, "") });
     if (p === "/api/put") return json({ path: "/tmp/demo-photo.jpg" });
     if (p === "/api/dictate") return (await req.arrayBuffer(), await Bun.sleep(600), json({ text: DICTATED }));
+    if (p === "/api/intake" && req.method === "POST") {
+      const b = await req.json().catch(() => ({})) as Record<string, unknown>;
+      const text = String(b.text ?? "").trim();
+      const confirmSpace = typeof b.confirm_space === "string" ? b.confirm_space : "";
+      if (confirmSpace) {
+        const sp = state.spaces.find((s) => s.id === confirmSpace || s.name === confirmSpace) ?? state.spaces[0];
+        const lead = terminals.find((x) => x.space === sp.id && x.lead)?.a ?? "t1";
+        return json({ status: "routed", action: "send_to_lead", space_id: sp.id, space_name: sp.name, folder: sp.folder, lead_terminal: lead, client: "herdr-mobile", confidence: 0.99, reason: "Confirmed by user", router_source: "confirm", alternatives: [], undo_hint: null });
+      }
+      if (/ambiguous|unsure|invoice|billing or/i.test(text)) {
+        return json({
+          status: "needs_confirm", action: "confirm_space", space_id: null, space_name: null, folder: null, lead_terminal: null, client: "herdr-mobile", confidence: 0.54, reason: "Multiple spaces match", router_source: "llm", undo_hint: null,
+          alternatives: [
+            { space_id: "s1", space_name: "storefront", folder: "/home/user/code/storefront", lead_terminal: "t1", confidence: 0.54, reason: "Checkout tests" },
+            { space_id: "s2", space_name: "billing-api", folder: "/home/user/code/billing-api", lead_terminal: "t4", confidence: 0.42, reason: "Invoice PDFs" },
+          ],
+        });
+      }
+      if (/new|staging|spin up/i.test(text)) {
+        return json({ status: "created", action: "create_space", space_id: "s1", space_name: "staging-fix", folder: "/home/user/code/storefront", lead_terminal: "t1", client: "herdr-mobile", confidence: 0.91, reason: "Created new space", router_source: "llm", alternatives: [], undo_hint: "Close staging-fix" });
+      }
+      return json({ status: "routed", action: "send_to_lead", space_id: "s1", space_name: "storefront", folder: "/home/user/code/storefront", lead_terminal: "t1", client: "herdr-mobile", confidence: 0.94, reason: "Matched storefront", router_source: "llm", alternatives: [], undo_hint: null });
+    }
     if (req.method === "POST") return json({ ok: true });
     if (p.startsWith("/f/")) return new Response(REPORT, { headers: { "content-type": "text/html" } });
     const file = Bun.file(join(DIST, p === "/" ? "index.html" : p.slice(1)));
