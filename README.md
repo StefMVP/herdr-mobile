@@ -66,7 +66,7 @@ Open `https://<machine>.<tailnet>.ts.net:9443` on your phone, then **Share › A
 
 - The [Herdr desktop app](https://github.com/herdrdev/herdr-app) (`herdr-app`) adds **new space** and **close**. Without it, these controls do not show.
 - [Hex](https://github.com/anomalyco/hex) with Labs › Transcribe files on, and `ffmpeg`, add dictation. Without them, the mic does not show.
-- Reports are built in and need no other server. The app lists the files in the folders of `HM_REPORT_ROOTS` (default `~/reports`). If the folders do not exist, the Reports tab is empty.
+- Reports are built in and need no other server. The app lists the files in the folders of `HM_REPORT_ROOTS` (default `~/reports`). Optionally set `HM_FOLIO_URL` (for example `http://127.0.0.1:7795`) to read reports from a local Folio HTTP API, falling back to `HM_REPORT_ROOTS` if unreachable.
 
 </details>
 
@@ -107,6 +107,7 @@ Put the settings in `~/.config/herdr-mobile/env`. The server does not start with
 HM_ALLOWED_LOGINS=you@example.com          # required: Tailscale logins
 HM_ALLOWED_DEVICES=desk,my-phone           # required: Tailscale device names
 HM_REPORT_ROOTS=~/reports:~/code/*/reports # report folders; "*" matches one folder level (default ~/reports)
+HM_FOLIO_URL=http://127.0.0.1:7795         # optional: delegate reports to Folio HTTP API (falls back to HM_REPORT_ROOTS)
 HM_PROJECT_DIRS=~/code                     # project folder roots for New space search (default ~)
 HM_HOME_FILES=1                            # open home-folder file paths that agents print (default off)
 HM_LINK_PREFIXES=http://localhost:8766/files/  # optional: URL prefixes that also point at home files

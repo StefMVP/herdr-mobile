@@ -1,6 +1,7 @@
 import { Core, DATA, FOCUS } from "./core.ts";
 import { authConfig, check, sameOriginWrite } from "./auth.ts";
-import { ReportIndex, rootsFromEnv, resolveUnder, type Group } from "./reports.ts";
+import { resolveUnder, type Group } from "./reports.ts";
+import { createReportProvider, type ReportFileResult } from "./report-provider.ts";
 import { renderMarkdownPage, prepareHtml } from "./render.ts";
 import { slimState } from "./state.ts";
 import { activityScreens, screenTarget } from "./activity.ts";
@@ -32,14 +33,19 @@ if (!cfg.logins.size || !cfg.devices.size) {
   process.exit(1);
 }
 const core = new Core(process.env.HM_HC ?? "hc");
-const index = new ReportIndex(rootsFromEnv());
+const reports = createReportProvider({
+  onFallback: (error) => {
+    const msg = error instanceof Error ? error.message : String(error);
+    console.warn(JSON.stringify({ event: "reports.folio_fallback", reason: msg }));
+  },
+});
 const obs = new EventLog();
 const startedAt = Date.now();
 let nextConnId = 1;
 obs.startCleanup();
 core.run();
-index.refresh();
-setInterval(() => index.refresh(), 120_000);
+reports.refresh();
+setInterval(() => reports.refresh(), 120_000);
 
 // ---- live state to browsers (multiplexed WebSocket) ----
 const muxClients = new Set<Bun.ServerWebSocket<MuxWsData>>();
@@ -176,11 +182,10 @@ async function serveDist(req: Request, path: string) {
   return new Response(entry.raw, { headers: h });
 }
 
-async function serveReportFile(req: Request, url: URL, rootId: string, rel: string) {
-  const root = rootId === "h" ? (HOME_FILES ? HOME : undefined) : index.rootById(rootId);
-  if (!root) return new Response("no such root", { status: 404 });
-  if (rootId === "h" && rel.split("/").some((part) => part.startsWith("."))) return new Response("hidden", { status: 403 });
-  const full = await resolveUnder(root, rel);
+async function serveHomeFile(req: Request, url: URL, rel: string) {
+  if (!HOME_FILES) return new Response("no such root", { status: 404 });
+  if (rel.split("/").some((part) => part.startsWith("."))) return new Response("hidden", { status: 403 });
+  const full = await resolveUnder(HOME, rel);
   if (!full) return new Response("not found", { status: 404 });
   const st = await stat(full).catch(() => null);
   if (!st) return new Response("not found", { status: 404 });
@@ -191,39 +196,64 @@ async function serveReportFile(req: Request, url: URL, rootId: string, rel: stri
     return new Response("folder", { status: 404 });
   }
   const etag = `"${st.size.toString(36)}-${Math.round(st.mtimeMs).toString(36)}"`;
-  if (req.headers.get("if-none-match") === etag) return new Response(null, { status: 304, headers: { etag } });
-  const ext = extname(full).toLowerCase();
-  const base = { etag, "cache-control": "private, no-cache", "content-security-policy": REPORT_CSP };
-  const key = `${full}:${st.mtimeMs}`;
-  if ((ext === ".md" || ext === ".markdown") && !url.searchParams.has("raw")) {
+  return respondReportContent(req, url, {
+    kind: "file",
+    path: full,
+    size: st.size,
+    mtimeMs: st.mtimeMs,
+    ext: extname(full).toLowerCase(),
+    name: basename(full),
+    etag,
+    cacheKey: `${full}:${st.mtimeMs}`,
+  });
+}
+
+async function respondReportContent(req: Request, url: URL, result: ReportFileResult): Promise<Response> {
+  if (result.kind === "not_found") return new Response(result.message ?? "not found", { status: 404 });
+  if (result.kind === "redirect") return Response.redirect(result.location, 302);
+  if (req.headers.get("if-none-match") === result.etag) return new Response(null, { status: 304, headers: { etag: result.etag } });
+  const base = { etag: result.etag, "cache-control": "private, no-cache", "content-security-policy": REPORT_CSP };
+  const readText = async () => result.kind === "content" ? new TextDecoder().decode(result.bytes) : await Bun.file(result.path).text();
+  if ((result.ext === ".md" || result.ext === ".markdown") && !url.searchParams.has("raw")) {
     const theme = url.searchParams.get("theme") === "dark" ? "dark" : "light";
-    const html = renderMarkdownPage(await Bun.file(full).text(), basename(full), theme);
-    return send(req, html, "text/html; charset=utf-8", base, `md:${theme}:${key}`);
+    const html = renderMarkdownPage(await readText(), result.name, theme);
+    return send(req, html, "text/html; charset=utf-8", base, `md:${theme}:${result.cacheKey}`);
   }
-  if ((ext === ".html" || ext === ".htm") && !url.searchParams.has("raw")) {
-    return send(req, prepareHtml(await Bun.file(full).text(), HOME_FILES ? HOME.path : ""), "text/html; charset=utf-8", base, `html:${key}`);
+  if ((result.ext === ".html" || result.ext === ".htm") && !url.searchParams.has("raw")) {
+    return send(req, prepareHtml(await readText(), HOME_FILES ? HOME.path : ""), "text/html; charset=utf-8", base, `html:${result.cacheKey}`);
   }
-  const type = MIME[ext] ?? "application/octet-stream";
-  if (TEXT.test(type) && st.size < 16 << 20) return send(req, new Uint8Array(await Bun.file(full).arrayBuffer()), type, base, `raw:${key}`);
-  return new Response(Bun.file(full), { headers: { ...base, "content-type": type } });
+  const type = MIME[result.ext] ?? "application/octet-stream";
+  if (result.kind === "content") {
+    if (TEXT.test(type) && result.bytes.length < 16 << 20) return send(req, result.bytes, type, base, `raw:${result.cacheKey}`);
+    return new Response(result.bytes, { headers: { ...base, "content-type": type } });
+  }
+  if (TEXT.test(type) && result.size < 16 << 20) return send(req, new Uint8Array(await Bun.file(result.path).arrayBuffer()), type, base, `raw:${result.cacheKey}`);
+  return new Response(Bun.file(result.path), { headers: { ...base, "content-type": type } });
+}
+
+async function serveReportFile(req: Request, url: URL, rootId: string, rel: string) {
+  if (rootId === "h") return serveHomeFile(req, url, rel);
+  return respondReportContent(req, url, await reports.readFile(rootId, rel, url.pathname));
 }
 
 function slimGroup(g: Group) {
-  const r = index.rootById(g.root)!;
+  const r = reports.rootById(g.root)!;
   return { k: g.key, n: g.name, r: r.label, m: g.mtime, main: g.main && { p: g.main.p, k: g.main.kind, t: g.main.title }, d: g.docs.length, i: g.imageCount };
 }
 
-let reportsCache: { at: number; etag: string; raw: Uint8Array<ArrayBuffer>; gz: Uint8Array<ArrayBuffer> } | null = null;
+let reportsCache: { key: string; etag: string; raw: Uint8Array<ArrayBuffer>; gz: Uint8Array<ArrayBuffer> } | null = null;
 function getReportsPayload() {
-  if (reportsCache && reportsCache.at === index.scannedAt) return reportsCache;
+  const key = `${reports.source}:${reports.scannedAt}:${reports.groups.length}`;
+  if (reportsCache && reportsCache.key === key) return reportsCache;
   const body = JSON.stringify({
-    scannedAt: index.scannedAt, scanMs: index.scanMs,
-    roots: index.roots.map((r) => ({ id: r.id, label: r.label, path: r.path })),
-    groups: index.groups.map(slimGroup),
+    source: reports.source,
+    scannedAt: reports.scannedAt, scanMs: reports.scanMs,
+    roots: reports.roots.map((r) => ({ id: r.id, label: r.label, path: r.path })),
+    groups: reports.groups.map(slimGroup),
   });
   const raw = new TextEncoder().encode(body);
   const gz = Bun.gzipSync(raw, { level: 6 });
-  reportsCache = { at: index.scannedAt, etag: `"r-${index.scannedAt.toString(36)}-${index.groups.length}"`, raw, gz };
+  reportsCache = { key, etag: `"r-${reports.source}-${reports.scannedAt.toString(36)}-${reports.groups.length}"`, raw, gz };
   return reportsCache;
 }
 
@@ -290,7 +320,7 @@ const server = Bun.serve<MuxWsData>({
       }));
     }
     if (p === "/api/reports") {
-      if (!index.scannedAt || url.searchParams.has("fresh")) await index.refresh();
+      if (!reports.scannedAt || url.searchParams.has("fresh")) await reports.refresh();
       const payload = getReportsPayload();
       if (!url.searchParams.has("fresh") && req.headers.get("if-none-match") === payload.etag) {
         return new Response(null, { status: 304, headers: { etag: payload.etag, "cache-control": "private, no-cache" } });
@@ -306,9 +336,9 @@ const server = Bun.serve<MuxWsData>({
       return new Response(payload.raw, { headers: h });
     }
     if (p === "/api/reports/group") {
-      const g = await index.groupDetail(url.searchParams.get("k") ?? "");
+      const g = await reports.groupDetail(url.searchParams.get("k") ?? "");
       if (!g) return json(req, { error: "not found" }, 404);
-      return json(req, { ...slimGroup(g), path: index.rootById(g.root)!.path, docs: g.docs.slice(0, 300).map((f) => ({ p: f.p, k: f.kind, t: f.title, s: f.size, m: f.mtime })), images: g.images.map((f) => ({ p: f.p, s: f.size, m: f.mtime })) });
+      return json(req, { ...slimGroup(g), path: reports.rootById(g.root)!.path, docs: g.docs.slice(0, 300).map((f) => ({ p: f.p, k: f.kind, t: f.title, s: f.size, m: f.mtime })), images: g.images.map((f) => ({ p: f.p, s: f.size, m: f.mtime })) });
     }
     if (p === "/api/read") {
       const t = url.searchParams.get("t") ?? "";
@@ -540,4 +570,4 @@ async function handleAction(action: string, b: any, req: Request): Promise<Respo
 
 function clamp(n: any, lo: number, hi: number, d: number) { n = Number(n); return Number.isFinite(n) ? Math.max(lo, Math.min(hi, Math.round(n))) : d; }
 
-console.log(`herdr-mobile on http://127.0.0.1:${server.port} (roots: ${index.roots.length})`);
+console.log(`herdr-mobile on http://127.0.0.1:${server.port} (reports: ${reports.source}, roots: ${reports.roots.length})`);
