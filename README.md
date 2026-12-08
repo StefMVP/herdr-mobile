@@ -5,18 +5,19 @@
 
 # herdr-mobile
 
-Your Herdr coding agents on your phone. Watch live terminals, reply by voice and read reports, private to your Tailscale network.
+Your Herdr coding agents, in your pocket. Watch live terminals, answer by voice and read reports from anywhere, private to your Tailscale network.
 
 <img align="right" width="250" src="docs/readme/demo.webp" alt="Open a space, dictate a reply to an agent, then read its report">
 
 ## Why
 
-- **All your spaces at a glance.** One row for each space. A green number counts the agents at work.
-- **Talk to your agents.** Tap **Dictate**, speak, and send. The server transcribes your voice.
-- **Live terminals.** The real terminal, with a key bar for esc, ctrl, tab, arrows and ^C.
+- **Your agents keep working when you leave the desk.** See every space at a glance. A green number counts the agents still at work.
+- **Start work with one tap.** Tap the mic, say the task, and Voice Dispatch sends it to the right space. When it is not sure, it asks first.
+- **Talk instead of type.** Tap **Dictate**, speak, and send a reply to any agent.
+- **The real terminal.** Not a summary: the live terminal, with a key bar for esc, ctrl, tab, arrows and ^C.
 - **Reports, ready to read.** HTML, Markdown, PDF and images from folders you choose, newest first.
-- **Fast.** The app draws the last known state at once, then updates live over one connection.
-- **Private.** No cloud and no account. Only your Tailscale devices get in.
+- **Opens at once.** The app shows the last known state, then goes live over one connection.
+- **Only you get in.** No cloud and no account. Only your Tailscale devices.
 
 It is a web app that you add to your home screen. You do not need an app store.
 
