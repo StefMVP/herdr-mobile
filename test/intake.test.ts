@@ -3,9 +3,11 @@ import {
   buildIntakeArgv,
   FleetIntakeRunner,
   handleIntakeRequest,
+  parseIntakeResult,
   type IntakeResult,
   type IntakeRunner,
 } from "../server/intake.ts";
+import { buildConfirmChoices } from "../web/src/intake.ts";
 
 function fakeResult(overrides: Partial<IntakeResult>): IntakeResult {
   return {
@@ -203,4 +205,21 @@ test("FleetIntakeRunner returns 501 when fleet binary is absent and 502 on error
   expect(errJson.status).toBe(502);
   expect(errJson.body.status).toBe("error");
   expect(errJson.body.error).toBe("no spaces available");
+});
+
+test("real fleet intake plan output parses cleanly into confirm choices when fleet CLI is present", async () => {
+  const fleetBin = Bun.which(process.env.HM_FLEET ?? "fleet");
+  if (!fleetBin) return;
+  const proc = Bun.spawn([fleetBin, "intake", "--text", "brainstorm Q3 roadmap", "--no-llm", "--json"], {
+    stdout: "pipe",
+    stderr: "pipe",
+    stdin: "ignore",
+  });
+  const [out, code] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
+  expect(code).toBe(0);
+  const parsed = parseIntakeResult(JSON.parse(out));
+  expect(parsed).not.toBeNull();
+  expect(parsed!.status).toBe("planned");
+  const choices = buildConfirmChoices({ ...parsed!, status: "needs_confirm" });
+  expect(choices.length).toBeGreaterThan(0);
 });

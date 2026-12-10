@@ -31,6 +31,6 @@ inputs = [
   "README.md",
   "docs/**",
 ]
-run = "bun run check"
+run = "bun run check && bun run build"
 abort_on_fast_fail = true
 cost_hint_s = 5

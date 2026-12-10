@@ -55,12 +55,17 @@ for (const file of listTs("web/src")) {
 // 3. Web row builders: no localStorage reads or JSON.parse inside per-row template functions.
 {
   const app = read("web/src/app.ts");
-  for (const fn of ["rowHtml", "spaceRowHtml", "groupRow"]) {
-    const idx = app.indexOf(`function ${fn}(`);
+  const reportsView = read("web/src/reports-view.ts");
+  for (const [file, src, fn] of [
+    ["web/src/app.ts", app, "rowHtml"],
+    ["web/src/app.ts", app, "spaceRowHtml"],
+    ["web/src/reports-view.ts", reportsView, "groupRow"],
+  ] as const) {
+    const idx = src.indexOf(`function ${fn}(`);
     if (idx < 0) continue;
-    const body = extractBlock(app, idx);
+    const body = extractBlock(src, idx);
     if (/\b(?:localStorage|JSON\.parse)\b/.test(body)) {
-      fail("web/src/app.ts", `${fn}() reads localStorage/JSON.parse per row; compute once per draw`);
+      fail(file, `${fn}() reads localStorage/JSON.parse per row; compute once per draw`);
     }
   }
   // 4. No /api/me fetch waterfall on the client (me arrives on /ws/mux connect).

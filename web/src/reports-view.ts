@@ -22,10 +22,6 @@ let rcache: { at: number; etag: string; data: ReportsData } | null = (() => {
   } catch { return null; }
 })();
 
-export function cachedReportsSummary(): string {
-  return rcache ? `${rcache.data.roots.length} folders · ${rcache.data.groups.length} reports` : "…";
-}
-
 export async function reportsData(fresh = false): Promise<ReportsData> {
   if (!fresh && rcache && Date.now() - rcache.at < 30_000) return rcache.data;
   const headers: Record<string, string> = {};

@@ -159,3 +159,14 @@ test("manual reconnect resets backoff attempt and races fresh WS with forced HTT
   });
   expect(manual.effects).toContainEqual({ kind: "fetch_state", force: true });
 });
+
+test("cold-boot non-persisted pageshow does not fire redundant HTTP fallback while WS is handshaking", () => {
+  const booted = stepMux(initialMuxSnapshot(), { kind: "boot" }, 1000);
+  const ps = stepMux(booted.state, { kind: "resume", trigger: "pageshow" }, 1015);
+  expect(ps.effects.some((e) => e.kind === "fetch_state")).toBe(false);
+
+  // After being hidden, non-persisted pageshow IS a hard resume and fetches state immediately.
+  const hidden = stepMux(booted.state, { kind: "visibility_hidden" }, 1200);
+  const resumed = stepMux(hidden.state, { kind: "resume", trigger: "pageshow" }, 2500);
+  expect(resumed.effects).toContainEqual({ kind: "fetch_state", force: true });
+});
