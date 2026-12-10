@@ -116,6 +116,7 @@ test("handleIntakeRequest handles routed, created, planned, and needs_confirm", 
     confidence: 0.54,
     alternatives: [
       {
+        action: "append_existing",
         space_id: "s1",
         space_name: "storefront",
         folder: "/home/user/code/storefront",
@@ -124,12 +125,13 @@ test("handleIntakeRequest handles routed, created, planned, and needs_confirm", 
         reason: "Recent checkout work",
       },
       {
-        space_id: "s2",
-        space_name: "billing-api",
+        action: "create_space",
+        space_id: null,
+        space_name: "invoice-fix",
         folder: "/home/user/code/billing-api",
-        lead_terminal: "t4",
+        lead_terminal: null,
         confidence: 0.41,
-        reason: "Invoice overlap",
+        reason: "New space in billing-api",
       },
     ],
   });
@@ -145,6 +147,8 @@ test("handleIntakeRequest handles routed, created, planned, and needs_confirm", 
   expect(confirm.body.status).toBe("needs_confirm");
   expect(confirm.body.alternatives).toHaveLength(2);
   expect(confirm.body.alternatives[0].space_name).toBe("storefront");
+  expect(confirm.body.alternatives[0].action).toBe("append_existing");
+  expect(confirm.body.alternatives[1].action).toBe("create_space");
 });
 
 test("FleetIntakeRunner returns clean 501 when fleet intake subcommand is missing", async () => {

@@ -152,6 +152,18 @@ for (const file of listTs("web/src")) {
   if (!vvBody.includes("sheetActive()") && !vvBody.includes(".scrim")) {
     fail("web/src/term.ts", "onVV() must skip terminal resize while a .scrim sheet is open");
   }
+  const sheetIdx = app.indexOf("function sheet(");
+  const sheetBody = sheetIdx >= 0 ? extractBlock(app, sheetIdx) : "";
+  const blurIdx = sheetBody.indexOf("active.blur()");
+  const removeIdx = sheetBody.indexOf("scrim.remove()");
+  if (!sheetBody.includes("computeSheetViewport(") || blurIdx < 0 || removeIdx < 0 || blurIdx > removeIdx) {
+    fail("web/src/app.ts", "sheet() must pin via computeSheetViewport() and blur active input before scrim.remove()");
+  }
+  const renderIdx = app.indexOf("function render(");
+  const renderBody = renderIdx >= 0 ? extractBlock(app, renderIdx) : "";
+  if (renderBody.includes('.querySelectorAll(".scrim")') || !renderBody.includes("closeActiveSheet()")) {
+    fail("web/src/app.ts", "render() must close sheets via closeActiveSheet() instead of raw .scrim removal");
+  }
 }
 
 // README media: every local image exists and stays small enough to load fast on a phone.

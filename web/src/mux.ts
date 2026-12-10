@@ -1,6 +1,20 @@
 // Single persistent multiplexed WebSocket for live state, server config, and terminal channels.
+// All connection lifecycle transitions live in pure `mux-state.ts`.
 import type { State, Me } from "./model.ts";
 import { encodeMuxFrame, decodeMuxFrame } from "../../shared/mux.ts";
+import {
+  MUX_TIMINGS,
+  deriveConnStatus,
+  deriveSocketSummaryState,
+  initialMuxSnapshot,
+  stepMux,
+  type MuxConnStatus,
+  type MuxEffect,
+  type MuxEvent,
+  type MuxSnapshot,
+} from "./mux-state.ts";
+
+export type { MuxConnStatus };
 
 export type MeInfo = Me & {
   login?: string;
@@ -66,36 +80,20 @@ type PendingAck = {
 };
 
 const PASTE_TIMEOUT_MS = 2500;
-const PONG_TIMEOUT_MS = 3500;
-const CONNECT_TIMEOUT_MS = 5000;
-const RESUME_CONNECT_GRACE_MS = 3500;
-const FOCUS_FRESH_RX_MS = 4000;
-const FETCH_TIMEOUT_MS = 4000;
-const FALLBACK_DELAY_MS = 450;
-const LIVENESS_MS = 5_000;
-const STALE_MS = 30_000;
+const CONNECT_TIMEOUT_MS = MUX_TIMINGS.connectTimeoutMs;
+const FETCH_TIMEOUT_MS = MUX_TIMINGS.fetchTimeoutMs;
+const LIVENESS_MS = MUX_TIMINGS.livenessMs;
 const DIAG_MAX = 40;
 const DIAG_KEY = "hm.diag";
 
+let mux: MuxSnapshot = initialMuxSnapshot();
+let lastStatus: MuxConnStatus | null = null;
 let ws: WebSocket | null = null;
-let retry = 0;
 let retryTimer = 0;
 let connectTimer = 0;
-let connectStartedAt = 0;
-let openedAt = 0;
 let fallbackTimer = 0;
 let pongTimer = 0;
-let pongMisses = 0;
-let pingSentAt = 0;
-let lastRttMs: number | null = null;
-let reconnects = 0;
-let everOpened = false;
 let livenessTimer = 0;
-let lastRx = 0;
-let lastStateAt = 0;
-let lastResumeAt = 0;
-let wasHidden = false;
-let disconnected = true;
 let refreshCtrl: AbortController | null = null;
 let nextId = 1;
 let nextReq = 1;
@@ -105,6 +103,7 @@ let handlers: {
   onMe(me: MeInfo): void;
   onState(state: State): void;
   onDisconnect(): void;
+  onStatus?(status: MuxConnStatus): void;
 } | null = null;
 
 const diagEvents: MuxDiagEvent[] = (() => {
@@ -134,8 +133,23 @@ export function clearMuxEvents() {
 }
 
 export function muxStats(): MuxStats {
-  const state = ws?.readyState === WebSocket.OPEN ? "open" : ws?.readyState === WebSocket.CONNECTING ? "connecting" : "closed";
-  return { state, reconnects, lastRttMs };
+  const state = ws?.readyState === WebSocket.OPEN
+    ? "open"
+    : ws?.readyState === WebSocket.CONNECTING
+      ? "connecting"
+      : deriveSocketSummaryState(mux.phase);
+  return { state, reconnects: mux.reconnects, lastRttMs: mux.lastRttMs };
+}
+
+export function muxConnStatus(): MuxConnStatus {
+  return deriveConnStatus(mux);
+}
+
+function emitStatusIfChanged() {
+  const next = deriveConnStatus(mux);
+  if (next === lastStatus) return;
+  lastStatus = next;
+  handlers?.onStatus?.(next);
 }
 
 function sendJson(obj: unknown): boolean {
@@ -170,8 +184,6 @@ function clearRetryTimer() {
 
 function clearPongTimer() {
   if (pongTimer) { clearTimeout(pongTimer); pongTimer = 0; }
-  pongMisses = 0;
-  pingSentAt = 0;
 }
 
 function notifyChannelsReconnect() {
@@ -180,148 +192,6 @@ function notifyChannelsReconnect() {
     entry.reconnecting = true;
     entry.cb.onReconnect();
   }
-}
-
-function scheduleRetry() {
-  clearRetryTimer();
-  const delay = Math.min(4000, 200 * 2 ** retry++);
-  retryTimer = window.setTimeout(() => {
-    retryTimer = 0;
-    connect("retry");
-  }, delay);
-}
-
-/** Fast HTTP fallback when /ws/mux is slow to handshake or resume on mobile. */
-export async function refreshState(force = false): Promise<boolean> {
-  if (!handlers) return false;
-  if (refreshCtrl) {
-    if (!force) return false;
-    refreshCtrl.abort();
-    refreshCtrl = null;
-  }
-  const ctrl = new AbortController();
-  refreshCtrl = ctrl;
-  const abortTimer = window.setTimeout(() => ctrl.abort(), FETCH_TIMEOUT_MS);
-  const before = lastStateAt;
-  const startedAt = Date.now();
-  try {
-    const r = await fetch("/api/state", { cache: "no-store", signal: ctrl.signal });
-    if (!r.ok) { recordMuxEvent("http.err", `${r.status}`); return false; }
-    const data = await r.json() as State;
-    if (data && Array.isArray(data.spaces) && (lastStateAt === before || disconnected)) {
-      lastStateAt = Date.now();
-      disconnected = !data.up;
-      handlers.onState(data);
-    }
-    recordMuxEvent("http.ok", `${Date.now() - startedAt}ms`);
-    return true;
-  } catch {
-    recordMuxEvent("http.err", `${Date.now() - startedAt}ms`);
-    return false;
-  } finally {
-    clearTimeout(abortTimer);
-    if (refreshCtrl === ctrl) refreshCtrl = null;
-  }
-}
-
-function scheduleFallback() {
-  if (fallbackTimer) return;
-  const started = lastStateAt;
-  fallbackTimer = window.setTimeout(() => {
-    fallbackTimer = 0;
-    if (lastStateAt === started || disconnected) void refreshState();
-  }, FALLBACK_DELAY_MS);
-}
-
-function forceReconnect(reason = "reset") {
-  clearRetryTimer();
-  clearConnectTimer();
-  clearPongTimer();
-  recordMuxEvent("force_reconnect", reason);
-  const sock = ws;
-  if (sock) {
-    ws = null;
-    openedAt = 0;
-    disconnected = true;
-    try { sock.close(); } catch {}
-    rejectPendingAcks("Connection reset");
-    handlers?.onDisconnect();
-    notifyChannelsReconnect();
-  }
-  retry = 0;
-  connect(reason);
-}
-
-export function reconnectMux() {
-  forceReconnect("manual");
-  void refreshState(true);
-}
-
-function sendProbePing(fromResume: boolean) {
-  pingSentAt = Date.now();
-  if (!sendJson({ t: "ping" })) {
-    forceReconnect("ping_send_failed");
-    return;
-  }
-  pongTimer = window.setTimeout(() => {
-    pongTimer = 0;
-    pongMisses++;
-    recordMuxEvent("pong.miss", `${pongMisses}`);
-    // Tolerate one missed liveness ping during transient Tailscale rebinds before tearing down an open socket.
-    if (!fromResume && pongMisses < 2 && ws?.readyState === WebSocket.OPEN) {
-      sendProbePing(false);
-      return;
-    }
-    forceReconnect(fromResume ? "resume_pong" : "pong");
-  }, PONG_TIMEOUT_MS);
-}
-
-function probeSocket(fromResume = false, trigger = "liveness") {
-  if (!ws || ws.readyState > WebSocket.OPEN) {
-    recordMuxEvent("probe.reconnect", `${trigger} closed`);
-    retry = 0;
-    connect(trigger);
-    if (fromResume) void refreshState(true);
-    else scheduleFallback();
-    return;
-  }
-  if (ws.readyState === WebSocket.CONNECTING) {
-    if (fromResume && Date.now() - connectStartedAt > RESUME_CONNECT_GRACE_MS) {
-      forceReconnect(`${trigger}_stale_connecting`);
-      void refreshState(true);
-      return;
-    }
-    if (!connectTimer) {
-      const sock = ws;
-      connectTimer = window.setTimeout(() => {
-        connectTimer = 0;
-        if (ws === sock && sock.readyState === WebSocket.CONNECTING) forceReconnect("connect_timeout");
-      }, CONNECT_TIMEOUT_MS);
-    }
-    if (fromResume) void refreshState(true);
-    else scheduleFallback();
-    return;
-  }
-  if (fromResume && pongTimer) {
-    clearPongTimer();
-  }
-  if (pongTimer) return;
-  if (fromResume && (disconnected || Date.now() - lastStateAt > 2000)) void refreshState(true);
-  else if (disconnected || Date.now() - lastStateAt > 2000) scheduleFallback();
-  recordMuxEvent("probe.ping", trigger);
-  sendProbePing(fromResume);
-}
-
-function onResume(trigger: "visible" | "focus" | "pageshow" | "online") {
-  const now = Date.now();
-  if (trigger === "focus" && !wasHidden && !disconnected && ws?.readyState === WebSocket.OPEN && lastRx && now - lastRx < FOCUS_FRESH_RX_MS) {
-    return;
-  }
-  if (now - lastResumeAt < 250) return;
-  lastResumeAt = now;
-  const hardResume = trigger === "visible" || trigger === "online" || (trigger === "pageshow" && (wasHidden || disconnected));
-  wasHidden = false;
-  probeSocket(hardResume, trigger);
 }
 
 function sendAttach(entry: ChannelEntry) {
@@ -337,7 +207,20 @@ function sendAttach(entry: ChannelEntry) {
   });
 }
 
-function connect(reason = "init") {
+function teardownSocket(reason: string, notifyDisconnect: boolean) {
+  clearConnectTimer();
+  clearPongTimer();
+  const sock = ws;
+  if (!sock) return;
+  ws = null;
+  recordMuxEvent("force_reconnect", reason);
+  try { sock.close(); } catch {}
+  rejectPendingAcks("Connection reset");
+  if (notifyDisconnect) handlers?.onDisconnect();
+  notifyChannelsReconnect();
+}
+
+function openSocket(reason: string, timeoutMs: number) {
   clearRetryTimer();
   if (ws && (ws.readyState === WebSocket.CONNECTING || ws.readyState === WebSocket.OPEN)) return;
   const proto = location.protocol === "https:" ? "wss" : "ws";
@@ -346,29 +229,26 @@ function connect(reason = "init") {
     sock = new WebSocket(`${proto}://${location.host}/ws/mux`);
   } catch {
     recordMuxEvent("ws.error", `${reason} ctor`);
-    scheduleRetry();
+    dispatch({ kind: "ws_close", reason: "ctor" });
     return;
   }
   sock.binaryType = "arraybuffer";
   ws = sock;
-  connectStartedAt = Date.now();
+  const startedAt = Date.now();
   recordMuxEvent("ws.connect", reason);
   clearConnectTimer();
   connectTimer = window.setTimeout(() => {
     connectTimer = 0;
-    if (ws === sock && sock.readyState === WebSocket.CONNECTING) forceReconnect("connect_timeout");
-  }, CONNECT_TIMEOUT_MS);
+    if (ws === sock && sock.readyState === WebSocket.CONNECTING) {
+      dispatch({ kind: "connect_timeout" });
+    }
+  }, timeoutMs || CONNECT_TIMEOUT_MS);
 
   sock.onopen = () => {
     if (ws !== sock) return;
     clearConnectTimer();
-    retry = 0;
-    openedAt = Date.now();
-    lastRx = openedAt;
-    if (everOpened) reconnects++;
-    everOpened = true;
-    recordMuxEvent("ws.open", `${openedAt - connectStartedAt}ms`);
-    scheduleFallback();
+    recordMuxEvent("ws.open", `${Date.now() - startedAt}ms`);
+    dispatch({ kind: "ws_open" });
     for (const entry of channels.values()) {
       sendAttach(entry);
     }
@@ -376,23 +256,25 @@ function connect(reason = "init") {
 
   sock.onmessage = (e) => {
     if (ws !== sock) return;
-    lastRx = Date.now();
-    if (pongTimer) {
-      if (pingSentAt) lastRttMs = Math.max(0, lastRx - pingSentAt);
-      clearPongTimer();
-    }
+    const wasProbing = mux.phase.kind === "probing";
     if (typeof e.data !== "string") {
+      clearPongTimer();
+      dispatch({ kind: "ws_rx", isPong: false });
       const frame = decodeMuxFrame(new Uint8Array(e.data as ArrayBuffer));
       if (frame) channels.get(frame.id)?.cb.onData(frame.payload);
       return;
     }
     let m: any;
     try { m = JSON.parse(e.data); } catch { return; }
+    clearPongTimer();
+    dispatch({ kind: "ws_rx", isPong: m.t === "pong" });
+    if (m.t === "pong" && wasProbing && mux.lastRttMs != null) {
+      recordMuxEvent("pong.ok", `${mux.lastRttMs}ms`);
+      return;
+    }
     if (m.t === "state" && m.data) {
       const next = m.data as State;
-      lastStateAt = Date.now();
-      disconnected = !next.up;
-      clearFallbackTimer();
+      dispatch({ kind: "state_rx", up: !!next.up, source: "ws" });
       handlers?.onState(next);
       return;
     }
@@ -400,10 +282,6 @@ function connect(reason = "init") {
     if (m.t === "ping") {
       // Reply so upstream traffic stays active even while passively reading a terminal.
       sendJson({ t: "pong" });
-      return;
-    }
-    if (m.t === "pong") {
-      if (lastRttMs != null) recordMuxEvent("pong.ok", `${lastRttMs}ms`);
       return;
     }
     if (m.t === "ack") {
@@ -428,54 +306,145 @@ function connect(reason = "init") {
 
   sock.onclose = (ev) => {
     if (ws !== sock) return;
-    const dur = openedAt ? `${Math.round((Date.now() - openedAt) / 1000)}s` : `${Date.now() - connectStartedAt}ms`;
+    const dur = mux.phase.kind === "open" || mux.phase.kind === "probing"
+      ? `${Math.round((Date.now() - mux.phase.openedAt) / 1000)}s`
+      : `${Date.now() - startedAt}ms`;
     recordMuxEvent("ws.close", `code=${ev.code}${ev.reason ? ` ${ev.reason}` : ""} after ${dur}`);
     ws = null;
-    openedAt = 0;
-    disconnected = true;
     clearConnectTimer();
     clearPongTimer();
     rejectPendingAcks("Connection closed");
-    handlers?.onDisconnect();
-    notifyChannelsReconnect();
-    scheduleRetry();
+    dispatch({ kind: "ws_close", reason: `code=${ev.code}` });
   };
+}
+
+/** Fast HTTP fallback when /ws/mux is slow to handshake or resume on mobile. */
+export async function refreshState(force = false): Promise<boolean> {
+  if (!handlers) return false;
+  if (refreshCtrl) {
+    if (!force) return false;
+    refreshCtrl.abort();
+    refreshCtrl = null;
+  }
+  const ctrl = new AbortController();
+  refreshCtrl = ctrl;
+  const abortTimer = window.setTimeout(() => ctrl.abort(), FETCH_TIMEOUT_MS);
+  const before = mux.lastStateAt;
+  const startedAt = Date.now();
+  try {
+    const r = await fetch(`/api/state?_=${startedAt}`, { cache: "no-store", signal: ctrl.signal });
+    if (!r.ok) { recordMuxEvent("http.err", `${r.status}`); return false; }
+    const data = await r.json() as State;
+    if (data && Array.isArray(data.spaces) && (mux.lastStateAt === before || !mux.coreUp)) {
+      dispatch({ kind: "state_rx", up: !!data.up, source: "http" });
+      handlers.onState(data);
+    }
+    recordMuxEvent("http.ok", `${Date.now() - startedAt}ms`);
+    return true;
+  } catch {
+    recordMuxEvent("http.err", `${Date.now() - startedAt}ms`);
+    return false;
+  } finally {
+    clearTimeout(abortTimer);
+    if (refreshCtrl === ctrl) refreshCtrl = null;
+  }
+}
+
+function runEffect(effect: MuxEffect) {
+  switch (effect.kind) {
+    case "open_socket":
+      openSocket(effect.reason, effect.timeoutMs);
+      return;
+    case "replace_socket":
+      teardownSocket(effect.reason, effect.notifyDisconnect);
+      openSocket(effect.reason, effect.timeoutMs);
+      return;
+    case "send_ping": {
+      clearPongTimer();
+      recordMuxEvent("probe.ping", effect.trigger);
+      if (!sendJson({ t: "ping" })) {
+        dispatch({ kind: "pong_timeout" });
+        return;
+      }
+      pongTimer = window.setTimeout(() => {
+        pongTimer = 0;
+        recordMuxEvent("pong.miss", effect.hard ? "hard" : "soft");
+        dispatch({ kind: "pong_timeout" });
+      }, effect.timeoutMs);
+      return;
+    }
+    case "schedule_retry": {
+      clearRetryTimer();
+      retryTimer = window.setTimeout(() => {
+        retryTimer = 0;
+        dispatch({ kind: "retry_timer" });
+      }, effect.delayMs);
+      return;
+    }
+    case "fetch_state":
+      void refreshState(effect.force);
+      return;
+    case "schedule_fallback": {
+      if (fallbackTimer) return;
+      const started = mux.lastStateAt;
+      fallbackTimer = window.setTimeout(() => {
+        fallbackTimer = 0;
+        if (mux.lastStateAt === started || !mux.coreUp) void refreshState(false);
+      }, effect.delayMs);
+      return;
+    }
+    case "clear_fallback":
+      clearFallbackTimer();
+      return;
+    case "notify_channels_reconnect":
+      notifyChannelsReconnect();
+      return;
+    case "notify_disconnect":
+      handlers?.onDisconnect();
+      return;
+    default: {
+      const _exhaustive: never = effect;
+      return _exhaustive;
+    }
+  }
+}
+
+function dispatch(event: MuxEvent) {
+  const { state, effects } = stepMux(mux, event, Date.now());
+  mux = state;
+  for (const eff of effects) runEffect(eff);
+  emitStatusIfChanged();
+}
+
+export function reconnectMux() {
+  dispatch({ kind: "manual_reconnect" });
 }
 
 export function startMux(h: NonNullable<typeof handlers>) {
   handlers = h;
-  connect("boot");
-  scheduleFallback();
+  dispatch({ kind: "boot" });
   document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState === "visible") onResume("visible");
-    else wasHidden = true;
+    if (document.visibilityState === "visible") dispatch({ kind: "resume", trigger: "visible" });
+    else dispatch({ kind: "visibility_hidden" });
   });
   window.addEventListener("focus", () => {
-    if (document.visibilityState === "visible") onResume("focus");
+    if (document.visibilityState === "visible") dispatch({ kind: "resume", trigger: "focus" });
   });
-  window.addEventListener("pageshow", () => {
-    if (document.visibilityState === "visible") onResume("pageshow");
+  window.addEventListener("pageshow", (ev) => {
+    if (document.visibilityState !== "visible") return;
+    dispatch({ kind: "resume", trigger: ev.persisted ? "pageshow_persisted" : "pageshow" });
   });
-  window.addEventListener("online", () => onResume("online"));
+  window.addEventListener("online", () => dispatch({ kind: "resume", trigger: "online" }));
   if (!livenessTimer) {
     livenessTimer = window.setInterval(() => {
       if (document.visibilityState !== "visible") return;
-      if (!ws || ws.readyState > WebSocket.OPEN) {
-        if (!retryTimer) { retry = 0; connect("liveness"); }
-        if (disconnected) void refreshState();
+      // Reconcile if the browser dropped the socket without firing onclose.
+      if ((mux.phase.kind === "open" || mux.phase.kind === "probing") && (!ws || ws.readyState > WebSocket.OPEN)) {
+        ws = null;
+        dispatch({ kind: "ws_close", reason: "liveness_closed" });
         return;
       }
-      if (ws.readyState === WebSocket.CONNECTING) {
-        if (Date.now() - connectStartedAt > CONNECT_TIMEOUT_MS) forceReconnect("liveness_connect_timeout");
-        if (disconnected) void refreshState();
-        return;
-      }
-      if (disconnected) {
-        probeSocket(false, "liveness_disconnected");
-        void refreshState();
-        return;
-      }
-      if (lastRx && Date.now() - lastRx > STALE_MS) probeSocket(false, "liveness_stale");
+      dispatch({ kind: "liveness_tick" });
     }, LIVENESS_MS);
   }
 }
@@ -485,7 +454,7 @@ export function openChannel(params: AttachParams, cb: ChannelCallbacks): MuxChan
   const entry: ChannelEntry = { id, params: { ...params }, cb, focused: true, reconnecting: false };
   channels.set(id, entry);
   if (ws?.readyState === WebSocket.OPEN) sendAttach(entry);
-  else if (!ws || ws.readyState > WebSocket.OPEN) connect("open_channel");
+  else dispatch({ kind: "ensure_connected", reason: "open_channel" });
 
   return {
     id,
@@ -495,14 +464,14 @@ export function openChannel(params: AttachParams, cb: ChannelCallbacks): MuxChan
     },
     paste(data, enter) {
       if (ws?.readyState !== WebSocket.OPEN) {
-        probeSocket(false, "paste");
+        dispatch({ kind: "ensure_connected", reason: "paste" });
         return Promise.resolve({ ok: false, error: "Connection is reconnecting" });
       }
       const req = nextReq++;
       return new Promise<PasteResult>((resolve) => {
         const timer = window.setTimeout(() => {
           pendingAcks.delete(req);
-          forceReconnect("paste_timeout");
+          dispatch({ kind: "paste_timeout" });
           resolve({ ok: false, error: "Terminal did not respond" });
         }, PASTE_TIMEOUT_MS);
         pendingAcks.set(req, { resolve, timer });
@@ -530,7 +499,7 @@ export function openChannel(params: AttachParams, cb: ChannelCallbacks): MuxChan
       entry.params.rows = rows;
       if (history != null) entry.params.history = history;
       if (ws?.readyState === WebSocket.OPEN) sendAttach(entry);
-      else probeSocket(false, "reattach");
+      else dispatch({ kind: "ensure_connected", reason: "reattach" });
     },
     close() {
       if (!channels.delete(id)) return;

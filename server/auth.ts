@@ -53,8 +53,11 @@ export async function whois(
 async function runWhois(ip: string): Promise<any> {
   if (!/^[0-9a-fA-F:.]+$/.test(ip)) return null;
   const p = Bun.spawn(["tailscale", "whois", "--json", ip], { stdout: "pipe", stderr: "ignore" });
-  const out = await new Response(p.stdout).text();
-  if ((await p.exited) !== 0) return null;
+  let timedOut = false;
+  const timer = setTimeout(() => { timedOut = true; p.kill("SIGKILL"); }, 5000);
+  const [out, code] = await Promise.all([new Response(p.stdout).text(), p.exited]);
+  clearTimeout(timer);
+  if (timedOut || code !== 0) return null;
   try { return JSON.parse(out); } catch { return null; }
 }
 

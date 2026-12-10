@@ -15,6 +15,7 @@ export type Term = {
   paste(text: string, enter: boolean): Promise<PasteResult>;
   setMod(mod: "ctrl" | "alt", on: boolean, used: () => void): void;
   toggleKeyboard(): boolean;
+  closeKeyboard(): void;
   focusStream(on: boolean): void;
   lockScroll(): () => void;
   dispose(): void;
@@ -323,7 +324,14 @@ function createPooled(poolKey: string, addr: string, wrap: HTMLElement, o: Opts)
       p.attached = false;
       p.lastNote = message;
       p.onNote(message);
-      if (!/not found|unknown terminal|exited|closed/i.test(message)) scheduleReattach();
+      const permanent = /not found|unknown terminal|exited|finished|closed/i.test(message);
+      if (!permanent) {
+        scheduleReattach();
+      } else if (!p.host.isConnected) {
+        // Evict finished background pooled terminals so they stop spamming attach on reconnect.
+        pool.delete(p.key);
+        p.destroy();
+      }
     },
     onReconnect() {
       p.attached = false;
@@ -376,13 +384,13 @@ export function openTerm(wrap: HTMLElement, addr: string, o: Opts): Term {
     p = createPooled(poolKey, addr, wrap, o);
   }
 
+  type ViewportLock = "unlocked" | "locked" | "settling";
   let kbOpen = false;
   let timer = 0;
-  let scrollLocked = false;
-  let unlockUntil = 0;
+  let viewportLock: ViewportLock = "unlocked";
   let restoreTimer = 0;
   let userTouched = false;
-  const sheetActive = () => scrollLocked || !!document.querySelector(".scrim") || performance.now() < unlockUntil;
+  const sheetActive = () => viewportLock !== "unlocked" || !!document.querySelector(".scrim");
   const onUserTouch = () => { userTouched = true; clearTimeout(restoreTimer); };
   p!.host.addEventListener("touchstart", onUserTouch, { passive: true });
   const onResize = () => {
@@ -398,17 +406,45 @@ export function openTerm(wrap: HTMLElement, addr: string, o: Opts): Term {
   const ro = new ResizeObserver(onResize);
   ro.observe(wrap);
   const vv = window.visualViewport;
+  const syncTermViewport = () => {
+    const termEl = wrap.closest(".term") as HTMLElement | null;
+    if (!termEl) return;
+    if (!vv) {
+      termEl.style.height = "";
+      termEl.style.top = "";
+      termEl.style.transform = "";
+      return;
+    }
+    const layout = Math.max(200, Math.round(window.innerHeight || vv.height));
+    const height = Math.max(200, Math.min(layout, Math.round(vv.height)));
+    const keyboardOpen = layout - height > 100;
+    if (keyboardOpen) {
+      const top = Math.max(0, Math.min(Math.round(vv.offsetTop), layout - height));
+      termEl.style.height = `${height}px`;
+      termEl.style.top = `${top}px`;
+      termEl.style.transform = "";
+    } else {
+      termEl.style.height = "";
+      termEl.style.top = "";
+      termEl.style.transform = "";
+    }
+  };
   const onVV = () => {
     if (sheetActive()) return;
-    const termEl = wrap.closest(".term") as HTMLElement | null;
-    if (termEl && vv) {
-      termEl.style.height = `${vv.height}px`;
-      termEl.style.transform = vv.offsetTop ? `translateY(${vv.offsetTop}px)` : "";
-    }
+    syncTermViewport();
     onResize();
   };
   vv?.addEventListener("resize", onVV);
   vv?.addEventListener("scroll", onVV);
+
+  const closeKeyboard = () => {
+    const input = p!.input;
+    if (!kbOpen && document.activeElement !== input) return;
+    kbOpen = false;
+    input?.setAttribute("inputmode", "none");
+    input?.blur();
+    p!.onKeyboard?.(false);
+  };
 
   return {
     key(name) { p!.raw(KEYS[name] ?? name); },
@@ -425,7 +461,7 @@ export function openTerm(wrap: HTMLElement, addr: string, o: Opts): Term {
     toggleKeyboard() {
       const input = p!.input;
       if (!input) return false;
-      if (kbOpen) { kbOpen = false; input.blur(); input.setAttribute("inputmode", "none"); return false; }
+      if (kbOpen) { closeKeyboard(); return false; }
       kbOpen = true;
       input.blur();
       input.setAttribute("inputmode", "text");
@@ -434,10 +470,11 @@ export function openTerm(wrap: HTMLElement, addr: string, o: Opts): Term {
       input.addEventListener("blur", () => { kbOpen = false; input.setAttribute("inputmode", "none"); p!.onKeyboard?.(false); }, { once: true });
       return true;
     },
+    closeKeyboard,
     focusStream(on) { p!.channel.focus(on); },
     lockScroll() {
-      scrollLocked = true;
       clearTimeout(restoreTimer);
+      viewportLock = "locked";
       const buf = p!.term.buffer.active;
       const isNormal = buf.type === "normal";
       const wasAtBottom = buf.viewportY >= buf.baseY;
@@ -458,15 +495,20 @@ export function openTerm(wrap: HTMLElement, addr: string, o: Opts): Term {
       const openTimer = window.setTimeout(restore, 120);
       return () => {
         clearTimeout(openTimer);
-        scrollLocked = false;
-        unlockUntil = performance.now() + 450;
+        if (viewportLock !== "locked") return;
+        viewportLock = "settling";
         restore();
         requestAnimationFrame(restore);
         restoreTimer = window.setTimeout(() => {
+          restoreTimer = 0;
+          if (viewportLock !== "settling") return;
+          viewportLock = "unlocked";
+          if (!document.querySelector(".scrim")) {
+            syncTermViewport();
+            onResize();
+          }
           restore();
-          const termEl = wrap.closest(".term") as HTMLElement | null;
-          if (termEl) { termEl.style.height = ""; termEl.style.transform = ""; }
-        }, 460);
+        }, 360);
       };
     },
     dispose() {

@@ -1,7 +1,17 @@
 import "@xterm/xterm/css/xterm.css";
 import "./styles.css";
 import { type State, type T, type Space, type Node, type Kind, AGENTS, inbox, kindOf, disconnectedState, counts, activeInSpace, spaceTerminals, isUnattachedChild, ago, placeOf, homeLink, findTerm as findTermIn, linkPattern, rowTitle, terminalsIn, leadOf, type Bot, userSpaces, userTerminals, matchFolders, type FolderList } from "./model.ts";
-import { startMux, reconnectMux, muxStats, type MeInfo } from "./mux.ts";
+import { startMux, reconnectMux, muxConnStatus, type MeInfo, type MuxConnStatus } from "./mux.ts";
+import {
+  appendDraftText,
+  canSendCompose,
+  computeSheetViewport,
+  type ComposePhase,
+  type DictationTarget,
+  type MicLookState,
+  type PhotoState,
+} from "./ui-state.ts";
+import type { MicUI } from "./dictation.ts";
 
 // ---------- helpers ----------
 const $ = <E extends Element = HTMLElement>(sel: string, root: ParentNode = document) => root.querySelector(sel) as E | null;
@@ -120,6 +130,14 @@ document.addEventListener("click", (e) => {
 });
 const emptyRetry = (msg: string) => `<div class="empty">${esc(msg)}<div><button class="retry-btn" data-retry>Refresh</button></div></div>`;
 
+let connStatus: MuxConnStatus = "connecting";
+let disconnectGraceTimer = 0;
+const DISCONNECT_GRACE_MS = 2500;
+
+function clearDisconnectGrace() {
+  if (disconnectGraceTimer) { clearTimeout(disconnectGraceTimer); disconnectGraceTimer = 0; }
+}
+
 function connect() {
   startMux({
     onMe(nextMe) {
@@ -128,6 +146,7 @@ function connect() {
       for (const fn of meListeners) fn();
     },
     onState(next) {
+      if (next.up) clearDisconnectGrace();
       notice(next);
       S = next;
       persistState(next);
@@ -135,9 +154,23 @@ function connect() {
       (navigator as any).setAppBadge?.(c.needs + c.done + unreadBots().length)?.catch?.(() => {});
       redraw();
     },
+    onStatus(status) {
+      connStatus = status;
+      if (status === "connected") clearDisconnectGrace();
+      redraw();
+    },
     onDisconnect() {
-      S = disconnectedState(S);
-      for (const fn of listeners) fn();
+      connStatus = muxConnStatus();
+      // Keep cached spaces/inbox visible during brief mobile wakes; degrade stale statuses only if still offline.
+      if (!disconnectGraceTimer) {
+        disconnectGraceTimer = window.setTimeout(() => {
+          disconnectGraceTimer = 0;
+          if (muxConnStatus() === "connected") return;
+          S = disconnectedState(S);
+          redraw();
+        }, DISCONNECT_GRACE_MS);
+      }
+      redraw();
     },
   });
 }
@@ -211,9 +244,9 @@ function render() {
   const r = route();
   const key = `${r.name}:${r.arg}`;
   if (key === current) { for (const fn of listeners) fn(); return; }
+  closeActiveSheet();
   teardown?.(); teardown = null; current = key;
   listeners.clear();
-  document.querySelectorAll(".scrim").forEach((e) => e.remove());
   teardown = (VIEWS[r.name] ?? VIEWS.inbox)(r) ?? null;
 }
 const VIEWS: Record<string, (r: Route) => (() => void) | void> = {
@@ -228,6 +261,7 @@ function page(tab: "inbox" | "spaces" | "bots" | "reports" | "", title: string, 
       ${tab === "inbox" || tab === "spaces" ? `<button class="round" id="plus" aria-label="New space">${I.plus}</button>` : ""}
       ${tab ? `<a class="round" href="/settings" aria-label="Settings">${I.gear}</a>` : ""}</div>
     <h1 class="big" id="bigt">${esc(title)}${sub ? `<small>${esc(sub)}</small>` : ""}</h1>
+    ${tab ? `<button class="conn-bar" id="cbar" type="button" data-retry hidden><span class="conn-dot"></span><span id="cmsg">Reconnecting…</span><span class="conn-act">Retry</span></button>` : ""}
     <div id="main"></div></div>
     ${tab ? `<nav class="tabs">
       <a href="/inbox" class="${tab === "inbox" ? "on" : ""}">${I.inbox}Inbox<span id="ib"></span></a>
@@ -242,25 +276,94 @@ function page(tab: "inbox" | "spaces" | "bots" | "reports" | "", title: string, 
     const el = $("#ib"); if (el) el.innerHTML = c.needs ? `<span class="badge">${c.needs}</span>` : "";
     const bt = $("#bt"); if (bt) bt.hidden = !S.bots?.length && tab !== "bots";
     const bb = $("#bb"); if (bb) bb.innerHTML = n ? `<span class="badge">${n}</span>` : "";
+    const cbar = $("#cbar");
+    if (cbar) {
+      const hasEmptyRetry = !!$("#main .retry-btn");
+      const show = connStatus !== "connected" && !hasEmptyRetry;
+      cbar.hidden = !show;
+      if (show) {
+        const msg = $("#cmsg");
+        if (msg) msg.textContent = connStatus === "connecting" ? "Connecting to server…" : "Reconnecting…";
+      }
+    }
   };
   badge(); listeners.add(badge);
   return $("#main")!;
 }
+
+// ---------- explicit single-active sheet manager with iOS visualViewport pinning ----------
+type ActiveSheet = { id: number; scrim: HTMLElement; close: () => void };
+let activeSheet: ActiveSheet | null = null;
+let nextSheetId = 1;
+let postCloseResetTimer = 0;
+
+function closeActiveSheet() {
+  activeSheet?.close();
+}
+
 function sheet(html: string, onClose?: () => void, cls = "") {
+  if (postCloseResetTimer) { clearTimeout(postCloseResetTimer); postCloseResetTimer = 0; }
+  // Always close any previous sheet cleanly so listeners, scroll locks, and keyboards never leak or stack.
+  closeActiveSheet();
+  if (document.activeElement instanceof HTMLElement) {
+    document.activeElement.blur();
+  }
+
+  const id = nextSheetId++;
   const scrim = document.createElement("div");
   scrim.className = "scrim";
+  scrim.dataset.kbd = "closed";
   scrim.innerHTML = `<div class="sheet${cls ? ` ${cls}` : ""}"><div class="grab"></div>${html}</div>`;
   const el = scrim.querySelector(".sheet") as HTMLElement;
-  // Pin the sheet to visualViewport so iOS keyboards and rubber-band scrolling never slide it off screen.
+
   const vv = window.visualViewport;
-  const pin = () => {
-    if (!vv) return;
-    scrim.style.height = `${vv.height}px`;
-    scrim.style.transform = vv.offsetTop ? `translateY(${vv.offsetTop}px)` : "";
+  const settleTimers = new Set<number>();
+  const clearSettleTimers = () => {
+    for (const t of settleTimers) clearTimeout(t);
+    settleTimers.clear();
   };
-  pin();
-  vv?.addEventListener("resize", pin);
-  vv?.addEventListener("scroll", pin);
+
+  const syncViewport = () => {
+    if (!scrim.isConnected) return;
+    const focused = document.activeElement;
+    const inputFocused = focused instanceof HTMLElement
+      && scrim.contains(focused)
+      && (focused.tagName === "TEXTAREA" || focused.tagName === "INPUT");
+    const vp = computeSheetViewport({
+      layoutHeight: window.innerHeight,
+      visualHeight: vv?.height ?? window.innerHeight,
+      offsetTop: vv?.offsetTop ?? 0,
+      inputFocused,
+    });
+    scrim.style.top = `${vp.top}px`;
+    scrim.style.height = `${vp.height}px`;
+    scrim.style.transform = "";
+    scrim.dataset.kbd = vp.keyboard;
+  };
+
+  const scheduleSettleSync = () => {
+    clearSettleTimers();
+    requestAnimationFrame(syncViewport);
+    for (const ms of [80, 220, 360]) {
+      const t = window.setTimeout(() => {
+        settleTimers.delete(t);
+        syncViewport();
+      }, ms);
+      settleTimers.add(t);
+    }
+  };
+
+  const onVis = () => {
+    if (document.visibilityState === "visible") scheduleSettleSync();
+  };
+
+  vv?.addEventListener("resize", syncViewport);
+  vv?.addEventListener("scroll", syncViewport);
+  window.addEventListener("resize", syncViewport);
+  document.addEventListener("visibilitychange", onVis);
+  el.addEventListener("focusin", scheduleSettleSync);
+  el.addEventListener("focusout", scheduleSettleSync);
+
   // Block touchmove on the backdrop and non-scrollable sheet regions so iOS cannot drag the sheet off screen.
   scrim.addEventListener("touchmove", (e) => {
     const target = e.target as HTMLElement | null;
@@ -269,18 +372,38 @@ function sheet(html: string, onClose?: () => void, cls = "") {
     if (scrollable && scrollable.scrollHeight > scrollable.clientHeight) return;
     if (el.scrollHeight <= el.clientHeight) e.preventDefault();
   }, { passive: false });
-  let closed = false;
+
+  let phase: "open" | "closed" = "open";
   const close = () => {
-    if (closed) return;
-    closed = true;
-    vv?.removeEventListener("resize", pin);
-    vv?.removeEventListener("scroll", pin);
+    if (phase === "closed") return;
+    phase = "closed";
+    if (activeSheet?.id === id) activeSheet = null;
+    clearSettleTimers();
+    vv?.removeEventListener("resize", syncViewport);
+    vv?.removeEventListener("scroll", syncViewport);
+    window.removeEventListener("resize", syncViewport);
+    document.removeEventListener("visibilitychange", onVis);
+    el.removeEventListener("focusin", scheduleSettleSync);
+    el.removeEventListener("focusout", scheduleSettleSync);
+    // Blur any focused input inside the sheet BEFORE removing the DOM node so iOS dismisses the keyboard cleanly.
+    const active = document.activeElement;
+    if (active instanceof HTMLElement && scrim.contains(active)) {
+      active.blur();
+    }
     scrim.remove();
     if (window.scrollY || window.scrollX) window.scrollTo(0, 0);
     onClose?.();
+    postCloseResetTimer = window.setTimeout(() => {
+      postCloseResetTimer = 0;
+      if (!activeSheet && (window.scrollY || window.scrollX)) window.scrollTo(0, 0);
+    }, 320);
   };
+
+  activeSheet = { id, scrim, close };
   scrim.addEventListener("click", (e) => { if (e.target === scrim) close(); });
   document.body.append(scrim);
+  syncViewport();
+  scheduleSettleSync();
   return { el, close };
 }
 
@@ -288,14 +411,9 @@ function sheet(html: string, onClose?: () => void, cls = "") {
 function voiceIntakeSheet(opts?: { autoRecord?: boolean }) {
   void import("./intake.ts").then(({ openVoiceIntakeSheet }) => openVoiceIntakeSheet({
     sheet, post, toast, go, esc,
-    icons: { mic: I.mic, spin: I.spin },
+    icons: { mic: I.mic, spin: I.spin, kbd: I.kbd, retry: I.retry },
     canDictate: ME.features.dictate,
     canApp: ME.features.app,
-    startMic: (ui, onText) => mic(ui, onText),
-    stopRecording: () => { if (rec && rec.mr.state === "recording") rec.mr.stop(); },
-    cancelRecording: (ui) => cancelMic(ui),
-    stopAllMic: () => stopMic(),
-    lastTranscribeEnd: () => lastTranscribeEnd,
   }, opts));
 }
 
@@ -558,8 +676,11 @@ function renameSpaceFlow(id: string) {
     <div class="crow"><button class="btn ghost ctool" id="rcancel">Cancel</button><button class="btn csend" id="rsave">Save</button></div>`);
   const input = $("#rn", el) as HTMLInputElement;
   const saveBtn = $("#rsave", el) as HTMLButtonElement;
-  input.focus({ preventScroll: true });
-  input.select();
+  requestAnimationFrame(() => {
+    if (!input.isConnected) return;
+    input.focus({ preventScroll: true });
+    input.select();
+  });
   const submit = async () => {
     const name = input.value.trim();
     if (!name || name === sp.name) { close(); return; }
@@ -799,14 +920,10 @@ function viewSpace(r: Route) {
   return () => { meListeners.delete(syncTrash); };
 }
 async function spaceReports(sp: Space) {
-  const data = await reportsData();
   const el = $("#sr");
   if (!el) return;
-  const folder = sp.folder.replace(/\/$/, "");
-  const roots = new Set(data.roots.filter((r) => r.path === folder || r.path.startsWith(folder + "/")).map((r) => r.id));
-  const hits = data.groups.filter((g) => roots.has(rootIdOf(g)));
-  const pinned = pins();
-  el.innerHTML = hits.length ? `<div class="group" style="margin-top:8px">${hits.slice(0, 150).map((g) => groupRow(g, pinned)).join("")}</div>` : `<div class="empty">No reports under this folder.</div>`;
+  const { renderSpaceReports } = await import("./reports-view.ts");
+  await renderSpaceReports(sp, el, esc);
 }
 
 // ---------- terminal ----------
@@ -955,6 +1072,7 @@ function viewTerm(r: Route) {
   $("#kbd")!.onclick = () => { const on = term?.toggleKeyboard() ?? false; $("#kbd")!.classList.toggle("on", on); };
   $("#cmp")!.onclick = () => {
     const addr = findTerm(key)?.a ?? key;
+    term?.closeKeyboard();
     const unlockScroll = term?.lockScroll();
     compose(addr, async (text) => {
       const res = term ? await term.paste(text, true) : { ok: false, error: "Terminal is loading" };
@@ -962,7 +1080,7 @@ function viewTerm(r: Route) {
       await post("send", { terminal: addr, text });
     }, "", unlockScroll);
   };
-  return () => { closed = true; stopMic(); term?.dispose(); document.removeEventListener("visibilitychange", onVis); };
+  return () => { closed = true; closeActiveSheet(); term?.dispose(); document.removeEventListener("visibilitychange", onVis); };
 }
 
 function openLink(text: string) {
@@ -989,9 +1107,7 @@ type PhotoItem = {
   id: number;
   name: string;
   url: string;
-  status: "uploading" | "ready" | "error";
-  path?: string;
-  promise: Promise<string>;
+  state: PhotoState;
 };
 
 const LAST_MSG_KEY = "hm.lastMsg";
@@ -1010,12 +1126,18 @@ function saveLastMsg(text: string) {
   try { localStorage.setItem(LAST_MSG_KEY, JSON.stringify({ text: trimmed, at: Date.now() })); } catch {}
 }
 
+let dictationMod: typeof import("./dictation.ts") | null = null;
+const loadDictation = () => dictationMod ? Promise.resolve(dictationMod) : import("./dictation.ts").then((m) => (dictationMod = m));
+
 function compose(addr: string, deliver: (text: string) => Promise<void>, initial = "", onDone?: () => void) {
   const dk = `draft:${addr}`;
+  const target: DictationTarget = { kind: "compose", addr, draftKey: dk };
+  const dictHost = { toast, saveLastMsg };
   const files: PhotoItem[] = [];
   let nextPhotoId = 1;
-  let micState: MicState = "idle";
-  let sending = false;
+  let micState: MicLookState = "idle";
+  let composePhase: ComposePhase = { kind: "editing" };
+  let ui: MicUI | null = null;
   const draft = [localStorage.getItem(dk) ?? "", initial].filter(Boolean).join(" ");
   const { el, close } = sheet(`<div class="compose">
     <textarea id="ta" placeholder="Message" enterkeyhint="send">${esc(draft)}</textarea>
@@ -1036,16 +1158,12 @@ function compose(addr: string, deliver: (text: string) => Promise<void>, initial
         </button>
       </div>
     </div></div>`, () => {
-    stopMic();
+    if (ui) dictationMod?.detachMic(ui);
     for (const f of files) URL.revokeObjectURL(f.url);
     onDone?.();
   }, "compose-sheet");
   const ta = $("#ta", el) as HTMLTextAreaElement;
   if (initial) localStorage.setItem(dk, draft);
-  // Keep the keyboard closed by default for dictation; close any active terminal keyboard.
-  if (document.activeElement instanceof HTMLElement && document.activeElement !== ta) {
-    document.activeElement.blur();
-  }
   const ckbd = $("#ckbd", el) as HTMLButtonElement;
   const syncKbd = (on: boolean) => {
     ckbd.classList.toggle("on", on);
@@ -1068,12 +1186,18 @@ function compose(addr: string, deliver: (text: string) => Promise<void>, initial
   const recov = $("#recov", el)!;
 
   const syncSend = () => {
-    const busy = sending || micState === "rec" || micState === "busy";
-    const hasContent = ta.value.trim().length > 0 || files.length > 0;
-    send.disabled = busy || !hasContent;
+    const phase = dictationMod?.currentDictationPhase() ?? { kind: "idle" as const };
+    send.disabled = !canSendCompose(composePhase, phase, target, ta.value, files.length)
+      || micState === "rec"
+      || micState === "busy";
+    switch (composePhase.kind) {
+      case "editing": send.textContent = "Send"; break;
+      case "uploading": send.textContent = "Uploading…"; break;
+      case "sending": send.textContent = "Sending…"; break;
+      default: { const _exhaustive: never = composePhase; return _exhaustive; }
+    }
   };
 
-  let ui: MicUI | null = null;
   const drawRecover = () => {
     const activeMic = micState === "rec" || micState === "busy";
     recov.classList.toggle("dim", activeMic);
@@ -1101,9 +1225,12 @@ function compose(addr: string, deliver: (text: string) => Promise<void>, initial
   };
 
   const drawThumbs = () => {
-    thumbs.innerHTML = files.map((f) => `<div class="thumb ${f.status === "uploading" ? "up" : f.status === "error" ? "err" : ""}" data-pid="${f.id}">
-      <img src="${f.url}" alt="">${f.status === "uploading" ? `<span class="tspin">${I.spin}</span>` : ""}
-      <button class="x" type="button" data-rm="${f.id}" aria-label="Remove">×</button></div>`).join("");
+    thumbs.innerHTML = files.map((f) => {
+      const cls = f.state.kind === "uploading" ? "up" : f.state.kind === "error" ? "err" : "";
+      return `<div class="thumb ${cls}" data-pid="${f.id}">
+        <img src="${f.url}" alt="">${f.state.kind === "uploading" ? `<span class="tspin">${I.spin}</span>` : ""}
+        <button class="x" type="button" data-rm="${f.id}" aria-label="Remove">×</button></div>`;
+    }).join("");
     syncSend();
   };
   thumbs.addEventListener("click", (e) => {
@@ -1118,7 +1245,7 @@ function compose(addr: string, deliver: (text: string) => Promise<void>, initial
 
   const onText = (text: string) => {
     saveLastMsg(text);
-    ta.value = [ta.value.trim(), text].filter(Boolean).join(" ");
+    ta.value = appendDraftText(ta.value, text);
     localStorage.setItem(dk, ta.value);
     ta.scrollTop = ta.scrollHeight;
     syncSend();
@@ -1128,12 +1255,12 @@ function compose(addr: string, deliver: (text: string) => Promise<void>, initial
   recov.addEventListener("click", async (e) => {
     const act = ((e.target as HTMLElement).closest("[data-recov]") as HTMLElement | null)?.dataset.recov;
     if (!act) return;
-    if (act === "retry" && ui) { transcribe(ui, onText); return; }
-    if (act === "discard" && ui) { await clearAudio(); micLook(ui, "idle"); toast("Recording discarded"); return; }
+    if (act === "retry" && ui) { void loadDictation().then((d) => d.retryMicAudio(ui!, onText, dictHost)); return; }
+    if (act === "discard" && ui) { await loadDictation().then((d) => d.discardMicAudio(ui!, dictHost)); return; }
     if (act === "repaste") {
       const last = loadLastMsg();
       if (!last) return;
-      ta.value = [ta.value.trim(), last].filter(Boolean).join(" ");
+      ta.value = appendDraftText(ta.value, last);
       localStorage.setItem(dk, ta.value);
       ta.scrollTop = ta.scrollHeight;
       syncSend();
@@ -1149,20 +1276,21 @@ function compose(addr: string, deliver: (text: string) => Promise<void>, initial
       timeEl: $("#mtime", el)!,
       stopBtn: $("#mstop", el) as HTMLButtonElement,
       cancelBtn: $("#mcancel", el) as HTMLButtonElement,
+      target,
       onState(next) {
         micState = next;
         syncSend();
         drawRecover();
       },
     };
+    void loadDictation().then((d) => { if (ui && ui.btn.isConnected) d.attachMic(ui, onText, dictHost); });
     cmic.onclick = () => {
-      if (Date.now() - lastTranscribeEnd < 400) return;
+      if (dictationMod && Date.now() - dictationMod.lastTranscribeEnd() < 400) return;
       ta.blur();
-      mic(ui!, onText);
+      void loadDictation().then((d) => { if (ui && ui.btn.isConnected) void d.startMic(ui, onText, dictHost); });
     };
-    ui.stopBtn.onclick = () => { if (rec && rec.mr.state === "recording") rec.mr.stop(); };
-    ui.cancelBtn.onclick = () => { cancelMic(ui!); };
-    pendingAudio().then((b) => { if (b && cmic.isConnected && !rec) micLook(ui!, "retry"); });
+    ui.stopBtn.onclick = () => { dictationMod?.stopRecordingNow(); };
+    ui.cancelBtn.onclick = () => { if (ui) dictationMod?.cancelMic(ui); };
   }
   syncSend();
   drawRecover();
@@ -1179,17 +1307,18 @@ function compose(addr: string, deliver: (text: string) => Promise<void>, initial
         id: nextPhotoId++,
         name,
         url: URL.createObjectURL(f),
-        status: "uploading",
-        promise: import("./shrink.ts").then(({ shrink }) => shrink(f)).then((data) => post("put", { terminal: addr, name, data })).then((r) => {
-          item.path = r.path;
-          item.status = "ready";
-          drawThumbs();
-          return r.path as string;
-        }, (err) => {
-          item.status = "error";
-          drawThumbs();
-          throw err;
-        }),
+        state: {
+          kind: "uploading",
+          promise: import("./shrink.ts").then(({ shrink }) => shrink(f)).then((data) => post("put", { terminal: addr, name, data })).then((r) => {
+            item.state = { kind: "ready", path: r.path as string };
+            drawThumbs();
+            return r.path as string;
+          }, (err) => {
+            item.state = { kind: "error", message: (err as Error).message || "Upload failed" };
+            drawThumbs();
+            throw err;
+          }),
+        },
       };
       files.push(item);
     }
@@ -1197,13 +1326,23 @@ function compose(addr: string, deliver: (text: string) => Promise<void>, initial
   };
 
   send.onclick = async () => {
-    if (sending || send.disabled) return;
-    const hasPending = files.some((f) => f.status === "uploading");
-    sending = true;
-    send.disabled = true;
-    send.textContent = hasPending ? "Uploading…" : "Sending…";
+    if (composePhase.kind !== "editing" || send.disabled) return;
+    const hasPending = files.some((f) => f.state.kind === "uploading");
+    composePhase = hasPending ? { kind: "uploading" } : { kind: "sending" };
+    syncSend();
     try {
-      const paths = files.length ? await Promise.all(files.map((f) => f.path ? Promise.resolve(f.path) : f.promise)) : [];
+      const paths = files.length
+        ? await Promise.all(files.map((f) => {
+            switch (f.state.kind) {
+              case "ready": return Promise.resolve(f.state.path);
+              case "uploading": return f.state.promise;
+              case "error": return Promise.reject(new Error(f.state.message));
+              default: { const _exhaustive: never = f.state; return _exhaustive; }
+            }
+          }))
+        : [];
+      composePhase = { kind: "sending" };
+      syncSend();
       const full = [ta.value.trim(), ...paths].filter(Boolean).join(" ");
       if (full) {
         saveLastMsg(full);
@@ -1213,362 +1352,51 @@ function compose(addr: string, deliver: (text: string) => Promise<void>, initial
       close();
     } catch (err) {
       toast(`Could not send: ${(err as Error).message}`);
-      sending = false;
-      send.textContent = "Send";
+      composePhase = { kind: "editing" };
       syncSend();
     }
   };
 }
 
-// ---------- dictation: record on the phone, transcribe on the server with the model selected in Hex ----------
-type MicUI = {
-  sheet: HTMLElement;
-  btn: HTMLElement;
-  barsHost: HTMLElement;
-  timeEl: HTMLElement;
-  stopBtn: HTMLButtonElement;
-  cancelBtn: HTMLButtonElement;
-  onState?: (state: MicState) => void;
-};
-let rec: { mr: MediaRecorder; stream: MediaStream; ui: MicUI; meter: () => void; tick: number; discarded: boolean } | null = null;
-let lastTranscribeEnd = 0;
-type MicState = "idle" | "rec" | "busy" | "retry";
-function micLook(ui: MicUI, state: MicState) {
-  const { sheet: sh, btn, stopBtn, cancelBtn } = ui;
-  sh.classList.toggle("listening", state === "rec" || state === "busy");
-  sh.classList.toggle("busy", state === "busy");
-  btn.classList.toggle("busy", state === "busy");
-  btn.dataset.state = state === "rec" ? "recording" : state;
-  btn.setAttribute("aria-label", { idle: "Dictate", rec: "Stop dictation", busy: "Transcribing", retry: "Dictate" }[state]);
-  stopBtn.disabled = state === "busy";
-  stopBtn.setAttribute("aria-label", state === "busy" ? "Transcribing" : "Stop dictation");
-  cancelBtn.hidden = state === "busy";
-  ui.onState?.(state);
-}
-const audioDb = () => new Promise<IDBDatabase>((res, rej) => {
-  const r = indexedDB.open("hm-dictation", 1);
-  r.onupgradeneeded = () => r.result.createObjectStore("audio");
-  r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error);
-});
-async function audioTx<T>(mode: IDBTransactionMode, fn: (s: IDBObjectStore) => IDBRequest): Promise<T | undefined> {
-  try {
-    const db = await audioDb();
-    try {
-      return await new Promise<T>((res, rej) => {
-        const tx = db.transaction("audio", mode);
-        const request = fn(tx.objectStore("audio"));
-        tx.oncomplete = () => res(request.result);
-        tx.onabort = () => rej(tx.error);
-      });
-    } finally { db.close(); }
-  } catch { return undefined; }
-}
-const HAS_AUDIO_KEY = "hm.hasAudio";
-const keepAudio = (b: Blob) => { try { localStorage.setItem(HAS_AUDIO_KEY, "1"); } catch {} return audioTx("readwrite", (s) => s.put(b, "pending")); };
-const pendingAudio = () => localStorage.getItem(HAS_AUDIO_KEY) === "1" ? audioTx<Blob>("readonly", (s) => s.get("pending")) : Promise.resolve(undefined);
-const clearAudio = () => { try { localStorage.removeItem(HAS_AUDIO_KEY); } catch {} return audioTx("readwrite", (s) => s.delete("pending")); };
-/** Sends the kept recording; tries twice. On failure the recording stays and the button offers a retry. */
-async function transcribe(ui: MicUI, onText: (text: string) => void, fresh?: Blob) {
-  micLook(ui, "busy");
-  const blob = fresh ?? await pendingAudio();
-  if (!blob) return micLook(ui, "idle");
-  let last = "";
-  for (let i = 0; i < 2; i++) {
-    if (i) await new Promise((r) => setTimeout(r, 1200));
-    if (!ui.btn.isConnected) return;
-    try {
-      const r = await fetch("/api/dictate", { method: "POST", headers: { "x-hm": "1", "content-type": blob.type || "audio/mp4" }, body: blob });
-      const j: unknown = await r.json().catch(() => null);
-      if (!r.ok) {
-        last = j && typeof j === "object" && "error" in j && typeof j.error === "string" ? j.error : `HTTP ${r.status}`;
-        if (r.status < 500 && r.status !== 408 && r.status !== 429) break;
-      } else if (j && typeof j === "object" && "text" in j && typeof j.text === "string") {
-        if (!ui.btn.isConnected) return;
-        if (j.text) onText(j.text); else toast("No speech heard");
-        void clearAudio();
-        lastTranscribeEnd = Date.now();
-        return micLook(ui, "idle");
-      } else {
-        last = "Transcription returned no result";
-      }
-    } catch (err) { last = (err as Error).message; }
-  }
-  if (!ui.btn.isConnected) return;
-  lastTranscribeEnd = Date.now();
-  micLook(ui, "retry");
-  toast(`Transcription failed: ${last}. Tap Retry audio to try again.`);
-}
-/** Moves the level bars with the voice. Returns a stop function. */
-function meter(ctx: AudioContext, stream: MediaStream, host: HTMLElement) {
-  const an = ctx.createAnalyser();
-  an.fftSize = 256; an.smoothingTimeConstant = 0.55;
-  ctx.createMediaStreamSource(stream).connect(an);
-  const buf = new Uint8Array(an.frequencyBinCount);
-  const bars = Array.from(host.querySelectorAll<HTMLElement>("i"));
-  const mid = (bars.length - 1) / 2;
-  const shape = bars.map((_, i) => 1 - Math.abs(i - mid) / (mid + 1.5));
-  let raf = 0;
-  const tick = () => {
-    an.getByteTimeDomainData(buf);
-    let sum = 0;
-    for (const v of buf) sum += ((v - 128) / 128) ** 2;
-    const level = Math.min(1, Math.sqrt(sum / buf.length) * 5.5);
-    bars.forEach((b, i) => { b.style.transform = `scaleY(${Math.max(0.14, level * shape[i] * (0.78 + Math.random() * 0.44))})`; });
-    raf = requestAnimationFrame(tick);
-  };
-  tick();
-  return () => { cancelAnimationFrame(raf); bars.forEach((b) => { b.style.transform = "scaleY(.15)"; }); ctx.close().catch(() => {}); };
-}
-// Keep the acquired mic stream warm within a compose session so follow-up dictations start at once.
-let warm: MediaStream | null = null;
-const live = (st: MediaStream | null) => !!st && st.getAudioTracks().some((t) => t.readyState === "live");
-function coolMic() { warm?.getTracks().forEach((t) => t.stop()); warm = null; }
-function cancelMic(ui: MicUI) {
-  if (micStarting) { micCancel = true; micLook(ui, "idle"); return; }
-  if (rec) {
-    rec.discarded = true;
-    clearInterval(rec.tick);
-    rec.mr.onstop = null;
-    if (rec.mr.state === "recording") rec.mr.stop();
-    rec.meter();
-    rec = null;
-  }
-  micLook(ui, "idle");
-}
-function stopMic() {
-  if (micStarting) micCancel = true;
-  if (rec) {
-    clearInterval(rec.tick);
-    rec.mr.onstop = null;
-    if (rec.mr.state === "recording") rec.mr.stop();
-    rec.meter();
-    micLook(rec.ui, "idle");
-    rec = null;
-  }
-  coolMic();
-}
-let micStarting = false, micCancel = false;
-async function mic(ui: MicUI, onText: (text: string) => void) {
-  if (rec) { if (rec.mr.state === "recording") rec.mr.stop(); return; }
-  if (micStarting || ui.btn.classList.contains("busy")) return;
-  if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined") return toast("This browser cannot record audio");
-  const ctx = new AudioContext();
-  ctx.resume().catch(() => {});
-  let stream: MediaStream;
-  micStarting = true; micCancel = false;
-  if (live(warm)) stream = warm!;
-  else {
-    try { stream = await navigator.mediaDevices.getUserMedia({ audio: true }); }
-    catch { micStarting = false; ctx.close().catch(() => {}); micLook(ui, "idle"); return toast("Microphone access was refused"); }
-    warm = stream;
-  }
-  micStarting = false;
-  if (micCancel || !ui.btn.isConnected) { if (!ui.btn.isConnected) coolMic(); ctx.close().catch(() => {}); micLook(ui, "idle"); return; }
-  ctx.resume().catch(() => {});
-  ui.timeEl.textContent = "0:00";
-  micLook(ui, "rec");
-  const mr = new MediaRecorder(stream, { audioBitsPerSecond: 24_000 });
-  const chunks: Blob[] = [];
-  const startedAt = Date.now();
-  const tick = window.setInterval(() => {
-    const s = Math.floor((Date.now() - startedAt) / 1000);
-    ui.timeEl.textContent = `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
-  }, 250);
-  mr.ondataavailable = (e) => { if (e.data.size) chunks.push(e.data); };
-  mr.onstop = async () => {
-    const wasDiscarded = rec?.discarded;
-    clearInterval(tick);
-    rec?.meter();
-    rec = null;
-    if (wasDiscarded) return;
-    const blob = new Blob(chunks, { type: mr.mimeType || "audio/mp4" });
-    // Save to IndexedDB in parallel with the upload so persistence adds 0 ms to transcription latency.
-    void keepAudio(blob);
-    await transcribe(ui, onText, blob);
-  };
-  mr.start(250);
-  rec = { mr, stream, ui, meter: meter(ctx, stream, ui.barsHost), tick, discarded: false };
-}
-
-// ---------- reports ----------
-type GroupRow = { k: string; n: string; r: string; m: number; main: { p: string; k: string; t?: string } | null; d: number; i: number };
-type ReportsData = { scannedAt: number; roots: { id: string; label: string; path: string }[]; groups: GroupRow[] };
-let rcache: { at: number; etag: string; data: ReportsData } | null = (() => {
-  try {
-    const raw = localStorage.getItem("hm.reports");
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as { etag?: string; data?: ReportsData };
-    return parsed?.data ? { at: 0, etag: parsed.etag ?? "", data: parsed.data } : null;
-  } catch { return null; }
-})();
-async function reportsData(fresh = false): Promise<ReportsData> {
-  if (!fresh && rcache && Date.now() - rcache.at < 30_000) return rcache.data;
-  const headers: Record<string, string> = {};
-  if (!fresh && rcache?.etag) headers["if-none-match"] = rcache.etag;
-  const r = await fetch(`/api/reports${fresh ? "?fresh=1" : ""}`, { headers });
-  if (r.status === 304 && rcache) { rcache.at = Date.now(); return rcache.data; }
-  const data = await r.json();
-  const etag = r.headers.get("etag") ?? "";
-  rcache = { at: Date.now(), etag, data };
-  try { localStorage.setItem("hm.reports", JSON.stringify({ etag, data })); } catch {}
-  return data;
-}
-const pins = () => new Set<string>(JSON.parse(localStorage.getItem("report.pins") ?? "[]"));
-const rootIdOf = (g: { k: string }) => g.k.slice(0, g.k.indexOf(":"));
-const viewHref = (root: string, p: string, t?: string) => `/view?r=${encodeURIComponent(root)}&p=${encodeURIComponent(p)}${t ? `&t=${encodeURIComponent(t)}` : ""}`;
-function groupRow(g: GroupRow, pinned: Set<string>) {
-  const kind = g.main?.k ?? "img";
-  const title = g.main?.t && g.main.t !== g.n ? g.main.t : "";
-  const href = g.main ? viewHref(rootIdOf(g), g.main.p, g.main.t) : `/reports/g?k=${encodeURIComponent(g.k)}`;
-  const n = g.d + g.i;
-  return `<div class="row"><span class="kind ${kind}">${kind.toUpperCase()}</span>
-    <a class="rb" href="${href}"><div class="l1"><b>${pinned.has(g.k) ? '<span class="pinmark">●</span>' : ""}${esc(title || g.n)}</b></div>
-    <div class="l2">${title ? `${esc(g.n)} · ` : ""}${esc(g.r)} · ${ago(g.m)}</div></a>
-    ${n > 1 ? `<a class="more" href="/reports/g?k=${encodeURIComponent(g.k)}">${n} ›</a>` : ""}</div>`;
-}
+// ---------- reports (lazy chunk) ----------
+const reportsDeps = () => ({ app, esc, toast, back, themeName, icons: { search: I.search, spin: I.spin, back: I.back, open: I.open } });
 function viewReports(r: Route) {
   const main = page("reports", "Reports");
-  let q = r.q.get("q") ?? "", since = r.q.get("since") ?? "all";
-  const SINCE: Record<string, [string, number]> = { "2h": ["2 hours", 2 * 3600e3], "24h": ["24 hours", 86400e3], all: ["All", Infinity] };
-  main.innerHTML = `<label class="search">${I.search}<input id="q" type="search" placeholder="Search reports" autocomplete="off" value="${esc(q)}"></label>
-    <div class="seg full" id="since">${Object.entries(SINCE).map(([k, [l]]) => `<button data-v="${k}" class="${k === since ? "on" : ""}">${l}</button>`).join("")}</div>
-    <div id="list"><div class="empty">Loading…</div></div>`;
-  const list = $("#list", main)!;
-  let data: ReportsData | null = rcache?.data ?? null;
-  const sync = () => history.replaceState(history.state, "", `/reports${q || since !== "all" ? "?" : ""}${new URLSearchParams({ ...(q ? { q } : {}), ...(since !== "all" ? { since } : {}) })}`);
-  const draw = () => {
-    if (!data) return;
-    const ql = q.toLowerCase(), pinned = pins(), after = Date.now() - (SINCE[since] ?? SINCE.all)[1];
-    const rows = data.groups.filter((g) => g.m >= after && (!ql || `${g.n} ${g.main?.t ?? ""} ${g.main?.p ?? ""} ${g.r}`.toLowerCase().includes(ql)))
-      .sort((a, b) => Number(pinned.has(b.k)) - Number(pinned.has(a.k)) || b.m - a.m);
-    const shown = rows.slice(0, 150);
-    list.innerHTML = (shown.length ? `<div class="group" style="margin-top:12px">${shown.map((g) => groupRow(g, pinned)).join("")}</div>${rows.length > 150 ? `<div class="empty">Newest 150 shown. Search to narrow.</div>` : ""}` : `<div class="empty">No reports match.</div>`);
-  };
-  if (data) draw();
-  reportsData().then((d) => { data = d; draw(); });
-  pullToRefresh($("#pg")!, async () => { data = await reportsData(true); draw(); });
-  $("#q", main)!.addEventListener("input", (e) => { q = (e.target as HTMLInputElement).value; sync(); draw(); });
-  $("#since", main)!.addEventListener("click", (e) => { const b = (e.target as HTMLElement).closest("[data-v]") as HTMLElement | null; if (!b) return; since = b.dataset.v!; main.querySelectorAll("#since button").forEach((c) => c.classList.toggle("on", c === b)); sync(); draw(); });
-}
-/** Pull down at the top of a page to refresh. */
-function pullToRefresh(scroller: HTMLElement, refresh: () => Promise<void>) {
-  const ind = document.createElement("div");
-  ind.className = "ptr"; ind.innerHTML = I.spin;
-  scroller.prepend(ind);
-  let y0 = -1, dy = 0, busy = false;
-  scroller.addEventListener("touchstart", (e) => { y0 = scroller.scrollTop <= 0 && !busy ? e.touches[0].clientY : -1; dy = 0; }, { passive: true });
-  scroller.addEventListener("touchmove", (e) => {
-    if (y0 < 0) return;
-    dy = Math.max(0, e.touches[0].clientY - y0);
-    ind.style.height = `${Math.min(70, dy * 0.5)}px`;
-    ind.classList.toggle("ready", dy > 120);
-  }, { passive: true });
-  scroller.addEventListener("touchend", async () => {
-    if (y0 < 0) return;
-    y0 = -1;
-    if (dy <= 120) { ind.style.height = "0"; return; }
-    busy = true; ind.style.height = "44px"; ind.classList.add("busy");
-    try { await refresh(); toast("Reports updated"); } catch { toast("Could not refresh"); }
-    busy = false; ind.style.height = "0"; ind.classList.remove("busy", "ready");
-  });
+  const scroller = $("#pg")!;
+  let disposed = false;
+  void import("./reports-view.ts").then(({ mountReportsView }) => { if (!disposed) mountReportsView(main, scroller, r.q, reportsDeps()); });
+  return () => { disposed = true; };
 }
 function viewGroup(r: Route) {
-  const key = r.arg;
   const main = page("", "Report", "", "/reports");
-  $(".bar")!.insertAdjacentHTML("beforeend", `<button class="round" id="pin" aria-label="Pin" style="font-size:20px"></button>`);
-  const pb = $("#pin")!;
-  const show = () => (pb.textContent = pins().has(key) ? "★" : "☆");
-  show();
-  pb.onclick = () => { const p = pins(); p.has(key) ? p.delete(key) : p.add(key); localStorage.setItem("report.pins", JSON.stringify([...p])); show(); };
-  main.innerHTML = `<div class="empty">Loading…</div>`;
-  fetch(`/api/reports/group?k=${encodeURIComponent(key)}`).then((x) => x.json()).then((g) => {
-    if (g.error) { main.innerHTML = `<div class="empty">Not found.</div>`; return; }
-    const root = rootIdOf(g);
-    $("#bigt")!.innerHTML = `${esc(g.n)}<small>${esc(g.r)} · ${ago(g.m)}</small>`;
-    const docs = g.docs.map((d: any) => `<a class="row" href="${viewHref(root, d.p, d.t)}"><span class="kind ${d.k}">${d.k.toUpperCase()}</span><div class="rb"><div class="l1"><b>${esc(d.t ?? d.p.split("/").pop())}</b></div><div class="l2">${esc(d.p)} · ${size(d.s)} · ${ago(d.m)}</div></div></a>`).join("");
-    const imgs = g.images.map((i: any) => `<a href="${viewHref(root, i.p)}"><img loading="lazy" decoding="async" src="/f/${root}/${i.p.split("/").map(encodeURIComponent).join("/")}" alt=""></a>`).join("");
-    main.innerHTML = (docs ? `<div class="label">${g.docs.length} documents</div><div class="group">${docs}</div>` : "") + (imgs ? `<div class="label">${g.i} images${g.i > g.images.length ? `, newest ${g.images.length}` : ""}</div><div class="grid">${imgs}</div>` : "");
-  });
+  let disposed = false;
+  void import("./reports-view.ts").then(({ mountGroupView }) => { if (!disposed) mountGroupView(main, r.arg, reportsDeps()); });
+  return () => { disposed = true; };
 }
-const size = (n: number) => n > 1e6 ? `${(n / 1e6).toFixed(1)} MB` : n > 1e3 ? `${Math.round(n / 1e3)} KB` : `${n} B`;
 function viewFile(r: Route) {
-  const root = r.q.get("r") ?? "", p = r.q.get("p") ?? "";
-  const ext = (p.split(".").pop() ?? "").toLowerCase();
-  const src = `/f/${encodeURIComponent(root)}/${p.split("/").map(encodeURIComponent).join("/")}${ext === "md" ? `?theme=${themeName()}` : ""}`;
-  const name = p.split("/").pop() ?? p;
-  if (ext === "pdf") { location.href = src; return; }
-  app.innerHTML = `<div class="view"><div class="thead"><button class="ib" id="bk" aria-label="Back">${I.back}</button>
-    <div class="ttl"><b>${esc(r.q.get("t") || name)}</b><small>${esc(p.split("/").slice(0, -1).join("/") || name)}</small></div>
-    <a class="ib" href="${src}" target="_blank" rel="noopener" aria-label="Open alone">${I.open}</a></div><div class="vb" id="vb"><div class="progress"></div></div></div>`;
-  $("#bk")!.onclick = () => back("/reports");
-  const vb = $("#vb")!;
-  if (["png", "jpg", "jpeg", "gif", "webp", "svg", "avif"].includes(ext)) {
-    vb.insertAdjacentHTML("beforeend", `<div class="imgview"><img src="${src}" alt=""></div>`);
-    $("img", vb)!.addEventListener("load", () => $(".progress", vb)?.remove());
-  } else {
-    const f = document.createElement("iframe");
-    f.src = src;
-    f.setAttribute("sandbox", "allow-scripts allow-popups allow-popups-to-escape-sandbox allow-forms allow-modals allow-downloads");
-    f.onload = () => $(".progress", vb)?.remove();
-    vb.append(f);
-  }
+  let disposed = false;
+  void import("./reports-view.ts").then(({ mountFileView }) => { if (!disposed) mountFileView(r.q, reportsDeps()); });
+  return () => { disposed = true; };
 }
 
-// ---------- settings ----------
+// ---------- settings (lazy chunk) ----------
 function viewSettings() {
   const main = page("", "Settings", "", "/inbox");
-  let reportsCount = rcache ? `${rcache.data.roots.length} folders · ${rcache.data.groups.length} reports` : "…";
-  const draw = () => {
-    const s = settings();
-    const seg = (key: string, opts: [string, string][], val: string) => `<div class="seg" data-set="${key}">${opts.map(([v, l]) => `<button data-v="${v}" class="${v === val ? "on" : ""}">${l}</button>`).join("")}</div>`;
-    main.innerHTML = `
-      <div class="label">Appearance</div><div class="group">
-        <div class="set"><span class="grow">Theme</span>${seg("theme", [["dark", "Dark"], ["light", "Light"], ["system", "Auto"]], s.theme)}</div></div>
-      <div class="label">Terminal</div><div class="group">
-        <div class="set"><span class="grow">Text size</span><div class="step"><button data-font="-1">−</button><span class="val" style="width:34px;text-align:center">${s.font}</span><button data-font="1">+</button></div></div>
-        <div class="set"><span class="grow">Width<small>Fit sets the terminal to the phone width. Desktop keeps the desktop size and scrolls sideways.</small></span>${seg("wide", [["0", "Fit"], ["1", "Desktop"]], s.wide ? "1" : "0")}</div></div>
-      <div class="label">Alerts</div><div class="group">
-        <div class="set"><span class="grow">Banner when an agent needs you or is done</span><button class="toggle ${s.banners ? "on" : ""}" data-toggle="banners" aria-label="Banners"></button></div></div>
-      <div class="label">Inbox</div><div class="group">
-        <div class="set"><span class="grow">Show<small>Leads shows one row for each space. All shows every agent.</small></span>${seg("inbox", [["leads", "Leads"], ["all", "All"]], s.inbox)}</div></div>
-      <div class="label">Reports</div><div class="group">
-        <div class="set"><span class="grow">Report folders</span><span class="val" id="rc">${esc(reportsCount)}</span></div>
-        <button class="act" id="rescan" style="color:var(--accent)">Rescan now</button></div>
-      <div class="label">Connection</div><div class="group">
-        <div class="set"><span class="grow">Machine</span><span class="val">${esc(S.core ?? ME.core ?? "—")} · ${S.up ? "connected" : "offline"}</span></div>
-        <div class="set"><span class="grow">Socket</span><span class="val">${esc(socketSummary())}</span></div>
-        <div class="set"><span class="grow">This device</span><span class="val">${esc(ME.device ?? "")}</span></div>
-        <div class="set"><span class="grow">Access</span><span class="val">Your Tailscale devices only</span></div>
-        <div class="set"><span class="grow">Dictation</span><span class="val">${ME.features.dictate ? "Hex on the server" : "Off (needs hex and ffmpeg)"}</span></div>
-        <button class="act" id="diag" style="color:var(--accent)">Connection log</button></div>`;
-  };
-  draw();
-  listeners.add(draw);
-  meListeners.add(draw);
-  reportsData().then((d) => { reportsCount = `${d.roots.length} folders · ${d.groups.length} reports`; const el = $("#rc"); if (el) el.textContent = reportsCount; }).catch(() => {});
-  main.addEventListener("click", async (e) => {
-    const t = e.target as HTMLElement;
-    const sb = t.closest(".seg button") as HTMLElement | null;
-    if (sb) {
-      const k = (sb.parentElement as HTMLElement).dataset.set!;
-      save(k === "wide" ? { wide: sb.dataset.v === "1" } : ({ [k]: sb.dataset.v } as Partial<Settings>));
-      return draw();
-    }
-    const f = t.closest("[data-font]") as HTMLElement | null;
-    if (f) { save({ font: Math.max(10, Math.min(18, settings().font + Number(f.dataset.font))) }); return draw(); }
-    if (t.closest("[data-toggle]")) { save({ banners: !settings().banners }); return draw(); }
-    if (t.closest("#rescan")) { toast("Scanning…"); const d = await reportsData(true); reportsCount = `${d.roots.length} folders · ${d.groups.length} reports`; toast("Done"); draw(); }
-    if (t.closest("#diag")) { void import("./diag.ts").then(({ openDiagSheet }) => openDiagSheet(sheet, toast, socketSummary())); }
+  let disposed = false;
+  let cleanup: (() => void) | null = null;
+  void import("./settings.ts").then(({ mountSettingsView }) => {
+    if (disposed) return;
+    cleanup = mountSettingsView({
+      main, getState: () => S, getMe: () => ME, settings, save, listeners, meListeners, esc, toast, sheet,
+      cachedReportsCount: () => "…",
+      loadReportsCount: async (fresh = false) => {
+        const { reportsData } = await import("./reports-view.ts");
+        const d = await reportsData(fresh);
+        return `${d.roots.length} folders · ${d.groups.length} reports`;
+      },
+    });
   });
-  return () => { meListeners.delete(draw); };
-}
-
-function socketSummary() {
-  const st = muxStats();
-  const parts: string[] = [st.state];
-  if (st.lastRttMs != null) parts.push(`${st.lastRttMs} ms`);
-  if (st.reconnects) parts.push(`${st.reconnects} reconnect${st.reconnects === 1 ? "" : "s"}`);
-  return parts.join(" · ");
+  return () => { disposed = true; cleanup?.(); };
 }
 
 // ---------- boot ----------

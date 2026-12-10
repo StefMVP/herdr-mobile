@@ -126,6 +126,10 @@ refreshBots();
 setInterval(() => { if (refreshBots()) schedulePush(); }, 3000);
 setInterval(() => {
   for (const ws of muxClients) {
+    if (ws.data.pings - ws.data.pongs >= 3) {
+      try { ws.close(1001, "ping timeout"); } catch {}
+      continue;
+    }
     try {
       ws.sendText('{"t":"ping"}');
       ws.data.pings++;

@@ -2,7 +2,10 @@
 
 export type IntakeStatus = "routed" | "created" | "planned" | "needs_confirm" | "error";
 
+export type IntakeAction = "append_existing" | "create_space";
+
 export type IntakeAlternative = {
+  action: IntakeAction | null;
   space_id: string | null;
   space_name: string | null;
   folder: string | null;
@@ -54,6 +57,7 @@ export type ExecResult = {
 export type ExecFn = (argv: string[], timeoutMs: number) => Promise<ExecResult>;
 
 const VALID_STATUSES = new Set<IntakeStatus>(["routed", "created", "planned", "needs_confirm", "error"]);
+const VALID_ACTIONS = new Set<IntakeAction>(["append_existing", "create_space"]);
 const MISSING_SUBCOMMAND_RE = /(?:unrecognized|unknown)\s+(?:sub)?command\s+['"`]?intake['"`]?/i;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -70,12 +74,17 @@ function asNullableNumber(value: unknown): number | null {
 
 function parseAlternative(raw: unknown): IntakeAlternative | null {
   if (!isRecord(raw)) return null;
+  const rawAction = raw.action;
+  const action: IntakeAction | null = typeof rawAction === "string" && VALID_ACTIONS.has(rawAction as IntakeAction)
+    ? rawAction as IntakeAction
+    : null;
   const space_id = asNullableString(raw.space_id);
   const space_name = asNullableString(raw.space_name);
   const folder = asNullableString(raw.folder);
   const lead_terminal = asNullableString(raw.lead_terminal);
   if (!space_id && !space_name && !folder) return null;
   return {
+    action,
     space_id,
     space_name,
     folder,
@@ -261,11 +270,10 @@ export async function handleIntakeRequest(
   }
   const outcome = await runner.run(parsed.input);
   switch (outcome.kind) {
-    case "ok":
-      return {
-        status: outcome.result.status === "error" ? 502 : 200,
-        body: outcome.result,
-      };
+    case "ok": {
+      const httpStatus = outcome.result.status === ("error" satisfies IntakeStatus) ? 502 : 200;
+      return { status: httpStatus, body: outcome.result };
+    }
     case "unavailable":
       return {
         status: 501,

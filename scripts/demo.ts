@@ -132,24 +132,28 @@ Bun.serve<{ timer?: Timer }>({
       const b = await req.json().catch(() => ({})) as Record<string, unknown>;
       const text = String(b.text ?? "").trim();
       const confirmSpace = typeof b.confirm_space === "string" ? b.confirm_space : "";
+      if (confirmSpace === "new") {
+        const folder = typeof b.folder === "string" && b.folder ? b.folder : "/home/user/code/billing-api";
+        return json({ status: "created", action: "create_space", space_id: "s2", space_name: "invoice-fix", folder, lead_terminal: "t4", client: null, confidence: 1.0, reason: "Confirmed new space", router_source: "confirm", alternatives: [], undo_hint: "Close invoice-fix" });
+      }
       if (confirmSpace) {
         const sp = state.spaces.find((s) => s.id === confirmSpace || s.name === confirmSpace) ?? state.spaces[0];
         const lead = terminals.find((x) => x.space === sp.id && x.lead)?.a ?? "t1";
-        return json({ status: "routed", action: "send_to_lead", space_id: sp.id, space_name: sp.name, folder: sp.folder, lead_terminal: lead, client: "herdr-mobile", confidence: 0.99, reason: "Confirmed by user", router_source: "confirm", alternatives: [], undo_hint: null });
+        return json({ status: "routed", action: "append_existing", space_id: sp.id, space_name: sp.name, folder: sp.folder, lead_terminal: lead, client: null, confidence: 0.99, reason: "Confirmed by user", router_source: "confirm", alternatives: [], undo_hint: null });
       }
       if (/ambiguous|unsure|invoice|billing or/i.test(text)) {
         return json({
-          status: "needs_confirm", action: "confirm_space", space_id: null, space_name: null, folder: null, lead_terminal: null, client: "herdr-mobile", confidence: 0.54, reason: "Multiple spaces match", router_source: "llm", undo_hint: null,
+          status: "needs_confirm", action: "append_existing", space_id: "s1", space_name: "storefront", folder: "/home/user/code/storefront", lead_terminal: "t1", client: null, confidence: 0.54, reason: "Multiple spaces match", router_source: "llm", undo_hint: null,
           alternatives: [
-            { space_id: "s1", space_name: "storefront", folder: "/home/user/code/storefront", lead_terminal: "t1", confidence: 0.54, reason: "Checkout tests" },
-            { space_id: "s2", space_name: "billing-api", folder: "/home/user/code/billing-api", lead_terminal: "t4", confidence: 0.42, reason: "Invoice PDFs" },
+            { action: "append_existing", space_id: "s1", space_name: "storefront", folder: "/home/user/code/storefront", lead_terminal: "t1", confidence: 0.54, reason: "Checkout tests" },
+            { action: "create_space", space_id: null, space_name: "invoice-fix", folder: "/home/user/code/billing-api", lead_terminal: null, confidence: 0.42, reason: "New space in billing-api" },
           ],
         });
       }
       if (/new|staging|spin up/i.test(text)) {
-        return json({ status: "created", action: "create_space", space_id: "s1", space_name: "staging-fix", folder: "/home/user/code/storefront", lead_terminal: "t1", client: "herdr-mobile", confidence: 0.91, reason: "Created new space", router_source: "llm", alternatives: [], undo_hint: "Close staging-fix" });
+        return json({ status: "created", action: "create_space", space_id: "s1", space_name: "staging-fix", folder: "/home/user/code/storefront", lead_terminal: "t1", client: null, confidence: 0.91, reason: "Created new space", router_source: "llm", alternatives: [], undo_hint: "Close staging-fix" });
       }
-      return json({ status: "routed", action: "send_to_lead", space_id: "s1", space_name: "storefront", folder: "/home/user/code/storefront", lead_terminal: "t1", client: "herdr-mobile", confidence: 0.94, reason: "Matched storefront", router_source: "llm", alternatives: [], undo_hint: null });
+      return json({ status: "routed", action: "append_existing", space_id: "s1", space_name: "storefront", folder: "/home/user/code/storefront", lead_terminal: "t1", client: null, confidence: 0.94, reason: "Matched storefront", router_source: "llm", alternatives: [], undo_hint: null });
     }
     if (req.method === "POST") return json({ ok: true });
     if (p.startsWith("/f/")) return new Response(REPORT, { headers: { "content-type": "text/html" } });
