@@ -5,6 +5,7 @@ import { FitAddon } from "@xterm/addon-fit";
 import { openChannel, recordMuxEvent, type MuxChannel, type PasteResult } from "./mux.ts";
 import { formatPastePayload } from "../../shared/mux.ts";
 import { captureScroll, findRestoredViewportY, reattachHistoryLines, type ScrollSnapshot } from "../../shared/scroll.ts";
+import { computeSheetViewport } from "./ui-state.ts";
 
 const KEYS: Record<string, string> = {
   esc: "\x1b", tab: "\t", stab: "\x1b[Z", enter: "\r", up: "\x1b[A", down: "\x1b[B", right: "\x1b[C", left: "\x1b[D", "ctrl+c": "\x03", "/": "/",
@@ -411,21 +412,22 @@ export function openTerm(wrap: HTMLElement, addr: string, o: Opts): Term {
     if (!termEl) return;
     if (!vv) {
       termEl.style.height = "";
-      termEl.style.top = "";
       termEl.style.transform = "";
       return;
     }
-    const layout = Math.max(200, Math.round(window.innerHeight || vv.height));
-    const height = Math.max(200, Math.min(layout, Math.round(vv.height)));
-    const keyboardOpen = layout - height > 100;
-    if (keyboardOpen) {
-      const top = Math.max(0, Math.min(Math.round(vv.offsetTop), layout - height));
-      termEl.style.height = `${height}px`;
-      termEl.style.top = `${top}px`;
-      termEl.style.transform = "";
+    const vp = computeSheetViewport({
+      layoutHeight: window.innerHeight,
+      visualHeight: vv.height,
+      offsetTop: vv.offsetTop,
+      inputFocused: kbOpen || document.activeElement === p!.input,
+      windowScrollY: window.scrollY,
+    });
+    if (window.scrollY || window.scrollX) window.scrollTo(0, 0);
+    if (vp.keyboard === "open") {
+      termEl.style.height = `${vp.height}px`;
+      termEl.style.transform = vp.top ? `translate3d(0, ${vp.top}px, 0)` : "";
     } else {
       termEl.style.height = "";
-      termEl.style.top = "";
       termEl.style.transform = "";
     }
   };

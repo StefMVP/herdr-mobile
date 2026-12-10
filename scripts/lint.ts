@@ -161,8 +161,8 @@ for (const file of listTs("web/src")) {
   const sheetBody = sheetIdx >= 0 ? extractBlock(app, sheetIdx) : "";
   const blurIdx = sheetBody.indexOf("active.blur()");
   const removeIdx = sheetBody.indexOf("scrim.remove()");
-  if (!sheetBody.includes("computeSheetViewport(") || blurIdx < 0 || removeIdx < 0 || blurIdx > removeIdx) {
-    fail("web/src/app.ts", "sheet() must pin via computeSheetViewport() and blur active input before scrim.remove()");
+  if (!sheetBody.includes("reduceSheetViewport(") || !sheetBody.includes("translate3d(") || sheetBody.includes("scrim.style.top =") || blurIdx < 0 || removeIdx < 0 || blurIdx > removeIdx) {
+    fail("web/src/app.ts", "sheet() must pin via reduceSheetViewport() + GPU translate3d() (never scrim.style.top) and blur active input before scrim.remove()");
   }
   const renderIdx = app.indexOf("function render(");
   const renderBody = renderIdx >= 0 ? extractBlock(app, renderIdx) : "";

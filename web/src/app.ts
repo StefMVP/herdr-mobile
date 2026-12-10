@@ -3,13 +3,21 @@ import "./styles.css";
 import { type State, type T, type Space, type Node, type Kind, AGENTS, inbox, kindOf, disconnectedState, counts, activeInSpace, spaceTerminals, isUnattachedChild, ago, placeOf, homeLink, findTerm as findTermIn, linkPattern, rowTitle, terminalsIn, leadOf, type Bot, userSpaces, userTerminals, matchFolders, type FolderList } from "./model.ts";
 import { startMux, reconnectMux, muxConnStatus, type MeInfo, type MuxConnStatus } from "./mux.ts";
 import {
+  KEYBOARD_TRANSITION_TIMEOUT_MS,
   appendDraftText,
   canSendCompose,
-  computeSheetViewport,
+  createSheetViewportState,
+  decideKeyboardToggle,
+  isKeyboardTogglePressed,
+  reduceSheetViewport,
   type ComposePhase,
   type DictationTarget,
   type MicLookState,
   type PhotoState,
+  type SheetKeyboardPhase,
+  type SheetViewportEvent,
+  type SheetViewportFrame,
+  type ViewportSample,
 } from "./ui-state.ts";
 import type { MicUI } from "./dictation.ts";
 
@@ -292,16 +300,26 @@ function page(tab: "inbox" | "spaces" | "bots" | "reports" | "", title: string, 
 }
 
 // ---------- explicit single-active sheet manager with iOS visualViewport pinning ----------
+type SheetHandle = {
+  el: HTMLElement;
+  close: () => void;
+  bindKeyboard: (ta: HTMLTextAreaElement, btn: HTMLButtonElement, isDictationBusy: () => boolean) => void;
+};
 type ActiveSheet = { id: number; scrim: HTMLElement; close: () => void };
 let activeSheet: ActiveSheet | null = null;
 let nextSheetId = 1;
 let postCloseResetTimer = 0;
 
+function readSafeTopPx(): number {
+  const raw = parseFloat(getComputedStyle(document.documentElement).scrollPaddingTop);
+  return Number.isFinite(raw) && raw > 0 ? Math.round(raw) : 0;
+}
+
 function closeActiveSheet() {
   activeSheet?.close();
 }
 
-function sheet(html: string, onClose?: () => void, cls = "") {
+function sheet(html: string, onClose?: () => void, cls = ""): SheetHandle {
   if (postCloseResetTimer) { clearTimeout(postCloseResetTimer); postCloseResetTimer = 0; }
   // Always close any previous sheet cleanly so listeners, scroll locks, and keyboards never leak or stack.
   closeActiveSheet();
@@ -313,56 +331,101 @@ function sheet(html: string, onClose?: () => void, cls = "") {
   const scrim = document.createElement("div");
   scrim.className = "scrim";
   scrim.dataset.kbd = "closed";
+  scrim.dataset.kbdPhase = "closed";
   scrim.innerHTML = `<div class="sheet${cls ? ` ${cls}` : ""}"><div class="grab"></div>${html}</div>`;
   const el = scrim.querySelector(".sheet") as HTMLElement;
 
   const vv = window.visualViewport;
-  const settleTimers = new Set<number>();
-  const clearSettleTimers = () => {
-    for (const t of settleTimers) clearTimeout(t);
-    settleTimers.clear();
-  };
+  const phaseListeners = new Set<(phase: SheetKeyboardPhase) => void>();
+  let settleTimer = 0;
+  let rafId = 0;
+  let pendingKind: SheetViewportEvent["kind"] | null = null;
 
-  const syncViewport = () => {
-    if (!scrim.isConnected) return;
+  const sampleViewport = (): ViewportSample => {
     const focused = document.activeElement;
     const inputFocused = focused instanceof HTMLElement
       && scrim.contains(focused)
       && (focused.tagName === "TEXTAREA" || focused.tagName === "INPUT");
-    const vp = computeSheetViewport({
+    return {
       layoutHeight: window.innerHeight,
       visualHeight: vv?.height ?? window.innerHeight,
       offsetTop: vv?.offsetTop ?? 0,
       inputFocused,
-    });
-    scrim.style.top = `${vp.top}px`;
-    scrim.style.height = `${vp.height}px`;
-    scrim.style.transform = "";
-    scrim.dataset.kbd = vp.keyboard;
+      width: vv?.width ?? window.innerWidth,
+      windowScrollY: window.scrollY,
+      safeTop: readSafeTopPx(),
+    };
   };
 
-  const scheduleSettleSync = () => {
-    clearSettleTimers();
-    requestAnimationFrame(syncViewport);
-    for (const ms of [80, 220, 360]) {
-      const t = window.setTimeout(() => {
-        settleTimers.delete(t);
-        syncViewport();
-      }, ms);
-      settleTimers.add(t);
+  let vpState = createSheetViewportState(sampleViewport());
+  let lastApplied: SheetViewportFrame | null = null;
+  let lastPhaseKind: SheetKeyboardPhase["kind"] | null = null;
+
+  const applyFrame = (frame: SheetViewportFrame, phase: SheetKeyboardPhase) => {
+    if (frame.resetWindowScroll && (window.scrollY || window.scrollX)) {
+      window.scrollTo(0, 0);
     }
+    if (!lastApplied || lastApplied.height !== frame.height) {
+      scrim.style.height = `${frame.height}px`;
+    }
+    if (!lastApplied || lastApplied.offsetY !== frame.offsetY) {
+      scrim.style.transform = frame.offsetY ? `translate3d(0, ${frame.offsetY}px, 0)` : "";
+    }
+    if (!lastApplied || lastApplied.sheetMaxHeight !== frame.sheetMaxHeight) {
+      scrim.style.setProperty("--sheet-max-h", `${frame.sheetMaxHeight}px`);
+    }
+    if (!lastApplied || lastApplied.keyboard !== frame.keyboard) {
+      scrim.dataset.kbd = frame.keyboard;
+    }
+    if (lastPhaseKind !== phase.kind) {
+      lastPhaseKind = phase.kind;
+      scrim.dataset.kbdPhase = phase.kind;
+      for (const fn of phaseListeners) fn(phase);
+    }
+    lastApplied = frame;
   };
 
-  const onVis = () => {
-    if (document.visibilityState === "visible") scheduleSettleSync();
+  const dispatchViewport = (kind: SheetViewportEvent["kind"]) => {
+    if (!scrim.isConnected) return;
+    vpState = reduceSheetViewport(vpState, { kind, sample: sampleViewport(), now: Date.now() });
+    applyFrame(vpState.frame, vpState.phase);
   };
 
-  vv?.addEventListener("resize", syncViewport);
-  vv?.addEventListener("scroll", syncViewport);
-  window.addEventListener("resize", syncViewport);
+  const scheduleViewport = (kind: SheetViewportEvent["kind"]) => {
+    if (!scrim.isConnected) return;
+    // Focus events take precedence over generic viewport ticks within the same frame.
+    if (pendingKind === null || kind === "focusin" || kind === "focusout") {
+      pendingKind = kind;
+    }
+    if (rafId) return;
+    rafId = requestAnimationFrame(() => {
+      rafId = 0;
+      const next = pendingKind ?? "viewport";
+      pendingKind = null;
+      dispatchViewport(next);
+    });
+  };
+
+  const scheduleSettle = () => {
+    clearTimeout(settleTimer);
+    settleTimer = window.setTimeout(() => {
+      settleTimer = 0;
+      dispatchViewport("settle");
+    }, KEYBOARD_TRANSITION_TIMEOUT_MS);
+  };
+
+  const onVV = () => scheduleViewport("viewport");
+  const onFocusIn = () => { scheduleViewport("focusin"); scheduleSettle(); };
+  const onFocusOut = () => { scheduleViewport("focusout"); scheduleSettle(); };
+  const onVis = () => { if (document.visibilityState === "visible") { scheduleViewport("viewport"); scheduleSettle(); } };
+
+  vv?.addEventListener("resize", onVV);
+  vv?.addEventListener("scroll", onVV);
+  window.addEventListener("resize", onVV);
+  window.addEventListener("scroll", onVV, { passive: true });
   document.addEventListener("visibilitychange", onVis);
-  el.addEventListener("focusin", scheduleSettleSync);
-  el.addEventListener("focusout", scheduleSettleSync);
+  el.addEventListener("focusin", onFocusIn);
+  el.addEventListener("focusout", onFocusOut);
 
   // Block touchmove on the backdrop and non-scrollable sheet regions so iOS cannot drag the sheet off screen.
   scrim.addEventListener("touchmove", (e) => {
@@ -378,19 +441,24 @@ function sheet(html: string, onClose?: () => void, cls = "") {
     if (phase === "closed") return;
     phase = "closed";
     if (activeSheet?.id === id) activeSheet = null;
-    clearSettleTimers();
-    vv?.removeEventListener("resize", syncViewport);
-    vv?.removeEventListener("scroll", syncViewport);
-    window.removeEventListener("resize", syncViewport);
+    clearTimeout(settleTimer);
+    settleTimer = 0;
+    if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
+    phaseListeners.clear();
+    vv?.removeEventListener("resize", onVV);
+    vv?.removeEventListener("scroll", onVV);
+    window.removeEventListener("resize", onVV);
+    window.removeEventListener("scroll", onVV);
     document.removeEventListener("visibilitychange", onVis);
-    el.removeEventListener("focusin", scheduleSettleSync);
-    el.removeEventListener("focusout", scheduleSettleSync);
+    el.removeEventListener("focusin", onFocusIn);
+    el.removeEventListener("focusout", onFocusOut);
     // Blur any focused input inside the sheet BEFORE removing the DOM node so iOS dismisses the keyboard cleanly.
     const active = document.activeElement;
     if (active instanceof HTMLElement && scrim.contains(active)) {
       active.blur();
     }
     scrim.remove();
+    if (!activeSheet) document.documentElement.classList.remove("sheet-open");
     if (window.scrollY || window.scrollX) window.scrollTo(0, 0);
     onClose?.();
     postCloseResetTimer = window.setTimeout(() => {
@@ -399,12 +467,52 @@ function sheet(html: string, onClose?: () => void, cls = "") {
     }, 320);
   };
 
+  const bindKeyboard = (ta: HTMLTextAreaElement, btn: HTMLButtonElement, isDictationBusy: () => boolean) => {
+    const syncBtn = () => {
+      const pressed = isKeyboardTogglePressed(document.activeElement === ta, vpState.phase);
+      btn.classList.toggle("on", pressed);
+      btn.setAttribute("aria-pressed", String(pressed));
+    };
+    ta.addEventListener("focus", syncBtn);
+    ta.addEventListener("blur", syncBtn);
+    ta.addEventListener("input", () => {
+      if (window.scrollY || window.scrollX) window.scrollTo(0, 0);
+    });
+    phaseListeners.add(syncBtn);
+    btn.addEventListener("mousedown", (e) => e.preventDefault());
+    btn.onclick = () => {
+      const action = decideKeyboardToggle(document.activeElement === ta, vpState.phase, isDictationBusy());
+      switch (action) {
+        case "ignore":
+          return;
+        case "blur":
+          ta.blur();
+          dispatchViewport("focusout");
+          scheduleSettle();
+          syncBtn();
+          return;
+        case "focus":
+          ta.focus({ preventScroll: true });
+          ta.setSelectionRange(ta.value.length, ta.value.length);
+          dispatchViewport("focusin");
+          scheduleSettle();
+          syncBtn();
+          return;
+        default: {
+          const _exhaustive: never = action;
+          return _exhaustive;
+        }
+      }
+    };
+    syncBtn();
+  };
+
   activeSheet = { id, scrim, close };
   scrim.addEventListener("click", (e) => { if (e.target === scrim) close(); });
+  document.documentElement.classList.add("sheet-open");
   document.body.append(scrim);
-  syncViewport();
-  scheduleSettleSync();
-  return { el, close };
+  dispatchViewport("viewport");
+  return { el, close, bindKeyboard };
 }
 
 // ---------- voice-to-space intake (lazy chunk) ----------
@@ -1139,8 +1247,8 @@ function compose(addr: string, deliver: (text: string) => Promise<void>, initial
   let composePhase: ComposePhase = { kind: "editing" };
   let ui: MicUI | null = null;
   const draft = [localStorage.getItem(dk) ?? "", initial].filter(Boolean).join(" ");
-  const { el, close } = sheet(`<div class="compose">
-    <textarea id="ta" placeholder="Message" enterkeyhint="send">${esc(draft)}</textarea>
+  const { el, close, bindKeyboard } = sheet(`<div class="compose">
+    <textarea id="ta" rows="3" placeholder="Message" enterkeyhint="send">${esc(draft)}</textarea>
     <div class="thumbs" id="th"></div>
     <div class="recover" id="recov" hidden></div>
     <div class="cfoot">
@@ -1165,21 +1273,7 @@ function compose(addr: string, deliver: (text: string) => Promise<void>, initial
   const ta = $("#ta", el) as HTMLTextAreaElement;
   if (initial) localStorage.setItem(dk, draft);
   const ckbd = $("#ckbd", el) as HTMLButtonElement;
-  const syncKbd = (on: boolean) => {
-    ckbd.classList.toggle("on", on);
-    ckbd.setAttribute("aria-pressed", String(on));
-  };
-  ta.addEventListener("focus", () => syncKbd(true));
-  ta.addEventListener("blur", () => syncKbd(false));
-  ckbd.addEventListener("mousedown", (e) => e.preventDefault());
-  ckbd.onclick = () => {
-    if (document.activeElement === ta) {
-      ta.blur();
-    } else {
-      ta.focus({ preventScroll: true });
-      ta.setSelectionRange(ta.value.length, ta.value.length);
-    }
-  };
+  bindKeyboard(ta, ckbd, () => micState === "rec" || micState === "busy");
   const send = $("#send", el) as HTMLButtonElement;
   const cmic = $("#cmic", el);
   const thumbs = $("#th", el)!;

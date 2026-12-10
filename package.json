@@ -8,6 +8,7 @@
     "dev": "bun scripts/build.ts && HM_DEV=1 bun server/main.ts",
     "test": "bun test",
     "lint": "bun scripts/lint.ts",
+    "verify:keyboard": "bun scripts/verify-ios-keyboard.ts",
     "check": "tsc --noEmit && bun scripts/lint.ts && bun test"
   },
   "dependencies": {

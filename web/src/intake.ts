@@ -51,7 +51,11 @@ type IntakeSheetPhase = { kind: "editing" } | { kind: "routing" };
 type IntakeConfirmPhase = { kind: "picking" } | { kind: "submitting" };
 
 export type IntakeDeps = {
-  sheet: (html: string, onClose?: () => void, cls?: string) => { el: HTMLElement; close: () => void };
+  sheet: (html: string, onClose?: () => void, cls?: string) => {
+    el: HTMLElement;
+    close: () => void;
+    bindKeyboard: (ta: HTMLTextAreaElement, btn: HTMLButtonElement, isDictationBusy: () => boolean) => void;
+  };
   post: (action: string, body: unknown) => Promise<any>;
   toast: (text: string) => void;
   go: (path: string) => void;
@@ -261,9 +265,9 @@ export function openVoiceIntakeSheet(deps: IntakeDeps, { autoRecord = false }: {
   let ui: MicUI | null = null;
   const draft = loadIntakeDraft();
 
-  const { el, close } = deps.sheet(`<div class="compose intake-sheet">
+  const { el, close, bindKeyboard } = deps.sheet(`<div class="compose intake-sheet">
     <div class="intake-head"><h2>Voice dispatch</h2><span class="intake-hint" id="istatus">Speak or type to route</span></div>
-    <textarea id="ita" placeholder="Example: check checkout test failures in storefront" enterkeyhint="send">${deps.esc(draft)}</textarea>
+    <textarea id="ita" rows="3" placeholder="Example: check checkout test failures in storefront" enterkeyhint="send">${deps.esc(draft)}</textarea>
     <div class="recover" id="irecov" hidden></div>
     <div class="intake-err" id="ierr" hidden></div>
     <div class="cfoot">
@@ -291,21 +295,7 @@ export function openVoiceIntakeSheet(deps: IntakeDeps, { autoRecord = false }: {
   const errEl = el.querySelector("#ierr") as HTMLElement;
   const recovEl = el.querySelector("#irecov") as HTMLElement;
 
-  const syncKbd = (on: boolean) => {
-    kbdBtn.classList.toggle("on", on);
-    kbdBtn.setAttribute("aria-pressed", String(on));
-  };
-  ta.addEventListener("focus", () => syncKbd(true));
-  ta.addEventListener("blur", () => syncKbd(false));
-  kbdBtn.addEventListener("mousedown", (e) => e.preventDefault());
-  kbdBtn.onclick = () => {
-    if (document.activeElement === ta) {
-      ta.blur();
-    } else {
-      ta.focus({ preventScroll: true });
-      ta.setSelectionRange(ta.value.length, ta.value.length);
-    }
-  };
+  bindKeyboard(ta, kbdBtn, () => micState === "rec" || micState === "busy");
 
   const showErr = (msg: string) => {
     errEl.hidden = !msg;

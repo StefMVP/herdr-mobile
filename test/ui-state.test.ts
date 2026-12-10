@@ -1,9 +1,14 @@
 import { test, expect } from "bun:test";
 import {
+  KEYBOARD_TRANSITION_TIMEOUT_MS,
   appendDraftText,
   canSendCompose,
   computeSheetViewport,
+  createSheetViewportState,
+  decideKeyboardToggle,
+  isKeyboardTogglePressed,
   micLookForTarget,
+  reduceSheetViewport,
   type DictationPhase,
   type DictationTarget,
 } from "../web/src/ui-state.ts";
@@ -29,6 +34,96 @@ test("computeSheetViewport pins cleanly above open keyboard and rejects stale po
   // Negative rubber-band offsetTop and bogus 0 visualHeight stay bounded.
   expect(computeSheetViewport({ layoutHeight: 852, visualHeight: 0, offsetTop: -40, inputFocused: false }))
     .toEqual({ top: 0, height: 852, keyboard: "closed" });
+});
+
+test("reduceSheetViewport models explicit closed/opening/open/closing lifecycle and iOS edge cases", () => {
+  const base = { layoutHeight: 852, visualHeight: 852, offsetTop: 0, inputFocused: false, width: 393, windowScrollY: 0, safeTop: 59 };
+  let st = createSheetViewportState(base);
+  expect(st.phase).toEqual({ kind: "closed" });
+  expect(st.frame).toEqual({
+    offsetY: 0,
+    height: 852,
+    safeTop: 59,
+    sheetMaxHeight: 852 - 63,
+    keyboard: "closed",
+    resetWindowScroll: false,
+  });
+
+  // 1. Focusin before iOS keyboard shrinks visualViewport -> explicit "opening" phase.
+  st = reduceSheetViewport(st, { kind: "focusin", sample: { ...base, inputFocused: true }, now: 100 });
+  expect(st.phase).toEqual({ kind: "opening", startedAt: 100 });
+  expect(st.frame.keyboard).toBe("closed");
+  expect(isKeyboardTogglePressed(true, st.phase)).toBe(true);
+  expect(decideKeyboardToggle(true, st.phase, false)).toBe("blur");
+
+  // 2. iOS keyboard opens (380px) with visualViewport.offsetTop = 260 AND window.scrollY drift = 240.
+  st = reduceSheetViewport(st, {
+    kind: "viewport",
+    sample: { ...base, visualHeight: 472, offsetTop: 260, inputFocused: true, windowScrollY: 240 },
+    now: 220,
+  });
+  expect(st.phase).toEqual({ kind: "open", keyboardHeight: 380 });
+  expect(st.frame.keyboard).toBe("open");
+  expect(st.frame.offsetY).toBe(260);
+  expect(st.frame.height).toBe(472);
+  expect(st.frame.sheetMaxHeight).toBe(472 - 63);
+  expect(st.frame.resetWindowScroll).toBe(true);
+
+  // 3. Layout-viewport shrink mode (layoutHeight also shrinks to 472): baselineHeight preserves keyboard="open".
+  st = reduceSheetViewport(st, {
+    kind: "viewport",
+    sample: { ...base, layoutHeight: 472, visualHeight: 472, offsetTop: 0, inputFocused: true, windowScrollY: 0 },
+    now: 280,
+  });
+  expect(st.phase).toEqual({ kind: "open", keyboardHeight: 380 });
+  expect(st.frame.keyboard).toBe("open");
+  expect(st.frame.resetWindowScroll).toBe(false);
+
+  // 4. Focusout before keyboard finishes sliding down -> explicit "closing" phase, keeps keyboard="open" until height returns.
+  st = reduceSheetViewport(st, {
+    kind: "focusout",
+    sample: { ...base, visualHeight: 472, offsetTop: 200, inputFocused: false },
+    now: 400,
+  });
+  expect(st.phase).toEqual({ kind: "closing", startedAt: 400 });
+  expect(st.frame.keyboard).toBe("open");
+  expect(isKeyboardTogglePressed(false, st.phase)).toBe(false);
+
+  // 5. Keyboard finishes closing with STALE iOS offsetTop = 260 -> snaps cleanly to closed, offsetY = 0.
+  st = reduceSheetViewport(st, {
+    kind: "viewport",
+    sample: { ...base, visualHeight: 852, offsetTop: 260, inputFocused: false },
+    now: 550,
+  });
+  expect(st.phase).toEqual({ kind: "closed" });
+  expect(st.frame.keyboard).toBe("closed");
+  expect(st.frame.offsetY).toBe(0);
+
+  // 6. Hardware keyboard (focusin without visualViewport shrink) settles back to closed after timeout.
+  st = reduceSheetViewport(st, { kind: "focusin", sample: { ...base, inputFocused: true }, now: 1000 });
+  expect(st.phase.kind).toBe("opening");
+  st = reduceSheetViewport(st, {
+    kind: "settle",
+    sample: { ...base, inputFocused: true },
+    now: 1000 + KEYBOARD_TRANSITION_TIMEOUT_MS,
+  });
+  expect(st.phase).toEqual({ kind: "closed" });
+  // Dictation busy blocks keyboard toggle button.
+  expect(decideKeyboardToggle(false, st.phase, true)).toBe("ignore");
+  expect(decideKeyboardToggle(false, st.phase, false)).toBe("focus");
+});
+
+test("reduceSheetViewport resets baselineHeight cleanly on orientation change", () => {
+  let st = createSheetViewportState({ layoutHeight: 852, visualHeight: 852, offsetTop: 0, inputFocused: false, width: 393, safeTop: 59 });
+  // Rotate to landscape (852x393): must not misclassify 393px height as an open keyboard.
+  st = reduceSheetViewport(st, {
+    kind: "viewport",
+    sample: { layoutHeight: 393, visualHeight: 393, offsetTop: 0, inputFocused: false, width: 852, safeTop: 0 },
+    now: 100,
+  });
+  expect(st.baselineHeight).toBe(393);
+  expect(st.phase).toEqual({ kind: "closed" });
+  expect(st.frame.keyboard).toBe("closed");
 });
 
 test("dictation phase maps cleanly per target and blocks send only while active on that target", () => {
