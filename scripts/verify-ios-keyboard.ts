@@ -298,20 +298,16 @@ async function runSuite() {
       await page.waitForSelector(openSel, { timeout: 10000 } as any);
       await Bun.sleep(150);
 
+      if (flowName === "intake") {
+        // Test keyboard viewport geometry in idle edit state rather than live audio recording.
+        await page.evaluate(() => {
+          Object.defineProperty(window, "MediaRecorder", { configurable: true, value: undefined });
+        });
+      }
       // Open sheet.
       await page.evaluate((sel: string) => (document.querySelector(sel) as HTMLElement).click(), openSel);
       await page.waitForSelector(taSel, { timeout: 5000 } as any);
       await waitFrames(page, 4);
-      if (flowName === "intake") {
-        // Voice intake auto-starts recording when dictation is enabled; cancel recording before testing keyboard toggle.
-        await page.evaluate(() => {
-          const sheet = document.querySelector(".sheet.compose-sheet");
-          if (sheet?.classList.contains("listening")) {
-            (document.querySelector("#imcancel") as HTMLElement | null)?.click();
-          }
-        });
-        await waitFrames(page, 3);
-      }
 
       if (screenshotDir) await page.screenshot({ path: join(screenshotDir, `${flowName}-1-closed.png`) });
       check(await inspectSheetGeometry(page, `${flowName}/closed`, 59, false));

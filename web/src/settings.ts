@@ -44,9 +44,9 @@ export function mountSettingsView(deps: SettingsDeps): () => void {
     <div class="label">Appearance</div><div class="group">
       <div class="set"><span class="grow">Theme</span>${segHtml("theme", [["dark", "Dark"], ["light", "Light"], ["system", "Auto"]])}</div></div>
     <div class="label">Terminal</div><div class="group">
-      <div class="set"><span class="grow">View<small>Clean strips CLI footer chrome on phone. Switch anytime in the header.</small></span>${segHtml("terminalView", [["clean", "Clean"], ["tty", "Raw TTY"]])}</div>
-      <div class="set"><span class="grow">Text size</span><div class="step"><button type="button" data-font="-1" aria-label="Decrease text size">−</button><span class="val" id="set-font-val" style="width:34px;text-align:center"></span><button type="button" data-font="1" aria-label="Increase text size">+</button></div></div>
-      <div class="set"><span class="grow">Width<small>Fit sets the terminal to the phone width. Desktop keeps the desktop size and scrolls sideways.</small></span>${segHtml("wide", [["0", "Fit"], ["1", "Desktop"]])}</div></div>
+      <div class="set"><span class="grow">View<small>Clean strips CLI footer chrome. Switch anytime in the header.</small></span>${segHtml("terminalView", [["clean", "Clean"], ["tty", "Raw TTY"]])}</div></div>
+    <div class="label">Raw TTY</div><div class="group">
+      <div class="set"><span class="grow">Text size</span><div class="step"><button type="button" data-font="-1" aria-label="Decrease text size">−</button><span class="val" id="set-font-val" style="width:34px;text-align:center"></span><button type="button" data-font="1" aria-label="Increase text size">+</button></div></div></div>
     <div class="label">Alerts</div><div class="group">
       <div class="set"><span class="grow">Notifications<small>Off disables banners and the home-screen badge.</small></span>${segHtml("notifications", [["off", "Off"], ["badge", "Badge"], ["all", "All"]])}</div></div>
     <div class="label">Inbox</div><div class="group">

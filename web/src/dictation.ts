@@ -15,14 +15,13 @@ export type MicUI = {
   barsHost: HTMLElement;
   timeEl: HTMLElement;
   stopBtn: HTMLButtonElement;
-  cancelBtn: HTMLButtonElement;
+  cancelBtn?: HTMLButtonElement | null;
   target: DictationTarget;
   onState?: (state: MicLookState) => void;
 };
 
 export type DictationHost = {
   toast: (text: string) => void;
-  saveLastMsg?: (text: string) => void;
 };
 
 type ActiveRecorder = {
@@ -59,7 +58,7 @@ function micLook(ui: MicUI, state: MicLookState) {
   btn.setAttribute("aria-label", { idle: "Dictate", rec: "Stop dictation", busy: "Transcribing", retry: "Dictate" }[state]);
   stopBtn.disabled = state === "busy";
   stopBtn.setAttribute("aria-label", state === "busy" ? "Transcribing" : "Stop dictation");
-  cancelBtn.hidden = state === "busy";
+  if (cancelBtn) cancelBtn.hidden = state === "busy";
   ui.onState?.(state);
 }
 
@@ -103,7 +102,6 @@ function persistBackgroundTranscript(target: DictationTarget, text: string, host
     case "compose": {
       const prev = localStorage.getItem(target.draftKey) ?? "";
       try { localStorage.setItem(target.draftKey, appendDraftText(prev, text)); } catch {}
-      host.saveLastMsg?.(text);
       host.toast("Dictation saved to draft");
       return;
     }

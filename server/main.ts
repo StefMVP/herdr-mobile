@@ -20,7 +20,7 @@ import { closeTerminal, closeSpace, renameSpace, newSpace, folders, dictate, dic
 import { createIntakeRunner, handleIntakeRequest } from "./intake.ts";
 import { EventLog } from "./log.ts";
 import { join, extname, basename } from "node:path";
-import { stat } from "node:fs/promises";
+import { mkdir, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 
 // Optional (HM_HOME_FILES=1): open files in the home folder that agents print as paths.
@@ -685,6 +685,18 @@ async function handleAction(action: string, b: any, req: Request): Promise<Respo
       case "send": return json(req, await core.call("terminal.send", { terminal: t, text: String(b.text ?? ""), wait: false }, 70_000));
       case "interrupt": return json(req, await core.call("terminal.interrupt", { terminal: t }, 20_000));
       case "put": return json(req, await core.call("terminal.put", { terminal: t, name: basename(String(b.name ?? "image.png")), data: String(b.data ?? "") }, 30_000));
+      case "intake/photo": {
+        const rawData = String(b.data ?? "");
+        if (!rawData || rawData.length > 14_000_000) return json(req, { error: "invalid image payload" }, 400);
+        const safeName = basename(String(b.name ?? "image.jpg")).replace(/[^a-zA-Z0-9._-]/g, "_") || "image.jpg";
+        const dir = "/tmp/herdr-mobile-intake";
+        await mkdir(dir, { recursive: true, mode: 0o700 });
+        const outPath = join(dir, `${Date.now()}-${safeName}`);
+        const buf = Buffer.from(rawData, "base64");
+        if (!buf.length || buf.length > 10_000_000) return json(req, { error: "invalid image size" }, 400);
+        await Bun.write(outPath, buf, { mode: 0o600 });
+        return json(req, { path: outPath });
+      }
       case "close": return json(req, await closeTerminal(t, (x) => core.call("terminal.kill", { terminal: x })));
       case "space/close": if (!FEATURES.app) return json(req, { error: "needs the Herdr app (herdr-app)" }, 501);
         return json(req, await closeSpace(String(b.id ?? "")));

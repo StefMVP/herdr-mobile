@@ -14,6 +14,7 @@ import {
   settleHistoryLoad,
 } from "../shared/reader-history.ts";
 import { lastSaid } from "../server/peek.ts";
+import { extractClipboardImages } from "../web/src/shrink.ts";
 
 describe("HcMessagePort", () => {
   test("parses single-line and multi-line <hc> tags with sender id, name, tone, and report paths", () => {
@@ -101,5 +102,20 @@ describe("HistoryDepthState", () => {
     h = settleHistoryLoad(h, 9000);
     expect(h.kind === "ready" && h.reachedStart).toBe(true);
     expect(canLoadEarlierHistory(h)).toBe(false);
+  });
+});
+
+describe("extractClipboardImages", () => {
+  test("extracts image files from clipboardData.items and ignores text entries", () => {
+    const imgFile = new File([new Uint8Array([1, 2, 3])], "clip.png", { type: "image/png" });
+    const fakeDt = {
+      items: [
+        { kind: "string", type: "text/plain", getAsFile: () => null },
+        { kind: "file", type: "image/png", getAsFile: () => imgFile },
+      ],
+      files: [],
+    } as unknown as DataTransfer;
+    expect(extractClipboardImages(fakeDt)).toEqual([imgFile]);
+    expect(extractClipboardImages(null)).toEqual([]);
   });
 });

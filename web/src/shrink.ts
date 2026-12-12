@@ -1,3 +1,22 @@
+export function extractClipboardImages(dt: DataTransfer | null | undefined): File[] {
+  if (!dt) return [];
+  const out: File[] = [];
+  if (dt.items && dt.items.length > 0) {
+    for (const item of Array.from(dt.items)) {
+      if (item.kind === "file" && item.type.startsWith("image/")) {
+        const f = item.getAsFile();
+        if (f) out.push(f);
+      }
+    }
+  }
+  if (out.length === 0 && dt.files && dt.files.length > 0) {
+    for (const f of Array.from(dt.files)) {
+      if (f.type.startsWith("image/")) out.push(f);
+    }
+  }
+  return out;
+}
+
 export async function shrink(f: File): Promise<string> {
   const b64 = (b: Blob) => new Promise<string>((res) => { const r = new FileReader(); r.onload = () => res(String(r.result).split(",")[1]); r.readAsDataURL(b); });
   try {

@@ -1,9 +1,12 @@
-// Lazy-loaded Voice-to-Space Auto-Router UI (minimal Speak sheet and 2-option confirm pill).
+// Lazy-loaded Voice-to-Space Auto-Router UI (unified with Compose toolbar, images + clipboard paste, zero cancel/repaste clutter).
 import {
   INTAKE_DRAFT_KEY,
   appendDraftText,
+  canSendCompose,
+  type ComposePhase,
   type DictationTarget,
   type MicLookState,
+  type PhotoState,
 } from "./ui-state.ts";
 import {
   attachMic,
@@ -16,6 +19,7 @@ import {
   stopRecordingNow,
   type MicUI,
 } from "./dictation.ts";
+import { extractClipboardImages, shrink } from "./shrink.ts";
 
 export type IntakeAlt = {
   action?: "append_existing" | "create_space" | string | null;
@@ -47,8 +51,14 @@ export type ConfirmChoice =
   | { kind: "existing"; label: string; detail: string; confirmSpace: string }
   | { kind: "create"; label: string; detail: string; folder: string | null };
 
-type IntakeSheetPhase = { kind: "editing" } | { kind: "routing" };
 type IntakeConfirmPhase = { kind: "picking" } | { kind: "submitting" };
+
+type PhotoItem = {
+  id: number;
+  name: string;
+  url: string;
+  state: PhotoState;
+};
 
 export type IntakeDeps = {
   sheet: (html: string, onClose?: () => void, cls?: string) => {
@@ -60,7 +70,7 @@ export type IntakeDeps = {
   toast: (text: string) => void;
   go: (path: string) => void;
   esc: (s: unknown) => string;
-  icons: { mic: string; spin: string; kbd: string; retry: string };
+  icons: { mic: string; spin: string; kbd: string; retry: string; photo: string };
   canDictate: boolean;
   canApp: boolean;
   onRouted?: (res: IntakeReply) => void;
@@ -213,39 +223,45 @@ export function openVoiceIntakeSheet(deps: IntakeDeps, { autoRecord = false }: {
   clearIntakeOverlay();
   const target: DictationTarget = { kind: "intake" };
   const host = { toast: deps.toast };
+  const files: PhotoItem[] = [];
+  let nextPhotoId = 1;
   let micState: MicLookState = "idle";
-  let sheetPhase: IntakeSheetPhase = { kind: "editing" };
+  let sheetPhase: ComposePhase = { kind: "editing" };
   let ui: MicUI | null = null;
   const draft = loadIntakeDraft();
 
   const { el, close, bindKeyboard } = deps.sheet(`<div class="compose intake-sheet">
     <div class="intake-pill-status" id="istatus" hidden></div>
-    <textarea id="ita" rows="3" placeholder="Ask or route…" enterkeyhint="send">${deps.esc(draft)}</textarea>
+    <textarea id="ita" rows="3" placeholder="Message" enterkeyhint="send">${deps.esc(draft)}</textarea>
+    <div class="thumbs" id="ith"></div>
     <div class="recover" id="irecov" hidden></div>
     <div class="intake-err" id="ierr" hidden></div>
     <div class="cfoot">
-      <div class="crow intake-row">
+      <div class="crow">
+        <label class="btn ghost cicon" aria-label="Add photo">${deps.icons.photo}<input id="ifile" type="file" accept="image/*" multiple hidden></label>
         <button class="btn ghost cicon" id="ikbd" type="button" aria-label="Toggle keyboard" aria-pressed="false">${deps.icons.kbd}</button>
-        ${deps.canDictate ? `<button class="btn ghost cicon" id="imic" type="button" aria-label="Record">${deps.icons.mic}</button>` : ""}
-        <button class="btn ghost intake-act" id="icancel" type="button">Cancel</button>
-        <button class="btn intake-act" id="igo" type="button">Send</button>
+        ${deps.canDictate ? `<button class="micbar" id="imic" type="button" aria-label="Dictate">${deps.icons.mic}<span>Dictate</span></button>` : ""}
+        <button class="btn csend" id="igo" type="button">Send</button>
       </div>
       <div class="microw" id="ims">
-        <button class="btn ghost mcancel" id="imcancel" type="button">Cancel</button>
         <button class="btn mstop" id="imstop" type="button" aria-label="Stop recording">
           <span class="mrec"><span class="micdot"></span><span class="mictime" id="imtime">0:00</span><span class="lv" id="imlv">${"<i></i>".repeat(7)}</span><span class="mstat">Stop</span></span>
           <span class="mbusy">${deps.icons.spin}<span>Transcribing…</span></span>
         </button>
       </div>
     </div></div>`, () => {
-    if (ui) detachMic(ui);
+    if (ui) {
+      if (micState === "rec") cancelMic(ui);
+      detachMic(ui);
+    }
+    for (const f of files) URL.revokeObjectURL(f.url);
   }, "compose-sheet");
 
   const ta = el.querySelector("#ita") as HTMLTextAreaElement;
   const goBtn = el.querySelector("#igo") as HTMLButtonElement;
-  const cancelBtn = el.querySelector("#icancel") as HTMLButtonElement;
   const kbdBtn = el.querySelector("#ikbd") as HTMLButtonElement;
   const micBtn = el.querySelector("#imic") as HTMLElement | null;
+  const thumbs = el.querySelector("#ith") as HTMLElement;
   const statusEl = el.querySelector("#istatus") as HTMLElement;
   const errEl = el.querySelector("#ierr") as HTMLElement;
   const recovEl = el.querySelector("#irecov") as HTMLElement;
@@ -269,11 +285,15 @@ export function openVoiceIntakeSheet(deps: IntakeDeps, { autoRecord = false }: {
     recovEl.innerHTML = "";
   };
   const syncGo = () => {
-    const routing = sheetPhase.kind === "routing";
-    const busy = routing || micState === "rec" || micState === "busy";
-    goBtn.disabled = busy || !ta.value.trim();
-    goBtn.textContent = routing ? "Sending…" : "Send";
-    const pillText = routing
+    const busy = sheetPhase.kind !== "editing" || micState === "rec" || micState === "busy";
+    goBtn.disabled = busy || !canSendCompose(sheetPhase, { kind: "idle" }, target, ta.value, files.length);
+    switch (sheetPhase.kind) {
+      case "editing": goBtn.textContent = "Send"; break;
+      case "uploading": goBtn.textContent = "Uploading…"; break;
+      case "sending": goBtn.textContent = "Sending…"; break;
+      default: { const _exhaustive: never = sheetPhase; return _exhaustive; }
+    }
+    const pillText = sheetPhase.kind === "sending"
       ? "Routing…"
       : micState === "rec"
         ? "Listening…"
@@ -284,13 +304,90 @@ export function openVoiceIntakeSheet(deps: IntakeDeps, { autoRecord = false }: {
     statusEl.textContent = pillText;
   };
 
-  async function dispatch(rawText: string) {
-    const text = rawText.trim();
-    if (!text || sheetPhase.kind !== "editing") return;
-    sheetPhase = { kind: "routing" };
+  const drawThumbs = () => {
+    thumbs.innerHTML = files.map((f) => {
+      const cls = f.state.kind === "uploading" ? "up" : f.state.kind === "error" ? "err" : "";
+      return `<div class="thumb ${cls}" data-pid="${f.id}">
+        <img src="${f.url}" alt="">${f.state.kind === "uploading" ? `<span class="tspin">${deps.icons.spin}</span>` : ""}
+        <button class="x" type="button" data-rm="${f.id}" aria-label="Remove">×</button></div>`;
+    }).join("");
+    syncGo();
+  };
+
+  const attachImages = (picked: File[]) => {
+    if (!picked.length) return;
+    for (const f of picked) {
+      const rawName = f.name || `paste-${Date.now()}.png`;
+      const name = rawName.replace(/\.(heic|heif)$/i, ".jpg") || "photo.jpg";
+      const item: PhotoItem = {
+        id: nextPhotoId++,
+        name,
+        url: URL.createObjectURL(f),
+        state: {
+          kind: "uploading",
+          promise: shrink(f).then((data) => deps.post("intake/photo", { name, data })).then((r) => {
+            item.state = { kind: "ready", path: r.path as string };
+            drawThumbs();
+            return r.path as string;
+          }, (err) => {
+            item.state = { kind: "error", message: (err as Error).message || "Upload failed" };
+            drawThumbs();
+            throw err;
+          }),
+        },
+      };
+      files.push(item);
+    }
+    drawThumbs();
+  };
+
+  (el.querySelector("#ifile") as HTMLInputElement).onchange = (e) => {
+    const input = e.target as HTMLInputElement;
+    const picked = Array.from(input.files ?? []);
+    input.value = "";
+    attachImages(picked);
+  };
+  thumbs.addEventListener("click", (e) => {
+    const rm = ((e.target as HTMLElement).closest("[data-rm]") as HTMLElement | null)?.dataset.rm;
+    if (!rm) return;
+    const idx = files.findIndex((f) => f.id === Number(rm));
+    if (idx < 0) return;
+    URL.revokeObjectURL(files[idx]!.url);
+    files.splice(idx, 1);
+    drawThumbs();
+  });
+  ta.addEventListener("paste", (e) => {
+    const imgs = extractClipboardImages(e.clipboardData);
+    if (!imgs.length) return;
+    e.preventDefault();
+    attachImages(imgs);
+  });
+
+  async function dispatch() {
+    if (sheetPhase.kind !== "editing" || goBtn.disabled) return;
+    const hasPending = files.some((f) => f.state.kind === "uploading");
+    sheetPhase = hasPending ? { kind: "uploading" } : { kind: "sending" };
     showErr("");
     syncGo();
     try {
+      const paths = files.length
+        ? await Promise.all(files.map((f) => {
+            switch (f.state.kind) {
+              case "ready": return Promise.resolve(f.state.path);
+              case "uploading": return f.state.promise;
+              case "error": return Promise.reject(new Error(f.state.message));
+              default: { const _exhaustive: never = f.state; return _exhaustive; }
+            }
+          }))
+        : [];
+      sheetPhase = { kind: "sending" };
+      syncGo();
+      const text = [ta.value.trim(), ...paths].filter(Boolean).join(" ");
+      if (!text) {
+        sheetPhase = { kind: "editing" };
+        syncGo();
+        return;
+      }
       const res = await deps.post("intake", { text, execute: true }) as IntakeReply;
       if (res.status === "routed" || res.status === "created" || res.status === "planned") {
         saveIntakeDraft("");
@@ -319,18 +416,17 @@ export function openVoiceIntakeSheet(deps: IntakeDeps, { autoRecord = false }: {
   ta.addEventListener("keydown", (e) => {
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
-      void dispatch(ta.value);
+      void dispatch();
     }
   });
-  goBtn.onclick = () => { void dispatch(ta.value); };
-  cancelBtn.onclick = () => close();
+  goBtn.onclick = () => { void dispatch(); };
 
   const onTranscribed = (text: string) => {
     ta.value = appendDraftText(ta.value, text);
     saveIntakeDraft(ta.value);
     syncGo();
     drawRecover();
-    void dispatch(ta.value);
+    if (!files.length) void dispatch();
   };
 
   recovEl.addEventListener("click", (e) => {
@@ -347,7 +443,6 @@ export function openVoiceIntakeSheet(deps: IntakeDeps, { autoRecord = false }: {
       barsHost: el.querySelector("#imlv") as HTMLElement,
       timeEl: el.querySelector("#imtime") as HTMLElement,
       stopBtn: el.querySelector("#imstop") as HTMLButtonElement,
-      cancelBtn: el.querySelector("#imcancel") as HTMLButtonElement,
       target,
       onState(next) {
         micState = next;
@@ -362,7 +457,6 @@ export function openVoiceIntakeSheet(deps: IntakeDeps, { autoRecord = false }: {
       void startMic(ui!, onTranscribed, host);
     };
     ui.stopBtn.onclick = () => { stopRecordingNow(); };
-    ui.cancelBtn.onclick = () => { cancelMic(ui!); };
     if (autoRecord && micState === "idle" && typeof navigator.mediaDevices?.getUserMedia === "function" && typeof MediaRecorder !== "undefined") {
       void startMic(ui, onTranscribed, host);
     }

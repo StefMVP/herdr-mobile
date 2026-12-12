@@ -219,10 +219,20 @@ if (/^Environment=PATH=/m.test(read("scripts/herdr-mobile.service"))) {
   if (dockBody.includes("position: fixed")) {
     fail("web/src/styles.css", ".dock must be a flex footer child rather than position: fixed floating over scrollable content");
   }
+  // 14. iOS Safari auto-zooms on focus if any input/textarea font-size is below 16px.
+  for (const sel of [".search input {", ".rd-in {", ".compose textarea {", ".set textarea {"]) {
+    const idx = css.indexOf(sel);
+    if (idx < 0) continue;
+    const body = extractBlock(css, idx);
+    const m = body.match(/font-size:\s*(\d+(?:\.\d+)?)px/);
+    if (!m || Number(m[1]) < 16) {
+      fail("web/src/styles.css", `${sel} must use font-size >= 16px to prevent iOS Safari zoom-on-focus`);
+    }
+  }
 }
 
 if (errors.length) {
   console.error("Structural lint failed:\n" + errors.map((e) => `  - ${e}`).join("\n"));
   process.exit(1);
 }
-console.log("lint ok (13 structural checks passed)");
+console.log("lint ok (14 structural checks passed)");

@@ -245,6 +245,90 @@ async function run() {
       };
     });
     assert(readerAfter.hasEarlierText && readerAfter.listItems > readerBefore.listItemCount, `Load earlier fetches deeper scrollback (${readerBefore.listItemCount} -> ${readerAfter.listItems} list items)`);
+
+    // 4. Clean Reader footer sizing + Terminal menu sheet cleanup + Compose unified toolbar (no Repaste / no Cancel / photo input)
+    const footerMetrics = await page.evaluate(() => {
+      const inp = document.querySelector("#rd-in") as HTMLElement;
+      const mic = document.querySelector("#rd-mic") as HTMLElement;
+      return {
+        inH: Math.round(inp.getBoundingClientRect().height),
+        inFont: parseFloat(getComputedStyle(inp).fontSize),
+        micW: Math.round(mic.getBoundingClientRect().width),
+        micH: Math.round(mic.getBoundingClientRect().height),
+      };
+    });
+    assert(footerMetrics.inH >= 44 && footerMetrics.inFont >= 16, `Reader reply input taller and >=16px (${footerMetrics.inH}px, ${footerMetrics.inFont}px font)`);
+    assert(footerMetrics.micW >= 48 && footerMetrics.micH >= 48, `Reader mic button >=48x48 (${footerMetrics.micW}x${footerMetrics.micH})`);
+
+    await clickSelector(page, "#tm");
+    await page.waitForSelector(".tmlist", { timeout: 5000 } as any);
+    const tmCheck = await page.evaluate(() => {
+      const txt = (document.querySelector(".sheet") as HTMLElement)?.textContent ?? "";
+      return {
+        hasDesktopSize: /Desktop size/i.test(txt),
+        hasPin: /\bPin\b/i.test(txt),
+        hasMarkUnread: /Mark unread/i.test(txt),
+        hasOpenSpace: /Open space/i.test(txt),
+        hasTabsEyebrow: /\d+\s+tabs/i.test(txt),
+      };
+    });
+    assert(!tmCheck.hasDesktopSize && !tmCheck.hasPin && !tmCheck.hasMarkUnread && !tmCheck.hasOpenSpace && !tmCheck.hasTabsEyebrow, "Terminal menu removed Desktop size, Pin, Mark unread, Open space, and N tabs eyebrow");
+    await clickSelector(page, ".scrim");
+    await Bun.sleep(100);
+
+    // Compose sheet check (no Repaste, no Cancel, has photo input)
+    await clickSelector(page, "#rd-mic");
+    await page.waitForSelector("#ta", { timeout: 5000 } as any);
+    const composeCheck = await page.evaluate(() => {
+      const sh = document.querySelector(".sheet") as HTMLElement;
+      const txt = sh.textContent ?? "";
+      return {
+        hasRepaste: /Repaste/i.test(txt),
+        hasCancel: /\bCancel\b/i.test(txt),
+        hasPhotoInput: !!sh.querySelector('input[type="file"][accept="image/*"]'),
+      };
+    });
+    assert(!composeCheck.hasRepaste && !composeCheck.hasCancel && composeCheck.hasPhotoInput, "Compose sheet has no Repaste/Cancel and includes image picker");
+
+    // 5. New Space sheet + Speak sheet on /inbox
+    await page.goto(`${BASE}/inbox`);
+    await page.waitForSelector("#plus", { timeout: 8000 } as any);
+    await injectIosSafeArea(page);
+    await clickSelector(page, "#plus");
+    await page.waitForSelector("#fq", { timeout: 5000 } as any);
+    await Bun.sleep(200);
+    const newSpaceCheck = await page.evaluate(() => {
+      const sh = document.querySelector(".sheet") as HTMLElement;
+      const fq = document.querySelector("#fq") as HTMLElement;
+      const rows = sh.querySelectorAll("#fl button[data-f]").length;
+      const txt = sh.textContent ?? "";
+      return {
+        fontPx: parseFloat(getComputedStyle(fq).fontSize),
+        recentCount: rows,
+        hasNextInTilde: /Next in ~/i.test(txt),
+        isFlexPicker: sh.classList.contains("picker-sheet"),
+      };
+    });
+    assert(newSpaceCheck.fontPx >= 16, `New space search input >= 16px prevents iOS zoom (${newSpaceCheck.fontPx}px)`);
+    assert(newSpaceCheck.recentCount <= 3 && !newSpaceCheck.hasNextInTilde && newSpaceCheck.isFlexPicker, `New space shows <=3 recent folders without 'Next in ~' (rows=${newSpaceCheck.recentCount})`);
+    await clickSelector(page, ".scrim");
+    await Bun.sleep(100);
+
+    // Speak sheet check (unified toolbar: photo input, Dictate, Send, no Cancel, no Repaste)
+    await page.evaluate(() => { Object.defineProperty(window, "MediaRecorder", { configurable: true, value: undefined }); });
+    await clickSelector(page, "#voice-intake");
+    await page.waitForSelector("#ita", { timeout: 5000 } as any);
+    const speakCheck = await page.evaluate(() => {
+      const sh = document.querySelector(".sheet") as HTMLElement;
+      const txt = sh.textContent ?? "";
+      return {
+        hasCancel: /\bCancel\b/i.test(txt),
+        hasRepaste: /Repaste/i.test(txt),
+        hasPhotoInput: !!sh.querySelector('input[type="file"][accept="image/*"]'),
+        hasDictate: !!sh.querySelector("#imic"),
+      };
+    });
+    assert(!speakCheck.hasCancel && !speakCheck.hasRepaste && speakCheck.hasPhotoInput && speakCheck.hasDictate, "Speak sheet matches Compose toolbar with photo support and zero Cancel/Repaste");
   } finally {
     await browser.close().catch(() => {});
     demo.kill();

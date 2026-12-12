@@ -5,7 +5,7 @@ import type { MeInfo } from "./mux.ts";
 export type SpaceSheetsDeps = {
   getMe: () => MeInfo;
   getState: () => State;
-  sheet: (html: string) => { el: HTMLElement; close: () => void };
+  sheet: (html: string, onClose?: () => void, cls?: string) => { el: HTMLElement; close: () => void };
   post: (action: string, body: unknown) => Promise<any>;
   toast: (text: string) => void;
   go: (path: string, replace?: boolean) => void;
@@ -29,26 +29,39 @@ export function openNewSpaceSheet(deps: SpaceSheetsDeps) {
   const { getMe, sheet, post, toast, go, esc, home, searchIcon } = deps;
   const ME = getMe();
   if (!ME.features.app) return toast("New space needs the Herdr app on the server.");
-  const { el, close } = sheet(`<h2>New space</h2><label class="search">${searchIcon}<input id="fq" type="search" aria-label="Search folders" placeholder="Search folders or enter a path" autocomplete="off" enterkeyhint="next"></label>
-    <button class="btn wide" id="fnext" data-f="~">Next in ~</button>
-    <div class="label" id="folder-label">Recent folders</div><div id="fl" class="group scroll"><div class="empty">Loading…</div></div>`);
-  const next = el.querySelector("#fnext") as HTMLElement;
+  const { el, close } = sheet(`<div class="picker">
+    <div class="picker-top">
+      <h2>New space</h2>
+      <label class="search">${searchIcon}<input id="fq" type="search" aria-label="Search folders" placeholder="Search folders or path" autocomplete="off" enterkeyhint="go"></label>
+    </div>
+    <div class="label" id="folder-label">Recent</div>
+    <div id="fl" class="group scroll"><div class="empty">Loading…</div></div>
+    <div class="picker-foot" id="pfoot" hidden>
+      <button class="btn wide" id="fnext" type="button" data-f=""></button>
+    </div>
+  </div>`, undefined, "compose-sheet picker-sheet");
+
+  const foot = el.querySelector("#pfoot") as HTMLElement;
+  const next = el.querySelector("#fnext") as HTMLButtonElement;
   const results = el.querySelector("#fl") as HTMLElement;
+  const labelEl = el.querySelector("#folder-label") as HTMLElement;
   let list: FolderList | null = foldersCache;
   let lastFoldersJson = list ? JSON.stringify(list) : "";
+
   const draw = (q: string) => {
     const typedPath = q === "~" || q.startsWith("~/") || q.startsWith("/");
-    const hits = list ? matchFolders(list, q).slice(0, 40) : [];
-    const path = typedPath ? q : q ? hits[0]?.path : "~";
-    next.hidden = !path;
-    next.dataset.f = path ?? "";
-    next.textContent = path ? `Next in ${home(path)}` : "";
+    const hits = list ? matchFolders(list, q) : [];
+    const shown = q ? hits.slice(0, 12) : hits.slice(0, 3);
+    const customTarget = typedPath ? q : (q && shown.length === 0 ? q : "");
+    foot.hidden = !customTarget;
+    next.dataset.f = customTarget;
+    next.textContent = customTarget ? `Open ${home(customTarget)}` : "";
     if (!list) return;
-    const lbl = el.querySelector("#folder-label");
-    if (lbl) lbl.textContent = q ? "Search results" : list.recent.length ? "Recent folders" : "Project folders";
-    results.innerHTML = hits.map((f) => `<button class="act" data-f="${esc(f.path)}"><span class="grow">${esc(f.name)}<small>${esc(home(f.path))}</small></span></button>`).join("")
-      || `<div class="empty">${q ? "No matching folders." : "No folders found."}</div>`;
+    labelEl.textContent = q ? "Matches" : "Recent";
+    results.innerHTML = shown.map((f) => `<button type="button" class="act" data-f="${esc(f.path)}"><span class="grow">${esc(f.name)}<small>${esc(home(f.path))}</small></span></button>`).join("")
+      || `<div class="empty">${q ? "No matching folders." : "No recent folders."}</div>`;
   };
+
   const fq = el.querySelector("#fq") as HTMLInputElement;
   if (list) draw("");
   fetch("/api/folders").then((r) => {
@@ -64,15 +77,23 @@ export function openNewSpaceSheet(deps: SpaceSheetsDeps) {
       draw(fq.value.trim());
     }
   }).catch(() => { if (!list && el.isConnected) results.innerHTML = `<div class="empty">Could not load folders.</div>`; });
+
   fq.oninput = () => draw(fq.value.trim());
-  fq.onkeydown = (e) => { if (e.key === "Enter") { e.preventDefault(); next.click(); } };
+  fq.onkeydown = (e) => {
+    if (e.key !== "Enter") return;
+    e.preventDefault();
+    if (!foot.hidden && next.dataset.f) { next.click(); return; }
+    const first = results.querySelector<HTMLButtonElement>("button[data-f]");
+    first?.click();
+  };
+
   el.addEventListener("click", (e) => {
     const f = ((e.target as HTMLElement).closest("[data-f]") as HTMLElement | null)?.dataset.f;
     if (!f) return;
     close();
     const name = f === "~" ? "home folder" : f.split("/").pop()!;
     const agentChoices = ME.agents?.length ? ME.agents : AGENTS;
-    const s2 = sheet(`<h2>Start in ${esc(name)}</h2><div class="group">${agentChoices.map((a) => `<button class="act" data-agent="${a.cmd || "shell"}"><span class="grow">${a.label}<small>${esc(a.cmd || "login shell")} · ${esc(home(f))}</small></span></button>`).join("")}</div>`);
+    const s2 = sheet(`<h2>Start in ${esc(name)}</h2><div class="group">${agentChoices.map((a) => `<button type="button" class="act" data-agent="${a.cmd || "shell"}"><span class="grow">${a.label}<small>${esc(a.cmd || "login shell")} · ${esc(home(f))}</small></span></button>`).join("")}</div>`);
     s2.el.addEventListener("click", async (ev) => {
       const agent = ((ev.target as HTMLElement).closest("[data-agent]") as HTMLElement | null)?.dataset.agent;
       if (!agent) return;
@@ -91,7 +112,7 @@ export function openRenameSpaceFlow(id: string, deps: SpaceSheetsDeps) {
   if (!sp) return;
   const { el, close } = sheet(`<h2>Rename space</h2>
     <label class="search"><input id="rn" type="text" aria-label="Space name" placeholder="Space name" autocomplete="off" maxlength="60" value="${esc(sp.name)}"></label>
-    <div class="crow"><button class="btn ghost ctool" id="rcancel">Cancel</button><button class="btn csend" id="rsave">Save</button></div>`);
+    <div class="crow"><button type="button" class="btn csend" id="rsave">Save</button></div>`);
   const input = el.querySelector("#rn") as HTMLInputElement;
   const saveBtn = el.querySelector("#rsave") as HTMLButtonElement;
   requestAnimationFrame(() => {
@@ -118,6 +139,5 @@ export function openRenameSpaceFlow(id: string, deps: SpaceSheetsDeps) {
     }
   };
   saveBtn.onclick = () => void submit();
-  (el.querySelector("#rcancel") as HTMLElement).onclick = close;
   input.onkeydown = (e) => { if (e.key === "Enter") { e.preventDefault(); void submit(); } };
 }
