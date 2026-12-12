@@ -107,8 +107,8 @@ for (const file of listTs("web/src")) {
   const term = read("web/src/term.ts");
   const recIdx = term.indexOf("onReconnect()");
   const recBody = recIdx >= 0 ? extractBlock(term, recIdx) : "";
-  if (!recBody.includes("p.attached = false")) {
-    fail("web/src/term.ts", "onReconnect() must reset p.attached = false so detached channels cannot silently drop input");
+  if (!recBody.includes('p.lifecycle = { kind: "detached"')) {
+    fail("web/src/term.ts", "onReconnect() must reset p.lifecycle to detached so detached channels cannot silently drop input");
   }
   if (!recBody.includes("captureScroll(") || !term.includes("findRestoredViewportY(")) {
     fail("web/src/term.ts", "terminal reconnect must capture and restore scroll position instead of snapping readers to the bottom");

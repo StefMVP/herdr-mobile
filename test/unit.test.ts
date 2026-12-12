@@ -10,7 +10,8 @@ import { encodeMuxFrame, decodeMuxFrame, formatPastePayload } from "../shared/mu
 import { lastSaid } from "../server/peek.ts";
 import { slimTerminal, subsOf } from "../server/state.ts";
 import { observeScreen, screenForks } from "../shared/activity.js";
-import { KNOWN_AGENTS, agentArgv, discoverAgents, renameSpace } from "../server/app.ts";
+import { renameSpace } from "../server/app.ts";
+import { PathDiscoveryAgentCatalogAdapter } from "../server/agent-catalog.ts";
 import { AGENTS, kindOf, inbox, leadOf, spaceTerminals, isUnattachedChild, placeOf, userSpaces, userTerminals, homeLink, linkPattern, findTerm, type State, type T } from "../web/src/model.ts";
 import { countBySpace } from "../shared/activity.js";
 import { mkdtempSync, mkdirSync, writeFileSync, symlinkSync, rmSync, utimesSync, readdirSync, readFileSync } from "node:fs";
@@ -198,8 +199,9 @@ test("bot spaces stay out of the inbox and the spaces list", () => {
 test("bots come from herdr-bot state; a broken file gives none", async () => {
   const { parseBots } = await import("../server/bots.ts");
   expect(parseBots("{")).toEqual([]);
+  const at = Date.parse("2026-11-28T16:00:00Z");
   expect(parseBots(JSON.stringify({ bots: { z: { space_id: "s2", unread: true, summary: "hi", last_run_at: "2026-11-28T10:00:00-06:00", last_outcome: "notify" }, a: { unread: false } } })))
-    .toEqual([{ name: "z", space: "s2", unread: true, summary: "hi", at: Date.parse("2026-11-28T16:00:00Z"), outcome: "notify" }]);
+    .toEqual([{ name: "z", space: "s2", unread: true, summary: "hi", at, outcome: "notify", status: { kind: "notified", at, unread: true } }]);
 });
 
 test("forks and background agents (core records) count as the desktop tree counts sub-agents", () => {
@@ -260,9 +262,10 @@ test("formatPastePayload normalizes newlines and honors bracketed paste mode", (
   expect(formatPastePayload("hello\nworld", true)).toBe("\x1b[200~hello\rworld\x1b[201~");
 });
 
-test("agent pickers put Antigravity first and match the server agent table", () => {
+test("agent pickers put Antigravity first and match standalone path discovery", () => {
   expect(AGENTS[0]).toEqual({ label: "Antigravity", cmd: "agy" });
-  expect(KNOWN_AGENTS.map((a) => a.cmd)).toEqual(AGENTS.filter((a) => a.cmd).map((a) => a.cmd));
+  const adapter = new PathDiscoveryAgentCatalogAdapter({ whichFn: (cmd) => `/usr/bin/${cmd}` });
+  expect(adapter.agents().map((a) => a.cmd)).toEqual(AGENTS.map((a) => a.cmd));
 });
 
 test("renameSpace rejects an empty space id", async () => {
@@ -304,20 +307,23 @@ test("spaceTerminals includes unattached child descendants and taskSpace termina
   expect(spaceActiveSum).toBe(counts.get(sp.id)!);
 });
 
-test("discoverAgents finds installed CLIs and custom HM_AGENTS without hardcoding", () => {
-  const found = discoverAgents(
-    { HM_AGENTS: "Goose:goose,Aider:aider" },
-    (cmd) => (cmd === "agy" || cmd === "codex" ? `/usr/bin/${cmd}` : null),
-  );
-  expect(found.map((a) => a.cmd)).toEqual(["goose", "aider", "agy", "codex", ""]);
+test("PathDiscoveryAgentCatalogAdapter finds installed CLIs and custom HM_AGENTS", () => {
+  const catalog = new PathDiscoveryAgentCatalogAdapter({
+    env: { HM_AGENTS: "Goose:goose,Aider:aider" },
+    whichFn: (cmd) => (cmd === "agy" || cmd === "codex" ? `/usr/bin/${cmd}` : null),
+  });
+  expect(catalog.agents().map((a) => a.cmd)).toEqual(["goose", "aider", "agy", "codex", ""]);
 });
 
-test("agentArgv starts an installed agent by its absolute path and rejects unknown agents", () => {
-  const which = (cmd: string) => (cmd === "agy" ? "/home/example/.local/share/mise/shims/agy" : null);
-  expect(agentArgv("agy", {}, which)).toEqual(["/home/example/.local/share/mise/shims/agy"]);
-  expect(agentArgv("shell", {}, which)).toEqual([]);
-  expect(agentArgv("", {}, which)).toEqual([]);
-  expect(() => agentArgv("rm", {}, which)).toThrow("unknown agent");
+test("PathDiscoveryAgentCatalogAdapter.resolveArgv starts an installed agent by absolute path and rejects unknown agents", () => {
+  const catalog = new PathDiscoveryAgentCatalogAdapter({
+    env: {},
+    whichFn: (cmd) => (cmd === "agy" ? "/home/example/.local/share/mise/shims/agy" : null),
+  });
+  expect(catalog.resolveArgv("agy")).toEqual(["/home/example/.local/share/mise/shims/agy"]);
+  expect(catalog.resolveArgv("shell")).toEqual([]);
+  expect(catalog.resolveArgv("")).toEqual([]);
+  expect(() => catalog.resolveArgv("rm")).toThrow("unknown agent");
 });
 
 test("ReportIndex incremental cache detects added files and deleted folders", async () => {

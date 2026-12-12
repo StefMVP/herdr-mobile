@@ -3,6 +3,9 @@ import { readdir, stat, mkdtemp, rm, writeFile, mkdir, readFile } from "node:fs/
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { join, basename, dirname, resolve } from "node:path";
 import { homedir, tmpdir } from "node:os";
+import { PathDiscoveryAgentCatalogAdapter, type AgentCatalogProvider, type AgentChoice } from "./agent-catalog.ts";
+
+export type { AgentChoice };
 
 const APP = process.env.HM_APP ?? "herdr-app";
 const HEX = process.env.HM_HEX ?? "hex";
@@ -49,66 +52,15 @@ export async function closeTerminal(addr: string, kill: (t: string) => Promise<u
   return { closed: "terminal" };
 }
 
-export type AgentChoice = { label: string; cmd: string };
-
-export const KNOWN_AGENTS: AgentChoice[] = [
-  { label: "Antigravity", cmd: "agy" },
-  { label: "Claude Code", cmd: "claude" },
-  { label: "Codex", cmd: "codex" },
-  { label: "OpenCode", cmd: "opencode" },
-  { label: "Cursor", cmd: "cursor-agent" },
-  { label: "Pi", cmd: "pi" },
-];
-
-/** Discover installed agent CLIs dynamically from PATH + optional HM_AGENTS (`Label:cmd,...`), ending with Shell. */
-export function discoverAgents(
-  env: NodeJS.ProcessEnv = process.env,
-  which: (cmd: string) => string | null = (cmd) => Bun.which(cmd),
-): AgentChoice[] {
-  const custom: AgentChoice[] = [];
-  for (const raw of (env.HM_AGENTS ?? "").split(",")) {
-    const item = raw.trim();
-    if (!item) continue;
-    const sep = item.indexOf(":");
-    const label = (sep >= 0 ? item.slice(0, sep) : item).trim();
-    const cmd = (sep >= 0 ? item.slice(sep + 1) : item).trim();
-    if (cmd && /^[\w.-]+$/.test(cmd)) custom.push({ label: label || cmd, cmd });
-  }
-  const seen = new Set<string>();
-  const out: AgentChoice[] = [];
-  for (const item of [...custom, ...KNOWN_AGENTS]) {
-    if (seen.has(item.cmd)) continue;
-    if (custom.some((c) => c.cmd === item.cmd) || which(item.cmd)) {
-      seen.add(item.cmd);
-      out.push(item);
-    }
-  }
-  if (!out.length) out.push(...KNOWN_AGENTS.slice(0, 4));
-  out.push({ label: "Shell", cmd: "" });
-  return out;
-}
-
-/**
- * Argv for a picker choice. Start the binary by its absolute path (as fleet does), so a spawner
- * that started with an older or narrower PATH still finds it. Empty or "shell" gives a plain shell.
- */
-export function agentArgv(
-  raw: string,
-  env: NodeJS.ProcessEnv = process.env,
-  which: (cmd: string) => string | null = (cmd) => Bun.which(cmd),
-): string[] {
-  const cmd = raw.trim();
-  if (cmd === "" || cmd === "shell") return [];
-  if (!discoverAgents(env, which).some((a) => a.cmd === cmd)) throw new Error("unknown agent");
-  return [which(cmd) ?? cmd];
-}
-
-export async function newSpace(b: { folder?: unknown; name?: unknown; agent?: unknown }) {
+export async function newSpace(
+  b: { folder?: unknown; name?: unknown; agent?: unknown },
+  catalog: AgentCatalogProvider = new PathDiscoveryAgentCatalogAdapter(),
+) {
   const home = homedir();
   const folder = String(b.folder ?? "").replace(/^~(?=\/|$)/, home);
   if (!folder.startsWith(home + "/") && folder !== home) throw new Error("folder must be in your home");
   if (!(await stat(folder).catch(() => null))?.isDirectory()) throw new Error("folder not found");
-  const argv = agentArgv(String(b.agent ?? ""));
+  const argv = catalog.resolveArgv(String(b.agent ?? ""));
   const name = String(b.name ?? "").trim().slice(0, 60);
   return appDo("space.new", { folder, focus: false, ...(name ? { name } : {}), ...(argv.length ? { argv } : {}) });
 }
@@ -238,19 +190,44 @@ async function transcribe(audio: Uint8Array): Promise<string> {
     try { reply = JSON.parse(r.out); } catch {
       throw new Error(`Hex gave no result (exit ${r.code})`, { cause: r.err.trim().slice(0, 400) });
     }
-    if (reply && typeof reply === "object") {
-      if ("status" in reply && reply.status === "error") {
-        if ("code" in reply && reply.code === "no-speech") return "";
-        throw new Error("message" in reply && typeof reply.message === "string" ? reply.message : "Hex failed");
-      }
-      if (!r.code) {
-        if ("text" in reply && typeof reply.text === "string") return reply.text.trim();
-        if ("transcript" in reply && typeof reply.transcript === "string") return reply.transcript.trim();
-        if ("result" in reply && reply.result && typeof reply.result === "object" && "text" in reply.result && typeof reply.result.text === "string") return reply.result.text.trim();
+    const outcome = parseHexReply(reply, r.code);
+    switch (outcome.kind) {
+      case "transcript": return outcome.text;
+      case "no_speech": return "";
+      case "error": throw new Error(outcome.message);
+      case "unexpected":
+        throw new Error(`Hex returned an unexpected result (exit ${r.code})`, { cause: r.err.trim().slice(0, 400) });
+      default: {
+        const _exhaustive: never = outcome;
+        return _exhaustive;
       }
     }
-    throw new Error(`Hex returned an unexpected result (exit ${r.code})`, { cause: r.err.trim().slice(0, 400) });
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+}
+
+type HexReplyOutcome =
+  | { kind: "transcript"; text: string }
+  | { kind: "no_speech" }
+  | { kind: "error"; message: string }
+  | { kind: "unexpected" };
+
+function parseHexReply(reply: unknown, exitCode: number): HexReplyOutcome {
+  if (!reply || typeof reply !== "object" || Array.isArray(reply)) return { kind: "unexpected" };
+  const obj = reply as Record<string, unknown>;
+  const replyKind = typeof obj.status === "string" ? obj.status : null;
+  if (replyKind === "error") {
+    if (obj.code === "no-speech") return { kind: "no_speech" };
+    return { kind: "error", message: typeof obj.message === "string" ? obj.message : "Hex failed" };
+  }
+  if (!exitCode) {
+    if (typeof obj.text === "string") return { kind: "transcript", text: obj.text.trim() };
+    if (typeof obj.transcript === "string") return { kind: "transcript", text: obj.transcript.trim() };
+    if (obj.result && typeof obj.result === "object" && !Array.isArray(obj.result)) {
+      const inner = obj.result as Record<string, unknown>;
+      if (typeof inner.text === "string") return { kind: "transcript", text: inner.text.trim() };
+    }
+  }
+  return { kind: "unexpected" };
 }

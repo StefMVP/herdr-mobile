@@ -242,9 +242,12 @@ export class FolioReportProvider implements ReportProvider {
   }
 }
 
+type FallbackReportPhase =
+  | { kind: "primary"; provider: ReportProvider }
+  | { kind: "fallback"; provider: ReportProvider; notified: boolean };
+
 export class FallbackReportProvider implements ReportProvider {
-  private active: ReportProvider;
-  private fellBack = false;
+  private phase: FallbackReportPhase;
   private refreshing: Promise<void> | null = null;
   private readonly onFallback?: (error: unknown) => void;
 
@@ -253,9 +256,11 @@ export class FallbackReportProvider implements ReportProvider {
     private readonly fallback: ReportProvider,
     onFallback?: (error: unknown) => void,
   ) {
-    this.active = fallback;
+    this.phase = { kind: "fallback", provider: fallback, notified: false };
     this.onFallback = onFallback;
   }
+
+  private get active(): ReportProvider { return this.phase.provider; }
 
   get source(): ReportSource { return this.active.source; }
   get roots(): Root[] { return this.active.roots; }
@@ -277,15 +282,14 @@ export class FallbackReportProvider implements ReportProvider {
   private async doRefresh(): Promise<void> {
     try {
       await this.primary.refresh();
-      this.active = this.primary;
-      this.fellBack = false;
+      this.phase = { kind: "primary", provider: this.primary };
     } catch (error) {
-      if (!this.fellBack) {
-        this.fellBack = true;
+      const alreadyNotified = this.phase.kind === "fallback" && this.phase.notified;
+      if (!alreadyNotified) {
         this.onFallback?.(error);
       }
       await this.fallback.refresh();
-      this.active = this.fallback;
+      this.phase = { kind: "fallback", provider: this.fallback, notified: true };
     }
   }
 
@@ -294,14 +298,12 @@ export class FallbackReportProvider implements ReportProvider {
   }
 
   async readFile(rootId: string, rel: string, requestPath: string): Promise<ReportFileResult> {
-    if (this.active === this.primary) {
+    if (this.phase.kind === "primary") {
       try {
         return await this.primary.readFile(rootId, rel, requestPath);
       } catch (error) {
-        if (!this.fellBack) {
-          this.fellBack = true;
-          this.onFallback?.(error);
-        }
+        this.phase = { kind: "fallback", provider: this.fallback, notified: true };
+        this.onFallback?.(error);
         return { kind: "not_found", message: "report backend unreachable" };
       }
     }

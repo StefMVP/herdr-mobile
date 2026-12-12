@@ -1,6 +1,6 @@
 import "@xterm/xterm/css/xterm.css";
 import "./styles.css";
-import { type State, type T, type Space, type Node, type Kind, AGENTS, inbox, kindOf, disconnectedState, counts, activeInSpace, spaceTerminals, isUnattachedChild, ago, placeOf, homeLink, findTerm as findTermIn, linkPattern, rowTitle, terminalsIn, leadOf, type Bot, userSpaces, userTerminals, matchFolders, type FolderList } from "./model.ts";
+import { type State, type T, type Space, type Node, type Kind, AGENTS, inbox, kindOf, disconnectedState, counts, activeInSpace, spaceTerminals, isUnattachedChild, ago, placeOf, homeLink, findTerm as findTermIn, linkPattern, rowTitle, terminalsIn, leadOf, type Bot, botStatusLabel, userSpaces, userTerminals, matchFolders, type FolderList } from "./model.ts";
 import { startMux, reconnectMux, muxConnStatus, type MeInfo, type MuxConnStatus } from "./mux.ts";
 import {
   KEYBOARD_TRANSITION_TIMEOUT_MS,
@@ -113,18 +113,29 @@ const findTerm = (key: string) => findTermIn(S, key);
 // A redraw during a touch removes the touched row, so its touchend is lost and a tap becomes a hold.
 // While a finger is down, keep the state and draw when the finger lifts.
 // iOS system gestures can swallow touchend/touchcancel, so clear touching on blur/hide/pointercancel and a failsafe timer.
-let touching = false, pending = false, touchTimer = 0;
-function redraw() { if (touching) { pending = true; return; } pending = false; for (const fn of listeners) fn(); }
+type TouchRedrawPhase =
+  | { kind: "idle" }
+  | { kind: "touching"; pending: boolean; touchTimer: number };
+let touchPhase: TouchRedrawPhase = { kind: "idle" };
+function redraw() {
+  if (touchPhase.kind === "touching") {
+    touchPhase = { ...touchPhase, pending: true };
+    return;
+  }
+  for (const fn of listeners) fn();
+}
 const lift = () => {
-  if (touchTimer) { clearTimeout(touchTimer); touchTimer = 0; }
-  if (!touching) return;
-  touching = false;
+  if (touchPhase.kind !== "touching") return;
+  const { pending, touchTimer } = touchPhase;
+  if (touchTimer) clearTimeout(touchTimer);
+  touchPhase = { kind: "idle" };
   if (pending) setTimeout(redraw, 0);
 };
 document.addEventListener("touchstart", () => {
-  touching = true;
-  clearTimeout(touchTimer);
-  touchTimer = window.setTimeout(lift, 1500);
+  const prevPending = touchPhase.kind === "touching" ? touchPhase.pending : false;
+  if (touchPhase.kind === "touching" && touchPhase.touchTimer) clearTimeout(touchPhase.touchTimer);
+  const touchTimer = window.setTimeout(lift, 1500);
+  touchPhase = { kind: "touching", pending: prevPending, touchTimer };
 }, { passive: true, capture: true });
 document.addEventListener("touchend", lift, { passive: true, capture: true });
 document.addEventListener("touchcancel", lift, { passive: true, capture: true });
@@ -856,7 +867,7 @@ function viewBots() {
       const active = activeInSpace(S, b.space);
       const mark = c?.needs ? `<span class="pill">Needs you</span>` : b.unread ? `<span class="blue"></span>` : active ? I.spin : "";
       return `<button class="row srow ${b.unread ? "" : "read"}" data-bot="${esc(b.name)}">${badge(active)}<div class="rb"><div class="l1"><b>${esc(b.name)}</b></div>
-        ${b.summary ? `<div class="recent">${esc(b.summary)}</div>` : ""}<div class="l2">${sp ? "" : "no space · "}${esc(({ notify: "Notified", quiet: "Quiet" } as Record<string, string>)[b.outcome ?? ""] ?? b.outcome ?? "Not run yet")}</div></div>
+        ${b.summary ? `<div class="recent">${esc(b.summary)}</div>` : ""}<div class="l2">${sp ? "" : "no space · "}${esc(botStatusLabel(b))}</div></div>
         <div class="end">${mark}<span>${ago(b.at)}</span></div></button>`;
     }).join("")}</div>` : emptyRetry(S.up ? "No bots. herdr-bot makes them." : "Connecting to the server…");
     if (html !== drawn) main.innerHTML = drawn = html;

@@ -34,6 +34,11 @@ type Opts = {
   onKeyboard?(open: boolean): void;
 };
 
+export type TermLifecycle =
+  | { kind: "detached"; fresh: boolean }
+  | { kind: "attached"; fresh: boolean }
+  | { kind: "destroyed" };
+
 type Pooled = {
   key: string;
   addr: string;
@@ -42,9 +47,7 @@ type Pooled = {
   fit: FitAddon;
   input: HTMLTextAreaElement | null;
   channel: MuxChannel;
-  attached: boolean;
-  destroyed: boolean;
-  fresh: boolean;
+  lifecycle: TermLifecycle;
   savedScroll: ScrollSnapshot | null;
   restoreScroll: ScrollSnapshot | null;
   restoreUntil: number;
@@ -111,9 +114,7 @@ function createPooled(poolKey: string, addr: string, wrap: HTMLElement, o: Opts)
     fit,
     input,
     channel: null as unknown as MuxChannel,
-    attached: false,
-    destroyed: false,
-    fresh: true,
+    lifecycle: { kind: "detached", fresh: true },
     savedScroll: null,
     restoreScroll: null,
     restoreUntil: 0,
@@ -164,13 +165,13 @@ function createPooled(poolKey: string, addr: string, wrap: HTMLElement, o: Opts)
       return { cols, rows };
     },
     sendResize: (cols: number, rows: number) => {
-      if (!p.attached || (cols === p.sentCols && rows === p.sentRows)) return;
+      if (p.lifecycle.kind !== "attached" || (cols === p.sentCols && rows === p.sentRows)) return;
       p.sentCols = cols;
       p.sentRows = rows;
       p.channel.resize(cols, rows);
     },
     destroy: () => {
-      p.destroyed = true;
+      p.lifecycle = { kind: "destroyed" };
       clearTimeout(p.reattachTimer);
       stopInertia();
       stopScrollBatch();
@@ -229,7 +230,7 @@ function createPooled(poolKey: string, addr: string, wrap: HTMLElement, o: Opts)
   };
   const flushScroll = () => {
     scrollRaf = 0;
-    if (p.destroyed || pendingLines === 0) return;
+    if (p.lifecycle.kind === "destroyed" || pendingLines === 0) return;
     const { batch, remaining } = drainScrollBatch(pendingLines);
     pendingLines = remaining;
     if (batch) sendRemoteScroll(batch, pendingX, pendingY);
@@ -314,11 +315,11 @@ function createPooled(poolKey: string, addr: string, wrap: HTMLElement, o: Opts)
   }, { passive: true });
 
   const scheduleReattach = () => {
-    if (p.destroyed || p.reattachTimer) return;
+    if (p.lifecycle.kind !== "detached" || p.reattachTimer) return;
     const delay = Math.min(4000, 500 * 2 ** p.reattachTry++);
     p.reattachTimer = window.setTimeout(() => {
       p.reattachTimer = 0;
-      if (p.destroyed || p.attached) return;
+      if (p.lifecycle.kind !== "detached") return;
       const { cols: c, rows: r } = p.resizeToFit();
       p.sentCols = c;
       p.sentRows = r;
@@ -328,7 +329,7 @@ function createPooled(poolKey: string, addr: string, wrap: HTMLElement, o: Opts)
 
   const applySavedScroll = () => {
     const snap = p.restoreScroll;
-    if (!snap || p.destroyed) return;
+    if (!snap || p.lifecycle.kind === "destroyed") return;
     const res = findRestoredViewportY(term.buffer.active, snap);
     if (res) {
       term.scrollToLine(res.y);
@@ -346,7 +347,8 @@ function createPooled(poolKey: string, addr: string, wrap: HTMLElement, o: Opts)
   const fg = String(o.theme.foreground ?? "#e6e6ea");
   p.channel = openChannel({ terminal: addr, cols, rows, history: 400, bg, fg }, {
     onAttached() {
-      p.attached = true;
+      if (p.lifecycle.kind === "destroyed") return;
+      p.lifecycle = { kind: "attached", fresh: p.lifecycle.fresh };
       p.reattachTry = 0;
       clearTimeout(p.reattachTimer);
       p.reattachTimer = 0;
@@ -354,14 +356,16 @@ function createPooled(poolKey: string, addr: string, wrap: HTMLElement, o: Opts)
       p.onNote("");
     },
     onReset() {
-      p.fresh = true;
+      if (p.lifecycle.kind === "destroyed") return;
+      p.lifecycle = { ...p.lifecycle, fresh: true };
     },
     onData(bytes) {
-      if (p.fresh) {
+      if (p.lifecycle.kind === "destroyed") return;
+      if (p.lifecycle.fresh) {
         const snap = p.savedScroll;
         p.savedScroll = null;
         term.reset();
-        p.fresh = false;
+        p.lifecycle = { ...p.lifecycle, fresh: false };
         if (snap) {
           p.restoreScroll = snap;
           p.restoreUntil = performance.now() + 260;
@@ -379,18 +383,21 @@ function createPooled(poolKey: string, addr: string, wrap: HTMLElement, o: Opts)
       term.write(bytes);
     },
     onClosed(why: any) {
-      p.attached = false;
+      if (p.lifecycle.kind === "destroyed") return;
       const exited = why?.reason === "exited";
+      let nextFresh = p.lifecycle.fresh;
       if (!exited && !p.savedScroll) {
         p.savedScroll = captureScroll(term.buffer.active, term.rows);
-        p.fresh = true;
+        nextFresh = true;
       }
+      p.lifecycle = { kind: "detached", fresh: nextFresh };
       p.lastNote = exited ? "The program exited." : "Reconnecting…";
       p.onNote(p.lastNote);
       if (!exited) scheduleReattach();
     },
     onError(message) {
-      p.attached = false;
+      if (p.lifecycle.kind === "destroyed") return;
+      p.lifecycle = { kind: "detached", fresh: p.lifecycle.fresh };
       p.lastNote = message;
       p.onNote(message);
       const permanent = /not found|unknown terminal|exited|finished|closed/i.test(message);
@@ -403,12 +410,12 @@ function createPooled(poolKey: string, addr: string, wrap: HTMLElement, o: Opts)
       }
     },
     onReconnect() {
-      p.attached = false;
+      if (p.lifecycle.kind === "destroyed") return;
+      p.lifecycle = { kind: "detached", fresh: true };
       if (!p.savedScroll) {
         p.savedScroll = p.restoreScroll ?? captureScroll(term.buffer.active, term.rows);
       }
       p.channel?.setHistory(reattachHistoryLines(p.savedScroll, term.rows));
-      p.fresh = true;
       p.reattachTry = 0;
       clearTimeout(p.reattachTimer);
       p.reattachTimer = 0;
@@ -443,7 +450,7 @@ export function openTerm(wrap: HTMLElement, addr: string, o: Opts): Term {
     wrap.prepend(p.host);
     p.onNote(p.lastNote);
     const { cols, rows } = p.resizeToFit();
-    if (p.attached) {
+    if (p.lifecycle.kind === "attached") {
       p.sendResize(cols, rows);
       p.channel.focus(true);
     } else {
@@ -521,7 +528,7 @@ export function openTerm(wrap: HTMLElement, addr: string, o: Opts): Term {
   return {
     key(name) { p!.raw(KEYS[name] ?? name); },
     async paste(text, enter) {
-      if (!p!.attached) {
+      if (p!.lifecycle.kind !== "attached") {
         const { cols, rows } = p!.resizeToFit();
         p!.channel.reattach(cols, rows);
         return { ok: false, error: "Terminal is reconnecting" };

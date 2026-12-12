@@ -1,6 +1,6 @@
 import type { Core, Terminal } from "./core.ts";
 import { branchOf } from "./app.ts";
-import { bots } from "./bots.ts";
+import type { Bot } from "./bots.ts";
 import { activityScreens, screenTarget } from "./activity.ts";
 import { countBySpace, displayStatus, interactiveApp, recordStatus, threadActivity, workingRecords, workingUnits } from "../shared/activity.js";
 import type { AgentReport, Observation, ThreadPhase } from "../shared/activity.js";
@@ -54,7 +54,7 @@ function slimNode(n: Node): SlimNode {
   return { d: n.type === "column" ? "column" : "row", c: (n.children ?? []).map(slimNode), ...(w ? { w } : {}) };
 }
 
-export function slimState(core: Core, peeks?: ReadonlyMap<string, string>) {
+export function slimState(core: Core, peeks?: ReadonlyMap<string, string>, currentBots: readonly Bot[] = []) {
   const spaces = (core.doc?.spaces ?? []).map((s: any) => ({
     id: s.id, name: s.name || s.folder?.split("/").pop() || "space", folder: s.folder ?? "",
     tabs: (s.tabs ?? []).map((t: any, i: number) => ({ id: t.id, name: t.name || String(i + 1), root: slimNode(t.root ?? { type: "row" }) })),
@@ -81,6 +81,6 @@ export function slimState(core: Core, peeks?: ReadonlyMap<string, string>) {
       units: terminal?.active ?? 0,
     });
   }
-  return { up: core.up, core: name, at, spaces, terminals, bots: bots(),
+  return { up: core.up, core: name, at, spaces, terminals, bots: [...currentBots],
     active: Object.fromEntries(countBySpace(spaces, counts)) };
 }

@@ -8,9 +8,10 @@ import { activityScreens, screenTarget } from "./activity.ts";
 import { SCREEN_INTERVAL } from "../shared/activity.js";
 import { encodeMuxFrame, decodeMuxFrame } from "../shared/mux.ts";
 import { BgStreamBuffer } from "./bg-buffer.ts";
-import { refreshBots } from "./bots.ts";
+import { createBotProvider } from "./bots.ts";
+import { createAgentCatalogProvider } from "./agent-catalog.ts";
 import { lastSaid } from "./peek.ts";
-import { closeTerminal, closeSpace, renameSpace, newSpace, folders, dictate, dictationRequest, discoverAgents, appDo } from "./app.ts";
+import { closeTerminal, closeSpace, renameSpace, newSpace, folders, dictate, dictationRequest, appDo } from "./app.ts";
 import { createIntakeRunner, handleIntakeRequest } from "./intake.ts";
 import { EventLog } from "./log.ts";
 import { join, extname, basename } from "node:path";
@@ -47,6 +48,16 @@ const reports = createReportProvider({
     console.warn(JSON.stringify({ event: "reports.folio_fallback", reason: msg }));
   },
 });
+const agentCatalog = createAgentCatalogProvider({
+  onFallback: (reason) => {
+    console.warn(JSON.stringify({ event: "agents.fleet_fallback", reason }));
+  },
+});
+const botProvider = createBotProvider({
+  onFallback: (reason) => {
+    console.warn(JSON.stringify({ event: "bots.fleet_fallback", reason }));
+  },
+});
 const obs = new EventLog();
 const startedAt = Date.now();
 let nextConnId = 1;
@@ -54,6 +65,8 @@ obs.startCleanup();
 core.run();
 reports.refresh();
 setInterval(() => reports.refresh(), 120_000);
+void agentCatalog.refresh();
+setInterval(() => { void agentCatalog.refresh(); }, 120_000);
 
 // ---- live state to browsers (multiplexed WebSocket) ----
 const muxClients = new Set<Bun.ServerWebSocket<MuxWsData>>();
@@ -66,7 +79,7 @@ let lastPushAt = 0;
 function flushPush() {
   pushTimer = null;
   lastPushAt = Date.now();
-  const s = slimState(core, peekCache);
+  const s = slimState(core, peekCache, botProvider.list());
   const digest = JSON.stringify({ ...s, at: 0 });
   if (digest === stateDigest && stateJson) return;
   stateDigest = digest;
@@ -123,8 +136,10 @@ async function selfTest() {
   if (!r.ok && Date.now() - lastHeal > 60_000) { lastHeal = Date.now(); core.reconnect(); }
 }
 setInterval(pollAgentScreens, SCREEN_INTERVAL);
-refreshBots();
-setInterval(() => { if (refreshBots()) schedulePush(); }, 3000);
+void botProvider.refresh().then((changed) => { if (changed) schedulePush(); });
+setInterval(() => {
+  void botProvider.refresh().then((changed) => { if (changed) schedulePush(); });
+}, 3000);
 setInterval(() => {
   for (const ws of muxClients) {
     if (ws.data.pings - ws.data.pongs >= 3) {
@@ -305,54 +320,70 @@ async function attachMuxChannel(
   }
   entry.bg.resetLive();
   const attachStart = performance.now();
+  type AttachProgress =
+    | { kind: "attaching"; earlyCredit: number; resetSent: boolean }
+    | { kind: "overflowed" }
+    | { kind: "closed" }
+    | { kind: "attached"; ch: number; resetSent: boolean };
+
   try {
-    let ch = -1;
-    let earlyCredit = 0;
-    let earlyOverflow = false;
-    let earlyClosed = false;
-    let resetSent = false;
+    const attachState: { current: AttachProgress } = { current: { kind: "attaching", earlyCredit: 0, resetSent: false } };
     const ensureReset = () => {
-      if (sendReset && !resetSent) {
-        resetSent = true;
+      if (!sendReset) return;
+      const cur = attachState.current;
+      if ((cur.kind === "attaching" || cur.kind === "attached") && !cur.resetSent) {
+        attachState.current = { ...cur, resetSent: true };
         try { ws.sendText(JSON.stringify({ t: "reset", id })); } catch {}
       }
     };
     const a = await core.attach(entry.terminal, entry.cols, entry.rows, {
       data: (bytes) => {
-        if (d.channels.get(id) !== entry || entry.gen !== gen || (ch >= 0 && entry.ch !== ch)) return;
+        if (d.channels.get(id) !== entry || entry.gen !== gen) return;
+        const cur = attachState.current;
+        if (cur.kind === "attached" && entry.ch !== cur.ch) return;
+        if (cur.kind === "closed" || cur.kind === "overflowed") return;
         const action = entry.bg.ingest(bytes);
         if (action === "send") {
           ensureReset();
           try { ws.sendBinary(encodeMuxFrame(id, bytes)); } catch {}
-          if (ch >= 0) core.credit(ch, bytes.length);
-          else earlyCredit += bytes.length;
+          const after = attachState.current;
+          if (after.kind === "attached") core.credit(after.ch, bytes.length);
+          else if (after.kind === "attaching") attachState.current = { ...after, earlyCredit: after.earlyCredit + bytes.length };
         } else if (action === "buffered") {
-          if (ch >= 0) core.credit(ch, bytes.length);
-          else earlyCredit += bytes.length;
+          if (cur.kind === "attached") core.credit(cur.ch, bytes.length);
+          else attachState.current = { ...cur, earlyCredit: cur.earlyCredit + bytes.length };
         } else if (action === "overflow") {
-          if (ch >= 0) {
+          if (cur.kind === "attached") {
+            const ch = cur.ch;
             entry.ch = -1;
+            attachState.current = { kind: "overflowed" };
             core.detach(ch);
           } else {
-            earlyOverflow = true;
+            attachState.current = { kind: "overflowed" };
           }
         }
       },
       closed: (why) => {
-        if (d.channels.get(id) !== entry || entry.gen !== gen || (ch >= 0 && entry.ch !== ch)) return;
-        earlyClosed = true;
+        if (d.channels.get(id) !== entry || entry.gen !== gen) return;
+        const cur = attachState.current;
+        if (cur.kind === "attached" && entry.ch !== cur.ch) return;
+        attachState.current = { kind: "closed" };
         entry.ch = -1;
         d.channels.delete(id);
         obs.emit("ws.ch_closed", { conn: d.connId, id, term: entry.terminal, why: why?.reason ?? null });
         try { ws.sendText(JSON.stringify({ t: "closed", id, why })); } catch {}
       },
     }, entry.history, entry.display);
-    ch = a.channel;
-    if (earlyClosed) return;
-    if (!muxClients.has(ws) || d.channels.get(id) !== entry || entry.gen !== gen || earlyOverflow) {
+    const ch = a.channel;
+    const settled = attachState.current;
+    if (settled.kind === "closed") return;
+    if (!muxClients.has(ws) || d.channels.get(id) !== entry || entry.gen !== gen || settled.kind === "overflowed") {
       core.detach(ch);
       return;
     }
+    const earlyCredit = settled.kind === "attaching" ? settled.earlyCredit : 0;
+    const resetSent = settled.kind === "attaching" ? settled.resetSent : false;
+    attachState.current = { kind: "attached", ch, resetSent };
     entry.ch = ch;
     if (earlyCredit > 0) core.credit(ch, earlyCredit);
     const ms = Math.round((performance.now() - attachStart) * 10) / 10;
@@ -369,7 +400,7 @@ async function attachMuxChannel(
 }
 
 function mePayload(login: string, device: string) {
-  return { login, device, core: core.hello?.core?.name ?? null, up: core.up, home: HOME_FILES ? HOME.path : null, links: LINK_PREFIXES, features: FEATURES, agents: discoverAgents() };
+  return { login, device, core: core.hello?.core?.name ?? null, up: core.up, home: HOME_FILES ? HOME.path : null, links: LINK_PREFIXES, features: FEATURES, agents: agentCatalog.agents() };
 }
 
 const hexColor = (v: unknown, d: string) => (typeof v === "string" && /^#[0-9a-f]{6}$/i.test(v) ? v : d);
@@ -407,14 +438,19 @@ const server = Bun.serve<MuxWsData>({
       }
       return res;
     };
-    if (p === "/api/state") return finish(json(req, slimState(core, peekCache)));
+    if (p === "/api/state") return finish(json(req, slimState(core, peekCache, botProvider.list())));
     if (p === "/api/me") return finish(json(req, mePayload(verdict.login, verdict.device)));
+    if (p === "/api/agents") {
+      if (url.searchParams.has("fresh")) await agentCatalog.refresh();
+      return finish(json(req, { source: agentCatalog.source, agents: agentCatalog.agents() }));
+    }
     if (p === "/api/diag") {
       return finish(json(req, {
         now: Date.now(),
         uptimeSec: Math.round((Date.now() - startedAt) / 1000),
         wsClients: muxClients.size,
         coreUp: core.up,
+        sources: { reports: reports.source, agents: agentCatalog.source, bots: botProvider.source },
         logPolicy: obs.policy(),
         events: obs.recent(60),
       }));
@@ -479,7 +515,7 @@ const server = Bun.serve<MuxWsData>({
       muxClients.add(ws);
       obs.emit("ws.open", { conn: d.connId, device: d.device, clients: muxClients.size });
       ws.sendText(JSON.stringify({ t: "me", data: mePayload(d.login, d.device) }));
-      ws.sendText(`{"t":"state","data":${stateJson || JSON.stringify(slimState(core, peekCache))}}`);
+      ws.sendText(`{"t":"state","data":${stateJson || JSON.stringify(slimState(core, peekCache, botProvider.list()))}}`);
     },
     async message(ws, msg) {
       const d = ws.data;
@@ -632,11 +668,11 @@ async function handleAction(action: string, b: any, req: Request): Promise<Respo
         const [err, code] = await Promise.all([new Response(p.stderr).text(), p.exited]);
         clearTimeout(timer);
         if (code) return json(req, { error: err.trim() || "herdr-bot failed" }, 502);
-        if (refreshBots()) schedulePush();
+        if (await botProvider.refresh()) schedulePush();
         return json(req, { ok: true });
       }
       case "space/new": if (!FEATURES.app) return json(req, { error: "needs the Herdr app (herdr-app)" }, 501);
-        return json(req, await newSpace(b));
+        return json(req, await newSpace(b, agentCatalog));
       case "intake": {
         const res = await handleIntakeRequest(b, intakeRunner);
         return json(req, res.body, res.status);

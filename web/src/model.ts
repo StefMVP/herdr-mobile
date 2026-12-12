@@ -8,7 +8,43 @@ export type T = {
 };
 export type Node = { d?: "row" | "column"; c?: Node[]; t?: string; w?: number };
 export type Space = { id: string; name: string; folder: string; tabs: { id: string; name: string; root: Node }[] };
-export type Bot = { name: string; space: string; unread: boolean; summary: string; at: number; outcome: string | null };
+export type BotStatus =
+  | { kind: "never_run" }
+  | { kind: "quiet"; at: number }
+  | { kind: "notified"; at: number; unread: boolean }
+  | { kind: "error"; at: number; unread: boolean }
+  | { kind: "other"; outcome: string; at: number; unread: boolean };
+
+export type Bot = {
+  name: string;
+  space: string;
+  unread: boolean;
+  summary: string;
+  at: number;
+  outcome: string | null;
+  status?: BotStatus;
+};
+
+export function botStatusLabel(bot: Bot): string {
+  const status: BotStatus = bot.status ?? (
+    !bot.outcome ? { kind: "never_run" }
+      : bot.outcome === "quiet" ? { kind: "quiet", at: bot.at }
+      : bot.outcome === "notify" ? { kind: "notified", at: bot.at, unread: bot.unread }
+      : bot.outcome === "error" || bot.outcome === "failed" ? { kind: "error", at: bot.at, unread: bot.unread }
+      : { kind: "other", outcome: bot.outcome, at: bot.at, unread: bot.unread }
+  );
+  switch (status.kind) {
+    case "never_run": return "Not run yet";
+    case "quiet": return "Quiet";
+    case "notified": return "Notified";
+    case "error": return "Failed";
+    case "other": return status.outcome;
+    default: {
+      const _exhaustive: never = status;
+      return _exhaustive;
+    }
+  }
+}
 export type State = { up: boolean; core: string | null; at: number; spaces: Space[]; terminals: T[]; bots?: Bot[]; active?: Record<string, number> };
 export type Kind = "needs" | "done" | "working" | "idle";
 
