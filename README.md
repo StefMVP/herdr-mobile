@@ -48,7 +48,7 @@ It is a web app that you add to your home screen. You do not need an app store.
 
 ## Works with your desktop
 
-The phone and your computer show the same agents. herdr-mobile reads live state from `herdr-core` on your computer, so spaces, terminals, and read marks stay in sync with the [Herdr desktop app](https://github.com/herdrdev/herdr-app). Start a task at your desk, reply from your phone, and continue at your desk.
+The phone and your computer show the same agents. herdr-mobile reads live state from `herdr-core` on your computer, so spaces, terminals, and read marks stay in sync with the [Herdr desktop app](https://github.com/herdrdev/herdr-app). Pair your desktop app with [herdr-mods](https://github.com/StefMVP/herdr-mods) for the same Clean Reader, flowing sidebar, and zero-flash mute. Start a task at your desk, reply from your phone, and continue at your desk.
 
 ## Quick start
 
