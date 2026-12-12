@@ -39,6 +39,7 @@ export type ChannelCallbacks = {
   onClosed(why: unknown): void;
   onError(message: string): void;
   onReconnect(): void;
+  onReset?(): void;
 };
 
 export type PasteResult = { ok: boolean; error?: string };
@@ -302,6 +303,7 @@ function openSocket(reason: string, timeoutMs: number) {
       if (!ch.focused) sendJson({ t: "focus", id: ch.id, on: false });
     } else if (m.t === "closed") ch.cb.onClosed(m.why);
     else if (m.t === "error") ch.cb.onError(String(m.message ?? "Attach failed"));
+    else if (m.t === "reset") ch.cb.onReset?.();
   };
 
   sock.onclose = (ev) => {

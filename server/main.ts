@@ -7,6 +7,7 @@ import { slimState } from "./state.ts";
 import { activityScreens, screenTarget } from "./activity.ts";
 import { SCREEN_INTERVAL } from "../shared/activity.js";
 import { encodeMuxFrame, decodeMuxFrame } from "../shared/mux.ts";
+import { BgStreamBuffer } from "./bg-buffer.ts";
 import { refreshBots } from "./bots.ts";
 import { lastSaid } from "./peek.ts";
 import { closeTerminal, closeSpace, renameSpace, newSpace, folders, dictate, dictationRequest, discoverAgents, appDo } from "./app.ts";
@@ -269,6 +270,17 @@ function getReportsPayload() {
 }
 
 // ---- multiplexed WebSocket (/ws/mux) ----
+type MuxChannelState = {
+  ch: number;
+  gen: number;
+  terminal: string;
+  cols: number;
+  rows: number;
+  history: number;
+  display: { bg: string; fg: string; cursor: string };
+  bg: BgStreamBuffer;
+};
+
 type MuxWsData = {
   connId: number;
   login: string;
@@ -276,8 +288,85 @@ type MuxWsData = {
   openedAt: number;
   pings: number;
   pongs: number;
-  channels: Map<number, number>;
+  channels: Map<number, MuxChannelState>;
 };
+
+async function attachMuxChannel(
+  ws: Bun.ServerWebSocket<MuxWsData>,
+  id: number,
+  entry: MuxChannelState,
+  sendReset: boolean,
+) {
+  const d = ws.data;
+  const gen = ++entry.gen;
+  if (entry.ch >= 0) {
+    core.detach(entry.ch);
+    entry.ch = -1;
+  }
+  entry.bg.resetLive();
+  const attachStart = performance.now();
+  try {
+    let ch = -1;
+    let earlyCredit = 0;
+    let earlyOverflow = false;
+    let earlyClosed = false;
+    let resetSent = false;
+    const ensureReset = () => {
+      if (sendReset && !resetSent) {
+        resetSent = true;
+        try { ws.sendText(JSON.stringify({ t: "reset", id })); } catch {}
+      }
+    };
+    const a = await core.attach(entry.terminal, entry.cols, entry.rows, {
+      data: (bytes) => {
+        if (d.channels.get(id) !== entry || entry.gen !== gen || (ch >= 0 && entry.ch !== ch)) return;
+        const action = entry.bg.ingest(bytes);
+        if (action === "send") {
+          ensureReset();
+          try { ws.sendBinary(encodeMuxFrame(id, bytes)); } catch {}
+          if (ch >= 0) core.credit(ch, bytes.length);
+          else earlyCredit += bytes.length;
+        } else if (action === "buffered") {
+          if (ch >= 0) core.credit(ch, bytes.length);
+          else earlyCredit += bytes.length;
+        } else if (action === "overflow") {
+          if (ch >= 0) {
+            entry.ch = -1;
+            core.detach(ch);
+          } else {
+            earlyOverflow = true;
+          }
+        }
+      },
+      closed: (why) => {
+        if (d.channels.get(id) !== entry || entry.gen !== gen || (ch >= 0 && entry.ch !== ch)) return;
+        earlyClosed = true;
+        entry.ch = -1;
+        d.channels.delete(id);
+        obs.emit("ws.ch_closed", { conn: d.connId, id, term: entry.terminal, why: why?.reason ?? null });
+        try { ws.sendText(JSON.stringify({ t: "closed", id, why })); } catch {}
+      },
+    }, entry.history, entry.display);
+    ch = a.channel;
+    if (earlyClosed) return;
+    if (!muxClients.has(ws) || d.channels.get(id) !== entry || entry.gen !== gen || earlyOverflow) {
+      core.detach(ch);
+      return;
+    }
+    entry.ch = ch;
+    if (earlyCredit > 0) core.credit(ch, earlyCredit);
+    const ms = Math.round((performance.now() - attachStart) * 10) / 10;
+    obs.emit("ws.attach", { conn: d.connId, id, term: entry.terminal, ms, history: entry.history, ok: true });
+    ensureReset();
+    ws.sendText(JSON.stringify({ t: "attached", id, terminal: a.terminal }));
+    core.send(ch, FOCUS, new Uint8Array([entry.bg.phase === "live" ? 1 : 0]));
+  } catch (e) {
+    if (d.channels.get(id) !== entry || entry.gen !== gen) return;
+    const ms = Math.round((performance.now() - attachStart) * 10) / 10;
+    obs.emit("ws.attach", { conn: d.connId, id, term: entry.terminal, ms, history: entry.history, ok: false, err: (e as Error).message });
+    try { ws.sendText(JSON.stringify({ t: "error", id, message: (e as Error).message })); } catch {}
+  }
+}
 
 function mePayload(login: string, device: string) {
   return { login, device, core: core.hello?.core?.name ?? null, up: core.up, home: HOME_FILES ? HOME.path : null, links: LINK_PREFIXES, features: FEATURES, agents: discoverAgents() };
@@ -397,8 +486,8 @@ const server = Bun.serve<MuxWsData>({
       if (typeof msg !== "string") {
         const frame = decodeMuxFrame(msg instanceof Uint8Array ? msg : new Uint8Array(msg as ArrayBuffer));
         if (!frame) return;
-        const ch = d.channels.get(frame.id);
-        if (ch != null) core.send(ch, DATA, frame.payload);
+        const entry = d.channels.get(frame.id);
+        if (entry && entry.ch >= 0) core.send(entry.ch, DATA, frame.payload);
         return;
       }
       let m: any;
@@ -414,16 +503,17 @@ const server = Bun.serve<MuxWsData>({
       const id = Number(m.id);
       if (m.t === "paste") {
         const req = Number(m.req);
-        const ch = d.channels.get(id);
+        const entry = d.channels.get(id);
         const data = typeof m.data === "string" ? m.data : "";
-        if (ch == null) {
+        if (!entry || entry.ch < 0) {
           try { ws.sendText(JSON.stringify({ t: "ack", req, ok: false, error: "Terminal is reconnecting" })); } catch {}
           return;
         }
+        const ch = entry.ch;
         core.send(ch, DATA, new TextEncoder().encode(data));
         if (m.enter) {
           setTimeout(() => {
-            if (d.channels.get(id) === ch) core.send(ch, DATA, new Uint8Array([13]));
+            if (d.channels.get(id) === entry && entry.ch === ch) core.send(ch, DATA, new Uint8Array([13]));
           }, 30);
         }
         try { ws.sendText(JSON.stringify({ t: "ack", req, ok: true })); } catch {}
@@ -431,55 +521,63 @@ const server = Bun.serve<MuxWsData>({
       }
       if (m.t === "attach") {
         const prev = d.channels.get(id);
-        if (prev != null) { core.detach(prev); d.channels.delete(id); }
-        const terminal = String(m.terminal ?? "");
-        const cols = clamp(m.cols, 20, 400, 80);
-        const rows = clamp(m.rows, 5, 200, 24);
-        const history = clamp(m.history, 0, 2000, 400);
-        const fg = hexColor(m.fg, "#e6e6ea");
-        const display = { bg: hexColor(m.bg, "#1f2026"), fg, cursor: fg };
-        const attachStart = performance.now();
-        try {
-          let ch = -1;
-          const a = await core.attach(terminal, cols, rows, {
-            data: (bytes) => {
-              if (d.channels.get(id) !== ch) return;
-              try { ws.sendBinary(encodeMuxFrame(id, bytes)); } catch {}
-              core.credit(ch, bytes.length);
-            },
-            closed: (why) => {
-              if (d.channels.get(id) === ch) d.channels.delete(id);
-              obs.emit("ws.ch_closed", { conn: d.connId, id, term: terminal, why: why?.reason ?? null });
-              try { ws.sendText(JSON.stringify({ t: "closed", id, why })); } catch {}
-            },
-          }, history, display);
-          ch = a.channel;
-          if (!muxClients.has(ws)) { core.detach(ch); return; }
-          d.channels.set(id, ch);
-          const ms = Math.round((performance.now() - attachStart) * 10) / 10;
-          obs.emit("ws.attach", { conn: d.connId, id, term: terminal, ms, history, ok: true });
-          ws.sendText(JSON.stringify({ t: "attached", id, terminal: a.terminal }));
-          core.send(ch, FOCUS, new Uint8Array([1]));
-        } catch (e) {
-          const ms = Math.round((performance.now() - attachStart) * 10) / 10;
-          obs.emit("ws.attach", { conn: d.connId, id, term: terminal, ms, history, ok: false, err: (e as Error).message });
-          try { ws.sendText(JSON.stringify({ t: "error", id, message: (e as Error).message })); } catch {}
+        if (prev) {
+          prev.gen++;
+          if (prev.ch >= 0) core.detach(prev.ch);
+          d.channels.delete(id);
         }
+        const fg = hexColor(m.fg, "#e6e6ea");
+        const entry: MuxChannelState = {
+          ch: -1,
+          gen: 0,
+          terminal: String(m.terminal ?? ""),
+          cols: clamp(m.cols, 20, 400, 80),
+          rows: clamp(m.rows, 5, 200, 24),
+          history: clamp(m.history, 0, 2000, 400),
+          display: { bg: hexColor(m.bg, "#1f2026"), fg, cursor: fg },
+          bg: new BgStreamBuffer(),
+        };
+        d.channels.set(id, entry);
+        await attachMuxChannel(ws, id, entry, false);
         return;
       }
       if (m.t === "detach") {
-        const ch = d.channels.get(id);
-        if (ch != null) { d.channels.delete(id); core.detach(ch); }
+        const entry = d.channels.get(id);
+        if (entry) {
+          entry.gen++;
+          d.channels.delete(id);
+          if (entry.ch >= 0) core.detach(entry.ch);
+        }
         return;
       }
       if (m.t === "resize") {
-        const ch = d.channels.get(id);
-        if (ch != null) core.resize(ch, clamp(m.cols, 20, 400, 80), clamp(m.rows, 5, 200, 24));
+        const entry = d.channels.get(id);
+        if (!entry) return;
+        const cols = clamp(m.cols, 20, 400, 80);
+        const rows = clamp(m.rows, 5, 200, 24);
+        if (cols === entry.cols && rows === entry.rows) return;
+        entry.cols = cols;
+        entry.rows = rows;
+        if (entry.ch >= 0) core.resize(entry.ch, cols, rows);
         return;
       }
       if (m.t === "focus") {
-        const ch = d.channels.get(id);
-        if (ch != null) core.send(ch, FOCUS, new Uint8Array([m.on ? 1 : 0]));
+        const entry = d.channels.get(id);
+        if (!entry) return;
+        if (!m.on) {
+          entry.bg.pause();
+          if (entry.ch >= 0) core.send(entry.ch, FOCUS, new Uint8Array([0]));
+          return;
+        }
+        const res = entry.bg.resume();
+        if (res.reattach || entry.ch < 0) {
+          await attachMuxChannel(ws, id, entry, true);
+          return;
+        }
+        if (res.flushed) {
+          try { ws.sendBinary(encodeMuxFrame(id, res.flushed)); } catch {}
+        }
+        core.send(entry.ch, FOCUS, new Uint8Array([1]));
         return;
       }
     },
@@ -487,7 +585,10 @@ const server = Bun.serve<MuxWsData>({
       const d = ws.data;
       muxClients.delete(ws);
       const chCount = d.channels.size;
-      for (const ch of d.channels.values()) core.detach(ch);
+      for (const entry of d.channels.values()) {
+        entry.gen++;
+        if (entry.ch >= 0) core.detach(entry.ch);
+      }
       d.channels.clear();
       obs.emit("ws.close", {
         conn: d.connId,

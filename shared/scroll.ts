@@ -137,3 +137,36 @@ export function inertiaStep(
   const nextVy = clampedVy * Math.pow(0.92, clampedDt / 16);
   return { lines, nextCarry, nextVy, done: Math.abs(nextVy) < 0.04 };
 }
+
+/**
+ * Converts a DOM WheelEvent delta into fractional terminal lines and accumulates
+ * across high-frequency trackpad ticks so sub-line deltas are never lost.
+ * `deltaMode`: 0 = DOM_DELTA_PIXEL, 1 = DOM_DELTA_LINE, 2 = DOM_DELTA_PAGE.
+ */
+export function accumulateWheelLines(
+  carryPx: number,
+  deltaY: number,
+  deltaMode: number,
+  cellH: number,
+  rows: number,
+): { lines: number; nextCarryPx: number } {
+  const h = cellH > 0 ? cellH : 16;
+  const px = deltaMode === 1 ? deltaY * h : deltaMode === 2 ? deltaY * h * Math.max(1, rows) : deltaY;
+  const next = carryPx + px;
+  const lines = Math.trunc(next / h);
+  return { lines, nextCarryPx: next - lines * h };
+}
+
+/**
+ * Takes at most `maxPerFrame` lines from a coalesced pending scroll delta, preserving
+ * any remainder for the next animation frame.
+ */
+export function drainScrollBatch(
+  pending: number,
+  maxPerFrame = MAX_LINES_PER_STEP,
+): { batch: number; remaining: number } {
+  if (pending === 0) return { batch: 0, remaining: 0 };
+  const cap = Math.max(1, maxPerFrame);
+  const batch = pending > 0 ? Math.min(cap, pending) : Math.max(-cap, pending);
+  return { batch, remaining: pending - batch };
+}

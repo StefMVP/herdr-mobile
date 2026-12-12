@@ -4,7 +4,7 @@ import { Terminal, type ITheme } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import { openChannel, recordMuxEvent, type MuxChannel, type PasteResult } from "./mux.ts";
 import { formatPastePayload } from "../../shared/mux.ts";
-import { captureScroll, findRestoredViewportY, inertiaStep, mouseWheelCell, reattachHistoryLines, type ScrollSnapshot } from "../../shared/scroll.ts";
+import { accumulateWheelLines, captureScroll, drainScrollBatch, findRestoredViewportY, inertiaStep, mouseWheelCell, reattachHistoryLines, type ScrollSnapshot } from "../../shared/scroll.ts";
 import { computeSheetViewport } from "./ui-state.ts";
 
 const KEYS: Record<string, string> = {
@@ -55,6 +55,8 @@ type Pooled = {
   wide: boolean;
   cols: number;
   rows: number;
+  sentCols: number;
+  sentRows: number;
   links: RegExp;
   mods: { ctrl: null | (() => void); alt: null | (() => void) };
   onNote: (s: string) => void;
@@ -63,6 +65,7 @@ type Pooled = {
   raw: (s: string) => void;
   measureCell: () => void;
   resizeToFit: () => { cols: number; rows: number };
+  sendResize: (cols: number, rows: number) => void;
   destroy: () => void;
 };
 
@@ -120,6 +123,8 @@ function createPooled(poolKey: string, addr: string, wrap: HTMLElement, o: Opts)
     wide: o.wide,
     cols: o.cols,
     rows: o.rows,
+    sentCols: 0,
+    sentRows: 0,
     links: o.links,
     mods: { ctrl: null, alt: null },
     onNote: o.onNote,
@@ -155,9 +160,17 @@ function createPooled(poolKey: string, addr: string, wrap: HTMLElement, o: Opts)
       p.measureCell();
       return { cols, rows };
     },
+    sendResize: (cols: number, rows: number) => {
+      if (!p.attached || (cols === p.sentCols && rows === p.sentRows)) return;
+      p.sentCols = cols;
+      p.sentRows = rows;
+      p.channel.resize(cols, rows);
+    },
     destroy: () => {
       p.destroyed = true;
       clearTimeout(p.reattachTimer);
+      stopInertia();
+      stopScrollBatch();
       p.channel.close();
       term.dispose();
       host.remove();
@@ -188,23 +201,64 @@ function createPooled(poolKey: string, addr: string, wrap: HTMLElement, o: Opts)
     },
   });
 
-  // Zero-reflow touch scroll with native momentum inertia.
+  // Zero-reflow touch + wheel scroll with frame-coalesced SGR batching and momentum inertia.
   let ty = 0, tx = 0, acc = 0, lock: "" | "v" | "h" = "";
   let rect = { left: 0, top: 0, width: 1, height: 1 };
   let vy = 0, lastT = 0, lastX = 0, lastY = 0, inertiaRaf = 0;
+  let scrollRaf = 0, pendingLines = 0, pendingX = 0, pendingY = 0, wheelCarryPx = 0;
 
   const stopInertia = () => { if (inertiaRaf) { cancelAnimationFrame(inertiaRaf); inertiaRaf = 0; } };
-  const scroll = (n: number, x: number, y: number) => {
+  const stopScrollBatch = () => {
+    if (scrollRaf) { cancelAnimationFrame(scrollRaf); scrollRaf = 0; }
+    pendingLines = 0;
+  };
+  const updateRect = () => {
+    const target = (host.querySelector(".xterm-screen") as HTMLElement | null) ?? host;
+    const r = target.getBoundingClientRect();
+    if (r.width > 0 && r.height > 0) rect = { left: r.left, top: r.top, width: r.width, height: r.height };
+  };
+  const sendRemoteScroll = (n: number, x: number, y: number) => {
     if (term.modes.mouseTrackingMode !== "none") {
       const { col, row } = mouseWheelCell(x, y, rect, term.cols, term.rows);
-      const count = Math.min(6, Math.abs(n));
-      p.raw(`\x1b[<${n < 0 ? 64 : 65};${col};${row}M`.repeat(count));
-    } else if (term.buffer.active.type === "alternate") p.raw((n < 0 ? KEYS.up : KEYS.down).repeat(Math.min(6, Math.abs(n))));
-    else term.scrollLines(n);
+      p.raw(`\x1b[<${n < 0 ? 64 : 65};${col};${row}M`.repeat(Math.abs(n)));
+    } else if (term.buffer.active.type === "alternate") {
+      p.raw((n < 0 ? KEYS.up : KEYS.down).repeat(Math.abs(n)));
+    }
   };
+  const flushScroll = () => {
+    scrollRaf = 0;
+    if (p.destroyed || pendingLines === 0) return;
+    const { batch, remaining } = drainScrollBatch(pendingLines);
+    pendingLines = remaining;
+    if (batch) sendRemoteScroll(batch, pendingX, pendingY);
+    if (pendingLines !== 0) scrollRaf = requestAnimationFrame(flushScroll);
+  };
+  const scroll = (n: number, x: number, y: number) => {
+    if (term.modes.mouseTrackingMode !== "none" || term.buffer.active.type === "alternate") {
+      // Coalesce high-frequency touchmove/trackpad events to 1 batched SGR/arrow write per animation frame.
+      pendingLines += n;
+      pendingX = x;
+      pendingY = y;
+      if (!scrollRaf) scrollRaf = requestAnimationFrame(flushScroll);
+      return;
+    }
+    term.scrollLines(n);
+  };
+
+  host.addEventListener("wheel", (e) => {
+    if (term.modes.mouseTrackingMode === "none") return;
+    e.preventDefault();
+    e.stopPropagation();
+    stopInertia();
+    updateRect();
+    const { lines, nextCarryPx } = accumulateWheelLines(wheelCarryPx, e.deltaY, e.deltaMode, p.cellH, term.rows);
+    wheelCarryPx = nextCarryPx;
+    if (lines) scroll(lines, e.clientX, e.clientY);
+  }, { passive: false, capture: true });
 
   host.addEventListener("touchstart", (e) => {
     stopInertia();
+    stopScrollBatch();
     p.restoreScroll = null;
     p.restoreUntil = 0;
     const t0 = e.touches[0];
@@ -212,9 +266,7 @@ function createPooled(poolKey: string, addr: string, wrap: HTMLElement, o: Opts)
     ty = t0.clientY; tx = t0.clientX;
     lastX = tx; lastY = ty; lastT = performance.now();
     acc = 0; vy = 0; lock = "";
-    const target = (host.querySelector(".xterm-screen") as HTMLElement | null) ?? host;
-    const r = target.getBoundingClientRect();
-    if (r.width > 0 && r.height > 0) rect = { left: r.left, top: r.top, width: r.width, height: r.height };
+    updateRect();
   }, { passive: true });
 
   host.addEventListener("touchmove", (e) => {
@@ -266,6 +318,8 @@ function createPooled(poolKey: string, addr: string, wrap: HTMLElement, o: Opts)
       p.reattachTimer = 0;
       if (p.destroyed || p.attached) return;
       const { cols: c, rows: r } = p.resizeToFit();
+      p.sentCols = c;
+      p.sentRows = r;
       p.channel.reattach(c, r, reattachHistoryLines(p.savedScroll, r));
     }, delay);
   };
@@ -284,6 +338,8 @@ function createPooled(poolKey: string, addr: string, wrap: HTMLElement, o: Opts)
   };
 
   const { cols, rows } = p.resizeToFit();
+  p.sentCols = cols;
+  p.sentRows = rows;
   const bg = String(o.theme.background ?? "#1f2026");
   const fg = String(o.theme.foreground ?? "#e6e6ea");
   p.channel = openChannel({ terminal: addr, cols, rows, history: 400, bg, fg }, {
@@ -294,6 +350,9 @@ function createPooled(poolKey: string, addr: string, wrap: HTMLElement, o: Opts)
       p.reattachTimer = 0;
       p.lastNote = "";
       p.onNote("");
+    },
+    onReset() {
+      p.fresh = true;
     },
     onData(bytes) {
       if (p.fresh) {
@@ -383,9 +442,11 @@ export function openTerm(wrap: HTMLElement, addr: string, o: Opts): Term {
     p.onNote(p.lastNote);
     const { cols, rows } = p.resizeToFit();
     if (p.attached) {
-      p.channel.resize(cols, rows);
+      p.sendResize(cols, rows);
       p.channel.focus(true);
     } else {
+      p.sentCols = cols;
+      p.sentRows = rows;
       p.channel.reattach(cols, rows);
     }
   } else {
@@ -407,7 +468,7 @@ export function openTerm(wrap: HTMLElement, addr: string, o: Opts): Term {
     timer = window.setTimeout(() => {
       if (p!.wide || sheetActive()) return;
       const { cols, rows } = p!.resizeToFit();
-      p!.channel.resize(cols, rows);
+      p!.sendResize(cols, rows);
     }, 80);
   };
 

@@ -2,7 +2,8 @@ import { test, expect } from "bun:test";
 import { Core, CLOSE, DATA, encode, FrameReader, applyEvent, type Terminal } from "../server/core.ts";
 import { check, authConfig, whois, clearWhoisCache, type AuthConfig } from "../server/auth.ts";
 import { EventLog } from "../server/log.ts";
-import { captureScroll, findRestoredViewportY, inertiaStep, mouseWheelCell, reattachHistoryLines, type ScrollBufferLike } from "../shared/scroll.ts";
+import { accumulateWheelLines, captureScroll, drainScrollBatch, findRestoredViewportY, inertiaStep, mouseWheelCell, reattachHistoryLines, type ScrollBufferLike } from "../shared/scroll.ts";
+import { BgStreamBuffer } from "../server/bg-buffer.ts";
 import { prepareHtml, renderMarkdownPage } from "../server/render.ts";
 import { resolveUnder, pickMain, titleOf, rootsFromEnv, labelRoots, ReportIndex } from "../server/reports.ts";
 import { encodeMuxFrame, decodeMuxFrame, formatPastePayload } from "../shared/mux.ts";
@@ -498,4 +499,55 @@ test("inertiaStep ignores negative rAF dt and bounds per-frame scroll lines", ()
   const extreme = inertiaStep(-50, 0, 32, 16);
   expect(extreme.lines).toBe(-6);
   expect(Math.abs(extreme.nextVy)).toBeLessThanOrEqual(4);
+});
+
+test("accumulateWheelLines and drainScrollBatch coalesce sub-line trackpad ticks and bound per-frame bursts", () => {
+  // Three 6px trackpad ticks with 16px cell height accumulate to 1 line with 2px carry.
+  let carry = 0;
+  let totalLines = 0;
+  for (let i = 0; i < 3; i++) {
+    const r = accumulateWheelLines(carry, 6, 0, 16, 33);
+    totalLines += r.lines;
+    carry = r.nextCarryPx;
+  }
+  expect(totalLines).toBe(1);
+  expect(carry).toBe(2);
+
+  // Line mode (deltaMode=1) passes through directly; page mode (deltaMode=2) scales by rows.
+  expect(accumulateWheelLines(0, -3, 1, 16, 33)).toEqual({ lines: -3, nextCarryPx: 0 });
+  expect(accumulateWheelLines(0, 1, 2, 16, 20)).toEqual({ lines: 20, nextCarryPx: 0 });
+
+  // drainScrollBatch caps at maxPerFrame and preserves remainder.
+  expect(drainScrollBatch(-15, 6)).toEqual({ batch: -6, remaining: -9 });
+  expect(drainScrollBatch(4, 6)).toEqual({ batch: 4, remaining: 0 });
+  expect(drainScrollBatch(0, 6)).toEqual({ batch: 0, remaining: 0 });
+});
+
+test("BgStreamBuffer buffers unfocused chunks up to cap, coalesces on resume, and signals reattach on overflow", () => {
+  const buf = new BgStreamBuffer(10);
+  const b = (s: string) => new TextEncoder().encode(s);
+
+  // Live mode forwards immediately.
+  expect(buf.ingest(b("abc"))).toBe("send");
+
+  // Unfocused within cap buffers and merges into one payload on resume.
+  buf.pause();
+  expect(buf.ingest(b("1234"))).toBe("buffered");
+  expect(buf.ingest(b("5678"))).toBe("buffered");
+  expect(buf.bufferedBytes).toBe(8);
+  const res1 = buf.resume();
+  expect(res1.reattach).toBe(false);
+  expect(new TextDecoder().decode(res1.flushed!)).toBe("12345678");
+  expect(buf.phase).toBe("live");
+  expect(buf.bufferedBytes).toBe(0);
+
+  // Overflow drops stale chunks, ignores later chunks, and requests reattach on resume.
+  buf.pause();
+  expect(buf.ingest(b("123456"))).toBe("buffered");
+  expect(buf.ingest(b("78901"))).toBe("overflow");
+  expect(buf.phase).toBe("overflowed");
+  expect(buf.ingest(b("more"))).toBe("drop");
+  const res2 = buf.resume();
+  expect(res2).toEqual({ reattach: true, flushed: null });
+  expect(buf.phase).toBe("live");
 });
