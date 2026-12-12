@@ -1,6 +1,6 @@
 import "@xterm/xterm/css/xterm.css";
 import "./styles.css";
-import { type State, type T, type Space, type Node, type Kind, AGENTS, kindOf, disconnectedState, counts, activeInSpace, spaceTerminals, isUnattachedChild, ago, placeOf, homeLink, findTerm as findTermIn, linkPattern, rowTitle, terminalsIn, leadOf, botStatusLabel, userSpaces, userTerminals, matchFolders, type FolderList } from "./model.ts";
+import { type State, type T, type Space, type Node, type Kind, AGENTS, kindOf, disconnectedState, counts, activeInSpace, spaceTerminals, isUnattachedChild, ago, placeOf, homeLink, findTerm as findTermIn, linkPattern, rowTitle, terminalsIn, leadOf, botStatusLabel, userSpaces, userTerminals } from "./model.ts";
 import { startMux, reconnectMux, muxConnStatus, type MeInfo, type MuxConnStatus } from "./mux.ts";
 import {
   KEYBOARD_TRANSITION_TIMEOUT_MS,
@@ -32,6 +32,16 @@ import {
   type TerminalViewMode,
 } from "../../shared/notifications.ts";
 import { resolveTerminalView } from "../../shared/terminal-view.ts";
+import {
+  TOUCH_CLICK_SETTLE_MS,
+  TOUCH_FAILSAFE_MS,
+  createNavState,
+  decideBackNavigation,
+  reduceNavState,
+  shouldDeferRedraw,
+  type NavState,
+  type TouchRedrawPhase,
+} from "../../shared/nav-state.ts";
 
 // ---------- helpers ----------
 const $ = <E extends Element = HTMLElement>(sel: string, root: ParentNode = document) => root.querySelector(sel) as E | null;
@@ -145,38 +155,59 @@ function persistState(s: State) {
   stateSaveTimer = window.setTimeout(() => { try { localStorage.setItem("hm.state", JSON.stringify(s)); } catch {} }, 400);
 }
 const findTerm = (key: string) => findTermIn(S, key);
-// A redraw during a touch removes the touched row, so its touchend is lost and a tap becomes a hold.
-// While a finger is down, keep the state and draw when the finger lifts.
-// iOS system gestures can swallow touchend/touchcancel, so clear touching on blur/hide/pointercancel and a failsafe timer.
-type TouchRedrawPhase =
-  | { kind: "idle" }
-  | { kind: "touching"; pending: boolean; touchTimer: number };
+// A redraw during a touch or the short click-settlement window after touchend destroys the tapped
+// button DOM node before iOS dispatches synthetic `click`. Hold redraws until touch + click settle.
 let touchPhase: TouchRedrawPhase = { kind: "idle" };
+function clearTouchPhaseTimers(phase: TouchRedrawPhase) {
+  if (phase.kind === "touching" && phase.touchTimer) clearTimeout(phase.touchTimer);
+  if (phase.kind === "settling" && phase.settleTimer) clearTimeout(phase.settleTimer);
+}
+function flushIdleRedraw(pending: boolean) {
+  touchPhase = { kind: "idle" };
+  if (pending) setTimeout(redraw, 0);
+}
 function redraw() {
-  if (touchPhase.kind === "touching") {
-    touchPhase = { ...touchPhase, pending: true };
+  if (shouldDeferRedraw(touchPhase)) {
+    if (touchPhase.kind === "touching" || touchPhase.kind === "settling") {
+      touchPhase = { ...touchPhase, pending: true };
+    }
     return;
   }
   for (const fn of listeners) fn();
 }
+const cancelTouchDeferral = () => {
+  if (touchPhase.kind === "idle") return;
+  const pending = touchPhase.pending;
+  clearTouchPhaseTimers(touchPhase);
+  flushIdleRedraw(pending);
+};
 const lift = () => {
   if (touchPhase.kind !== "touching") return;
-  const { pending, touchTimer } = touchPhase;
-  if (touchTimer) clearTimeout(touchTimer);
-  touchPhase = { kind: "idle" };
-  if (pending) setTimeout(redraw, 0);
+  const pending = touchPhase.pending;
+  clearTouchPhaseTimers(touchPhase);
+  const settleTimer = window.setTimeout(() => {
+    if (touchPhase.kind !== "settling") return;
+    const p = touchPhase.pending;
+    touchPhase = { kind: "idle" };
+    if (p) redraw();
+  }, TOUCH_CLICK_SETTLE_MS);
+  touchPhase = { kind: "settling", pending, settleTimer };
 };
 document.addEventListener("touchstart", () => {
-  const prevPending = touchPhase.kind === "touching" ? touchPhase.pending : false;
-  if (touchPhase.kind === "touching" && touchPhase.touchTimer) clearTimeout(touchPhase.touchTimer);
-  const touchTimer = window.setTimeout(lift, 1500);
+  const prevPending = touchPhase.kind === "idle" ? false : touchPhase.pending;
+  clearTouchPhaseTimers(touchPhase);
+  const touchTimer = window.setTimeout(cancelTouchDeferral, TOUCH_FAILSAFE_MS);
   touchPhase = { kind: "touching", pending: prevPending, touchTimer };
 }, { passive: true, capture: true });
 document.addEventListener("touchend", lift, { passive: true, capture: true });
-document.addEventListener("touchcancel", lift, { passive: true, capture: true });
-document.addEventListener("pointercancel", lift, { passive: true, capture: true });
-window.addEventListener("blur", lift);
-document.addEventListener("visibilitychange", () => { if (document.visibilityState !== "visible") lift(); });
+document.addEventListener("touchcancel", cancelTouchDeferral, { passive: true, capture: true });
+document.addEventListener("pointercancel", cancelTouchDeferral, { passive: true, capture: true });
+document.addEventListener("click", () => {
+  // Synthetic click finished targeting the live DOM node; flush any queued redraw right after handlers run.
+  if (touchPhase.kind === "settling") setTimeout(cancelTouchDeferral, 0);
+}, { passive: true });
+window.addEventListener("blur", cancelTouchDeferral);
+document.addEventListener("visibilitychange", () => { if (document.visibilityState !== "visible") cancelTouchDeferral(); });
 document.addEventListener("click", (e) => {
   if (!(e.target as Element).closest("[data-retry]")) return;
   toast("Reconnecting…");
@@ -269,12 +300,45 @@ function route(): Route {
   if (p[0] === "settings") return { name: "settings", arg: "", q };
   return { name: "inbox", arg: "", q };
 }
+let navState: NavState = createNavState(location.pathname + location.search);
+let backFallbackTimer = 0;
+
+function clearBackFallback() {
+  if (backFallbackTimer) { clearTimeout(backFallbackTimer); backFallbackTimer = 0; }
+}
+
 function go(path: string, replace = false) {
-  if (replace) history.replaceState({ n: 1 }, "", path); else history.pushState({ n: 1 }, "", path);
+  clearBackFallback();
+  navState = reduceNavState(navState, { kind: replace ? "replace" : "push", path });
+  if (replace) history.replaceState({ n: navState.stack.length }, "", path);
+  else history.pushState({ n: navState.stack.length }, "", path);
   render();
 }
-function back(fallback: string) { if (history.state?.n) history.back(); else go(fallback, true); }
-window.addEventListener("popstate", () => render());
+function back(fallback: string) {
+  clearBackFallback();
+  const prevLoc = location.pathname + location.search;
+  const decision = decideBackNavigation(navState, fallback);
+  navState = decision.next;
+  if (decision.kind === "replace_route") {
+    history.replaceState({ n: navState.stack.length }, "", decision.target);
+    render();
+    return;
+  }
+  history.back();
+  // iOS standalone PWA can occasionally swallow history.back() at stack bottom; guarantee navigation.
+  backFallbackTimer = window.setTimeout(() => {
+    backFallbackTimer = 0;
+    if (location.pathname + location.search === prevLoc) {
+      history.replaceState({ n: navState.stack.length }, "", decision.target);
+      render();
+    }
+  }, 80);
+}
+window.addEventListener("popstate", () => {
+  clearBackFallback();
+  navState = reduceNavState(navState, { kind: "pop", currentPath: location.pathname + location.search });
+  render();
+});
 document.addEventListener("click", (e) => {
   const a = (e.target as Element).closest("a[href]") as HTMLAnchorElement | null;
   if (!a || a.target || a.origin !== location.origin || a.pathname.startsWith("/f/")) return;
@@ -299,27 +363,28 @@ const VIEWS: Record<string, (r: Route) => (() => void) | void> = {
 
 // ---------- chrome ----------
 function page(tab: "inbox" | "spaces" | "bots" | "reports" | "", title: string, sub = "", leftBack = "") {
-  app.innerHTML = `<div class="page" id="pg">
-    <header class="topbar bar">
-      ${leftBack ? `<button class="round sm left" id="bk" aria-label="Back">${I.back}</button>` : ""}
+  app.innerHTML = `<header class="page-head">
+      ${leftBack ? `<button class="round left" id="bk" type="button" aria-label="Back">${I.back}</button>` : ""}
       <h1 class="top-title" id="bigt">${esc(title)}${sub ? `<small>${esc(sub)}</small>` : ""}</h1>
       <div class="bar-acts">
-        ${tab === "inbox" || tab === "spaces" ? `<button class="round sm" id="plus" aria-label="New space">${I.plus}</button>` : ""}
-        ${tab ? `<a class="round sm" href="/settings" aria-label="Settings">${I.gear}</a>` : ""}
+        ${tab === "inbox" || tab === "spaces" ? `<button class="round" id="plus" type="button" aria-label="New space">${I.plus}</button>` : ""}
+        ${tab ? `<a class="round" href="/settings" aria-label="Settings">${I.gear}</a>` : ""}
       </div>
     </header>
-    ${tab ? `<button class="conn-bar" id="cbar" type="button" data-retry hidden><span class="conn-dot"></span><span id="cmsg">Reconnecting…</span><span class="conn-act">Retry</span></button>` : ""}
-    <div id="main"></div></div>
+    <div class="page${tab ? "" : " no-dock"}" id="pg">
+      ${tab ? `<button class="conn-bar" id="cbar" type="button" data-retry hidden><span class="conn-dot"></span><span id="cmsg">Reconnecting…</span><span class="conn-act">Retry</span></button>` : ""}
+      <div id="main"></div>
+    </div>
     ${tab ? `<nav class="dock" aria-label="Navigation">
       <div class="tabs">
-        <a href="/inbox" class="${tab === "inbox" ? "on" : ""}">${I.inbox}Inbox<span id="ib"></span></a>
-        <a href="/reports" class="${tab === "reports" ? "on" : ""}">${I.reports}Reports</a>
+        <a href="/inbox" class="${tab === "inbox" ? "on" : ""}">${I.inbox}<span>Inbox</span><span id="ib"></span></a>
+        <a href="/reports" class="${tab === "reports" ? "on" : ""}">${I.reports}<span>Reports</span></a>
       </div>
       <button class="mic-fab" id="voice-intake" type="button" aria-label="Speak">${I.mic}</button>
     </nav>` : ""}`;
   $("#voice-intake")?.addEventListener("click", () => voiceIntakeSheet({ autoRecord: ME.features.dictate }));
   $("#plus")?.addEventListener("click", newSpaceSheet);
-  if (leftBack) $("#bk")!.onclick = () => back(leftBack);
+  if (leftBack) $("#bk")!.addEventListener("click", () => back(leftBack));
   const badge = () => {
     const c = counts(S, userTerminals(S));
     const el = $("#ib"); if (el) el.innerHTML = c.needs ? `<span class="badge">${c.needs}</span>` : "";
@@ -587,68 +652,16 @@ function voiceIntakeSheet(opts?: { autoRecord?: boolean }) {
   }, opts));
 }
 
-// ---------- + : pick a folder and start an agent in a new space ----------
+// ---------- + : pick a folder and start an agent in a new space (lazy chunk) ----------
 function recentSpaces(): Space[] {
   const last = (sp: Space) => Math.max(0, ...spaceTerminals(S, sp).map((t) => t.changed));
   return [...userSpaces(S)].sort((a, b) => last(b) - last(a));
 }
-/** Pick a folder or enter a path, then pick the agent. */
-let foldersCache: FolderList | null = (() => {
-  try { const raw = localStorage.getItem("hm.folders"); return raw ? JSON.parse(raw) as FolderList : null; } catch { return null; }
-})();
+const spaceSheetDeps = () => ({
+  getMe: () => ME, getState: () => S, sheet, post, toast, go, esc, home, searchIcon: I.search, persistState, listeners,
+});
 function newSpaceSheet() {
-  if (!ME.features.app) return toast("New space needs the Herdr app on the server.");
-  const { el, close } = sheet(`<h2>New space</h2><label class="search">${I.search}<input id="fq" type="search" aria-label="Search folders" placeholder="Search folders or enter a path" autocomplete="off" enterkeyhint="next"></label>
-    <button class="btn wide" id="fnext" data-f="~">Next in ~</button>
-    <div class="label" id="folder-label">Recent folders</div><div id="fl" class="group scroll"><div class="empty">Loading…</div></div>`);
-  const next = $("#fnext", el)!;
-  const results = $("#fl", el)!;
-  let list: FolderList | null = foldersCache;
-  let lastFoldersJson = list ? JSON.stringify(list) : "";
-  const draw = (q: string) => {
-    const typedPath = q === "~" || q.startsWith("~/") || q.startsWith("/");
-    const hits = list ? matchFolders(list, q).slice(0, 40) : [];
-    const path = typedPath ? q : q ? hits[0]?.path : "~";
-    next.hidden = !path;
-    next.dataset.f = path ?? "";
-    next.textContent = path ? `Next in ${home(path)}` : "";
-    if (!list) return;
-    $("#folder-label", el)!.textContent = q ? "Search results" : list.recent.length ? "Recent folders" : "Project folders";
-    results.innerHTML = hits.map((f) => `<button class="act" data-f="${esc(f.path)}"><span class="grow">${esc(f.name)}<small>${esc(home(f.path))}</small></span></button>`).join("") || `<div class="empty">${q ? "No matching folders." : "No folders found."}</div>`;
-  };
-  const fq = $("#fq", el) as HTMLInputElement;
-  if (list) draw("");
-  fetch("/api/folders").then((r) => {
-    if (!r.ok) throw new Error(`HTTP ${r.status}`);
-    return r.json();
-  }).then((l: FolderList) => {
-    const nextJson = JSON.stringify(l);
-    foldersCache = l;
-    try { localStorage.setItem("hm.folders", nextJson); } catch {}
-    list = l;
-    if (el.isConnected && nextJson !== lastFoldersJson) {
-      lastFoldersJson = nextJson;
-      draw(fq.value.trim());
-    }
-  }).catch(() => { if (!list && el.isConnected) results.innerHTML = `<div class="empty">Could not load folders.</div>`; });
-  fq.oninput = () => draw(fq.value.trim());
-  fq.onkeydown = (e) => { if (e.key === "Enter") { e.preventDefault(); next.click(); } };
-  el.addEventListener("click", (e) => {
-    const f = ((e.target as HTMLElement).closest("[data-f]") as HTMLElement | null)?.dataset.f;
-    if (!f) return;
-    close();
-    const name = f === "~" ? "home folder" : f.split("/").pop()!;
-    const agentChoices = ME.agents?.length ? ME.agents : AGENTS;
-    const s2 = sheet(`<h2>Start in ${esc(name)}</h2><div class="group">${agentChoices.map((a) => `<button class="act" data-agent="${a.cmd || "shell"}"><span class="grow">${a.label}<small>${esc(a.cmd || "login shell")} · ${esc(home(f))}</small></span></button>`).join("")}</div>`);
-    s2.el.addEventListener("click", async (ev) => {
-      const agent = ((ev.target as HTMLElement).closest("[data-agent]") as HTMLElement | null)?.dataset.agent;
-      if (!agent) return;
-      s2.close();
-      toast("Making the space…");
-      try { const r = await post("space/new", { folder: f, agent }); go(r.terminal ? `/t/${r.terminal}` : `/spaces/${r.space}`); }
-      catch (err) { toast(`Could not make the space: ${(err as Error).message}`); }
-    });
-  });
+  void import("./space-sheets.ts").then(({ openNewSpaceSheet }) => openNewSpaceSheet(spaceSheetDeps()));
 }
 function newSheet(spaceId: string) {
   const sp = S.spaces.find((s) => s.id === spaceId);
@@ -911,39 +924,7 @@ function spaceActions(id: string) {
   });
 }
 function renameSpaceFlow(id: string) {
-  const sp = S.spaces.find((x) => x.id === id);
-  if (!sp) return;
-  const { el, close } = sheet(`<h2>Rename space</h2>
-    <label class="search"><input id="rn" type="text" aria-label="Space name" placeholder="Space name" autocomplete="off" maxlength="60" value="${esc(sp.name)}"></label>
-    <div class="crow"><button class="btn ghost ctool" id="rcancel">Cancel</button><button class="btn csend" id="rsave">Save</button></div>`);
-  const input = $("#rn", el) as HTMLInputElement;
-  const saveBtn = $("#rsave", el) as HTMLButtonElement;
-  requestAnimationFrame(() => {
-    if (!input.isConnected) return;
-    input.focus({ preventScroll: true });
-    input.select();
-  });
-  const submit = async () => {
-    const name = input.value.trim();
-    if (!name || name === sp.name) { close(); return; }
-    saveBtn.disabled = true;
-    saveBtn.textContent = "Saving…";
-    try {
-      await post("space/rename", { id: sp.id, name });
-      sp.name = name;
-      persistState(S);
-      for (const fn of listeners) fn();
-      close();
-      toast("Space renamed");
-    } catch (err) {
-      toast(`Could not rename: ${(err as Error).message}`);
-      saveBtn.disabled = false;
-      saveBtn.textContent = "Save";
-    }
-  };
-  saveBtn.onclick = () => void submit();
-  $("#rcancel", el)!.onclick = close;
-  input.onkeydown = (e) => { if (e.key === "Enter") { e.preventDefault(); void submit(); } };
+  void import("./space-sheets.ts").then(({ openRenameSpaceFlow }) => openRenameSpaceFlow(id, spaceSheetDeps()));
 }
 function confirmSheet(title: string, body: string, label: string): Promise<boolean> {
   return new Promise((res) => {
@@ -1107,7 +1088,7 @@ function viewSpace(r: Route) {
   // Bottom tabs: the terminals of the space, and the reports in its folder.
   let tab = r.q.get("tab") === "reports" ? "reports" : "agents";
   let reportsLoaded = false;
-  app.insertAdjacentHTML("beforeend", `<nav class="tabs" id="stabs"><button data-t="agents">${I.spaces}Terminals</button><button data-t="reports">${I.reports}Reports</button></nav>`);
+  app.insertAdjacentHTML("beforeend", `<nav class="dock" id="stabs"><div class="tabs"><button type="button" data-t="agents">${I.spaces}<span>Terminals</span></button><button type="button" data-t="reports">${I.reports}<span>Reports</span></button></div></nav>`);
   const showTab = () => {
     $("#stabs")!.querySelectorAll("button").forEach((b) => b.classList.toggle("on", b.dataset.t === tab));
     $("#nw")!.style.visibility = tab === "agents" ? "" : "hidden";

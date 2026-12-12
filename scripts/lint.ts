@@ -201,8 +201,28 @@ if (/^Environment=PATH=/m.test(read("scripts/herdr-mobile.service"))) {
   }
 }
 
+// 13. Settings view must mount once and never wipe main.innerHTML on WebSocket state updates (causes lost taps on iOS),
+// and page headers must clear --sat (iOS safe-area-inset-top) while bottom dock stays non-floating flex footer.
+{
+  const settingsSrc = read("web/src/settings.ts");
+  const syncIdx = settingsSrc.indexOf("const syncStatus =");
+  const syncBody = syncIdx >= 0 ? extractBlock(settingsSrc, syncIdx) : "";
+  if (syncBody.includes("innerHTML")) {
+    fail("web/src/settings.ts", "syncStatus() must not rewrite innerHTML on live state ticks (destroys buttons mid-tap on iOS)");
+  }
+  const css = read("web/src/styles.css");
+  if (!css.includes("--top: env(safe-area-inset-top")) {
+    fail("web/src/styles.css", "styles.css must define --top from env(safe-area-inset-top, 0px) for iOS safe-area clearance");
+  }
+  const dockIdx = css.indexOf(".dock {");
+  const dockBody = dockIdx >= 0 ? extractBlock(css, dockIdx) : "";
+  if (dockBody.includes("position: fixed")) {
+    fail("web/src/styles.css", ".dock must be a flex footer child rather than position: fixed floating over scrollable content");
+  }
+}
+
 if (errors.length) {
   console.error("Structural lint failed:\n" + errors.map((e) => `  - ${e}`).join("\n"));
   process.exit(1);
 }
-console.log("lint ok (12 structural checks passed)");
+console.log("lint ok (13 structural checks passed)");

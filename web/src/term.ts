@@ -113,7 +113,7 @@ function createPooled(poolKey: string, addr: string, wrap: HTMLElement, o: Opts)
   const resolvedTheme = resolveTermTheme(o.theme);
   const term = new Terminal({
     fontFamily: 'ui-monospace, "SF Mono", SFMono-Regular, Menlo, "JetBrains Mono", monospace',
-    fontSize: o.fontSize, lineHeight: 1.18, scrollback: 3000, cursorBlink: false, allowProposedApi: true, theme: resolvedTheme,
+    fontSize: o.fontSize, lineHeight: 1.18, scrollback: 5000, cursorBlink: false, allowProposedApi: true, theme: resolvedTheme,
   });
   const fit = new FitAddon();
   term.loadAddon(fit);
@@ -361,7 +361,7 @@ function createPooled(poolKey: string, addr: string, wrap: HTMLElement, o: Opts)
   p.sentRows = rows;
   const bg = String(resolvedTheme.background ?? "#1f2026");
   const fg = String(resolvedTheme.foreground ?? "#e6e6ea");
-  p.channel = openChannel({ terminal: addr, cols, rows, history: 400, bg, fg }, {
+  p.channel = openChannel({ terminal: addr, cols, rows, history: 1500, bg, fg }, {
     onAttached() {
       if (p.lifecycle.kind === "destroyed") return;
       p.lifecycle = { kind: "attached", fresh: p.lifecycle.fresh };

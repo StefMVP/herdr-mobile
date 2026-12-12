@@ -5,11 +5,21 @@ import {
   type AgentAdapterId,
   type ResolvedTerminalView,
 } from "./terminal-view.ts";
+import { consumeHcMessage, type HcMessage } from "./hc-message.ts";
 
 export { detectAgentAdapter, resolveTerminalView, type AgentAdapterId, type ResolvedTerminalView };
+export type { HcMessage };
+
+export type ListItem = {
+  text: string;
+  depth: 0 | 1 | 2;
+  ordered: boolean;
+};
 
 export type TranscriptBlock =
   | { kind: "prompt"; text: string }
+  | HcMessage
+  | { kind: "list"; items: ListItem[] }
   | { kind: "tool"; summary: string; detail?: string; tone: "neutral" | "good" | "bad" }
   | { kind: "code"; lines: string[] }
   | { kind: "text"; text: string }
@@ -38,7 +48,6 @@ export function stripAnsi(raw: string): string {
     .replace(ANSI_CSI, "")
     .replace(ANSI_ESC, "")
     .replace(/\r\n/g, "\n");
-  // Handle bare carriage returns used by spinners/progress bars by keeping the last segment.
   return cleaned
     .split("\n")
     .map((line) => (line.includes("\r") ? line.slice(line.lastIndexOf("\r") + 1) : line))
@@ -46,9 +55,12 @@ export function stripAnsi(raw: string): string {
 }
 
 const RULE_ONLY = /^[\s─━═╌╍┄┅┈┉\-_=~•·┌┐└┘├┤┬┴┼╭╮╰╯┃│▀▄█░▒▓]+$/;
-const DIFF_LINE = /^\s*(?:\d+\s+)?[+-](?:\s|$)/;
-const NUMBERED_CODE = /^\s*\d+\s+[+-]\s/;
+const NUMBERED_CODE = /^\s*\d+\s+[+-]/;
+const PLUS_DIFF_LINE = /^\s*(?:\d+\s+)?\+(?:\s|$)/;
+const CODE_MINUS_CONTENT = /^(?:return|const|let|var|import|export|function|class|if|else|for|while|switch|case|def|fn|pub|struct|enum|impl|async|await|try|catch|throw)\b|[{}();=<>]|^\S+\(/;
 const BRAILLE_SPINNER = /^[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⣾⣽⣻⢿⡿⣟⣯⣷]\s+(.+)$/;
+const UNORDERED_BULLET = /^(\s*)(?:[-*◦▪]|[•●](?=\s))\s+(.+)$/;
+const ORDERED_BULLET = /^(\s*)\d+[.)]\s+(.+)$/;
 
 function isRuleLine(line: string): boolean {
   const t = line.trim();
@@ -63,6 +75,47 @@ function inferToolTone(text: string): "neutral" | "good" | "bad" {
   if (/\b(fail|failed|error|reject|rejected|crash|panic|denied|timeout)\b/.test(s)) return "bad";
   if (/\b(pass|passed|ok|landed|success|succeeded|clean)\b/.test(s)) return "good";
   return "neutral";
+}
+
+function isDiffLine(lines: readonly string[], idx: number, line: string, prevBlockKind?: TranscriptBlock["kind"]): boolean {
+  if (NUMBERED_CODE.test(line)) return true;
+  if (PLUS_DIFF_LINE.test(line)) return true;
+  const minusMatch = line.match(/^(\s*)-\s+(.+)$/);
+  if (!minusMatch) return false;
+  if (prevBlockKind === "code") return true;
+  const body = minusMatch[2]!.trim();
+  // Detect diff removals (`- return foo;` or paired with an adjacent `+ ` line).
+  const prevLine = idx > 0 ? lines[idx - 1]! : "";
+  const nextLine = idx + 1 < lines.length ? lines[idx + 1]! : "";
+  const neighborIsPlus = PLUS_DIFF_LINE.test(prevLine) || PLUS_DIFF_LINE.test(nextLine);
+  if (neighborIsPlus) return true;
+  if ((minusMatch[1]?.length ?? 0) >= 4 && CODE_MINUS_CONTENT.test(body)) return true;
+  return false;
+}
+
+function parseBulletLine(line: string, allowFilledDot = true): { text: string; depth: 0 | 1 | 2; ordered: boolean } | null {
+  const ord = line.match(ORDERED_BULLET);
+  if (ord) {
+    const spaces = ord[1]!.length;
+    const depth: 0 | 1 | 2 = spaces >= 4 ? 2 : spaces >= 2 ? 1 : 0;
+    return { text: ord[2]!.trim(), depth, ordered: true };
+  }
+  const m = line.match(UNORDERED_BULLET);
+  if (!m) return null;
+  const marker = line.trim()[0]!;
+  if (!allowFilledDot && (marker === "•" || marker === "●")) return null;
+  const spaces = m[1]!.length;
+  const depth: 0 | 1 | 2 = spaces >= 4 ? 2 : spaces >= 2 ? 1 : 0;
+  return { text: m[2]!.trim(), depth, ordered: false };
+}
+
+function pushListItem(blocks: TranscriptBlock[], item: ListItem) {
+  const prev = blocks[blocks.length - 1];
+  if (prev && prev.kind === "list") {
+    prev.items.push(item);
+    return;
+  }
+  blocks.push({ kind: "list", items: [item] });
 }
 
 function pushText(blocks: TranscriptBlock[], line: string) {
@@ -89,7 +142,26 @@ function isContinuation(line: string): boolean {
   return /^\s{2,}\S/.test(line);
 }
 
-/** Codex CLI adapter: strips wrapped status/limit/model/shortcut footers and groups edits, tools, diffs, and prose. */
+function collectBulletItem(
+  lines: readonly string[],
+  startIdx: number,
+  initial: { text: string; depth: 0 | 1 | 2; ordered: boolean },
+  stopRe: RegExp,
+): { item: ListItem; endIdx: number } {
+  const parts = [initial.text];
+  let idx = startIdx;
+  while (idx + 1 < lines.length) {
+    const next = lines[idx + 1]!;
+    const nt = next.trim();
+    if (!nt || !isContinuation(next)) break;
+    if (stopRe.test(nt) || UNORDERED_BULLET.test(next) || ORDERED_BULLET.test(next) || NUMBERED_CODE.test(next) || PLUS_DIFF_LINE.test(next)) break;
+    parts.push(nt);
+    idx++;
+  }
+  return { item: { ...initial, text: parts.join(" ") }, endIdx: idx };
+}
+
+/** Codex CLI adapter: strips wrapped status/limit/model/shortcut footers and groups edits, tools, diffs, hc notes, lists, and prose. */
 export const CodexTranscriptAdapter: AgentTranscriptAdapter = {
   id: "codex",
   matches(app: string | null, raw: string): boolean {
@@ -106,18 +178,17 @@ export const CodexTranscriptAdapter: AgentTranscriptAdapter = {
       const line = lines[i]!;
       const t = line.trim();
 
-      if (!t) {
-        // End current text paragraph by leaving a boundary; next pushText starts fresh only when needed.
-        if (skipFooterRun) continue;
-        // Mark paragraph break using a sentinel-free check: handled by checking previous line emptiness below.
+      if (!t) continue;
+      if (/^\[hc\]\s+only its screen:/i.test(t)) continue;
+      if (/^\+\s*Show details$/i.test(t) || t === "⋮") continue;
+
+      const hc = consumeHcMessage(lines, i);
+      if (hc) {
+        blocks.push(hc.message);
+        i = hc.endIndex;
         continue;
       }
 
-      if (/^\[hc\]\s+only its screen:/i.test(t)) continue;
-      if (/^\+\s*Show details$/i.test(t)) continue;
-      if (/^⋮$/.test(t)) continue;
-
-      // Working status line (may wrap across 2 lines on 48-col phone widths).
       const workMatch = t.match(/^[•●]\s*Working\b(.*)$/i);
       if (workMatch) {
         let combined = `Working${workMatch[1] ?? ""}`;
@@ -140,7 +211,6 @@ export const CodexTranscriptAdapter: AgentTranscriptAdapter = {
         continue;
       }
 
-      // Codex footer chrome (including wrapped 48-col phone lines).
       if (
         /^⚠\s*weekly limit/i.test(t) ||
         /^⚠\s*\d+\s+warning/i.test(t) ||
@@ -157,7 +227,6 @@ export const CodexTranscriptAdapter: AgentTranscriptAdapter = {
       }
 
       if (skipFooterRun) {
-        // Wrapped continuation of footer chrome (e.g., path or limit reset line).
         if (
           /^(?:~\/|\/home\/|·\s|resets at|for shortcuts|to view|esc to interrupt)/i.test(t) ||
           /weekly limit|\/status|for agents/i.test(t)
@@ -169,13 +238,12 @@ export const CodexTranscriptAdapter: AgentTranscriptAdapter = {
 
       if (isRuleLine(line)) continue;
 
-      // Prompt line: › ...
       const promptMatch = t.match(/^›\s+(.+)$/);
       if (promptMatch) {
         const parts = [promptMatch[1]!.trim()];
         while (i + 1 < lines.length && isContinuation(lines[i + 1]!)) {
           const cont = lines[i + 1]!.trim();
-          if (!cont || /^[▸•└]/.test(cont)) break;
+          if (!cont || /^[▸•└]|^<hc\b/i.test(cont)) break;
           parts.push(cont);
           i++;
         }
@@ -183,14 +251,12 @@ export const CodexTranscriptAdapter: AgentTranscriptAdapter = {
         continue;
       }
 
-      // Tool / edit lines: • Edited ..., ▸ Ran ..., ▸ Explored ..., ▸ N tool calls ...
       const toolMatch = t.match(/^(?:[•●]\s*(Edited\b.*)|[▸►]\s*(.+))$/);
       if (toolMatch) {
         const summary = (toolMatch[1] ?? toolMatch[2] ?? "").trim();
         const details: string[] = [];
         while (i + 1 < lines.length) {
-          const next = lines[i + 1]!;
-          const nt = next.trim();
+          const nt = lines[i + 1]!.trim();
           if (!nt) break;
           if (/^└\s+(.+)$/.test(nt)) {
             details.push(nt.replace(/^└\s+/, ""));
@@ -209,26 +275,23 @@ export const CodexTranscriptAdapter: AgentTranscriptAdapter = {
         continue;
       }
 
-      // Diff / code lines
-      if (NUMBERED_CODE.test(line) || DIFF_LINE.test(line)) {
+      if (isDiffLine(lines, i, line, blocks[blocks.length - 1]?.kind)) {
         pushCode(blocks, line.trimEnd());
         continue;
       }
 
-      // Indented file detail under an edit that followed a diff block
       if (/^└\s+(.+)$/.test(t)) {
-        const summary = t.replace(/^└\s+/, "");
-        blocks.push({ kind: "tool", summary, tone: "neutral" });
+        blocks.push({ kind: "tool", summary: t.replace(/^└\s+/, ""), tone: "neutral" });
         continue;
       }
 
-      // Bullet prose: • ...
+      // Codex prose bullets (`• ...`) remain prose paragraphs; `- ` / `* ` / numbered bullets render as semantic lists.
       const bulletMatch = t.match(/^[•●]\s+(.+)$/);
       if (bulletMatch) {
         const parts = [bulletMatch[1]!.trim()];
         while (i + 1 < lines.length && isContinuation(lines[i + 1]!)) {
           const cont = lines[i + 1]!.trim();
-          if (!cont || /^[▸•└›]/.test(cont) || NUMBERED_CODE.test(lines[i + 1]!)) break;
+          if (!cont || /^[▸•└›\-*]|^<hc\b/i.test(cont) || NUMBERED_CODE.test(lines[i + 1]!)) break;
           parts.push(cont);
           i++;
         }
@@ -236,7 +299,14 @@ export const CodexTranscriptAdapter: AgentTranscriptAdapter = {
         continue;
       }
 
-      // Paragraph break if previous raw line was blank.
+      const listBullet = parseBulletLine(line, false);
+      if (listBullet) {
+        const { item, endIdx } = collectBulletItem(lines, i, listBullet, /^[▸•●└›]|^<hc\b/i);
+        pushListItem(blocks, item);
+        i = endIdx;
+        continue;
+      }
+
       if (i > 0 && !lines[i - 1]!.trim()) {
         blocks.push({ kind: "text", text: t });
       } else {
@@ -260,7 +330,7 @@ function cleanBoxTableRow(line: string): string | null {
   return cells.length ? cells.join(" · ") : null;
 }
 
-/** Claude Code adapter: strips composer rules, empty prompt, permission footer, and cleans Unicode box tables. */
+/** Claude Code adapter: strips composer rules, empty prompt, permission footer, cleans tables, hc notes, and bullet lists. */
 export const ClaudeTranscriptAdapter: AgentTranscriptAdapter = {
   id: "claude-code",
   matches(app: string | null, raw: string): boolean {
@@ -285,10 +355,8 @@ export const ClaudeTranscriptAdapter: AgentTranscriptAdapter = {
         pushCode(blocks, line);
         continue;
       }
-
       if (!t) continue;
 
-      // Footer & chrome lines
       if (
         isRuleLine(line) ||
         t === "❯" ||
@@ -302,20 +370,25 @@ export const ClaudeTranscriptAdapter: AgentTranscriptAdapter = {
         continue;
       }
 
-      // Status lines: ✻ ... / ✽ ... / ✶ ... / ✳ ...
-      const statusMatch = t.match(/^[✻✽✶✳]\s+(.+)$/);
-      if (statusMatch) {
-        const text = statusMatch[1]!.replace(/[•·]?\s*esc to interrupt/gi, "").trim();
-        const isDone = /\bdone\b|\bcooked for\b|\bcogitated for\b|\bchurned for\b|\bbaked for\b|\bworked for\b/i.test(text);
-        if (isDone) {
-          blocks.push({ kind: "status", text, working: false });
-        } else {
-          liveStatus = text;
-        }
+      const hc = consumeHcMessage(lines, i);
+      if (hc) {
+        blocks.push(hc.message);
+        i = hc.endIndex;
         continue;
       }
 
-      // Unicode box table borders and rows
+      const statusMatch = t.match(/^[✻✽✶✳*]\s+(.+)$/);
+      if (statusMatch) {
+        const text = statusMatch[1]!.replace(/[•·]?\s*esc to interrupt/gi, "").trim();
+        const isDone = /\bdone\b|\bcooked for\b|\bbrewed for\b|\bcogitated for\b|\bchurned for\b|\bbaked for\b|\bworked for\b/i.test(text);
+        if (isDone) {
+          blocks.push({ kind: "status", text, working: false });
+        } else if (!t.startsWith("* ")) {
+          liveStatus = text;
+        }
+        if (isDone || !t.startsWith("* ")) continue;
+      }
+
       if (/^[┌├└╭╰╞╠╚]/.test(t) && /[─━═]/.test(t)) continue;
       if (t.startsWith("│") && t.endsWith("│")) {
         const row = cleanBoxTableRow(line);
@@ -323,13 +396,12 @@ export const ClaudeTranscriptAdapter: AgentTranscriptAdapter = {
         continue;
       }
 
-      // Prompts: ❯ ... or > ...
       const promptMatch = t.match(/^[❯>]\s+(.+)$/);
       if (promptMatch) {
         const parts = [promptMatch[1]!.trim()];
         while (i + 1 < lines.length && isContinuation(lines[i + 1]!)) {
           const cont = lines[i + 1]!.trim();
-          if (!cont || /^[●❯✻✽│]/.test(cont)) break;
+          if (!cont || /^[●❯✻✽│]|^<hc\b/i.test(cont)) break;
           parts.push(cont);
           i++;
         }
@@ -337,7 +409,6 @@ export const ClaudeTranscriptAdapter: AgentTranscriptAdapter = {
         continue;
       }
 
-      // Tool calls: ● Update(...), ● Bash(...), ● Read(...), or summary lines like "Read 1 file, ran 1 shell command"
       const callMatch = t.match(/^●\s+((?:Update|Bash|Read|Edit|Write|Glob|Grep|Search|Task|WebFetch|Fetch)\([^)]*\).*)$/);
       const summaryToolMatch = /^(?:Read|Ran|Edited|Updated|Searched)\s+\d+\s+(?:file|command|shell|match)/i.test(t);
       if (callMatch || summaryToolMatch) {
@@ -362,24 +433,30 @@ export const ClaudeTranscriptAdapter: AgentTranscriptAdapter = {
         continue;
       }
 
-      // Diff lines (e.g. "+ test(...)")
-      if (DIFF_LINE.test(line)) {
+      if (isDiffLine(lines, i, line, blocks[blocks.length - 1]?.kind)) {
         pushCode(blocks, line.trimEnd());
         continue;
       }
 
-      // Agent prose: ● ...
       const bulletMatch = t.match(/^●\s+(.+)$/);
       if (bulletMatch) {
         const parts = [bulletMatch[1]!.trim()];
         while (i + 1 < lines.length && isContinuation(lines[i + 1]!)) {
           const next = lines[i + 1]!;
           const nt = next.trim();
-          if (!nt || /^[●❯✻✽│\-\d+\.]/.test(nt) || DIFF_LINE.test(next)) break;
+          if (!nt || /^[●❯✻✽│\-\d+\.]|^<hc\b/i.test(nt) || PLUS_DIFF_LINE.test(next)) break;
           parts.push(nt);
           i++;
         }
         blocks.push({ kind: "text", text: parts.join(" ") });
+        continue;
+      }
+
+      const listBullet = parseBulletLine(line, true);
+      if (listBullet) {
+        const { item, endIdx } = collectBulletItem(lines, i, listBullet, /^[●❯✻✽│]|^<hc\b/i);
+        pushListItem(blocks, item);
+        i = endIdx;
         continue;
       }
 
@@ -394,7 +471,7 @@ export const ClaudeTranscriptAdapter: AgentTranscriptAdapter = {
   },
 };
 
-/** Antigravity (AGY) CLI adapter: strips rules, shortcut/model footers, banner art, and groups thoughts/tools. */
+/** Antigravity (AGY) CLI adapter: strips rules, shortcut/model footers, banner art, and groups thoughts, tools, hc notes, and lists. */
 export const AgyTranscriptAdapter: AgentTranscriptAdapter = {
   id: "antigravity",
   matches(app: string | null, raw: string): boolean {
@@ -420,10 +497,8 @@ export const AgyTranscriptAdapter: AgentTranscriptAdapter = {
         pushCode(blocks, line);
         continue;
       }
-
       if (!t) continue;
 
-      // AGY footer, timer, tip, and rule chrome
       if (
         isRuleLine(line) ||
         t === ">" ||
@@ -432,25 +507,33 @@ export const AgyTranscriptAdapter: AgentTranscriptAdapter = {
         /Press up to edit queued messages/i.test(t) ||
         /^└\s*Tip:\s*/i.test(t) ||
         /^●\s*\[\d{2}:\d{2}:\d{2}\].*timer running/i.test(t) ||
-        /^\[hc\]\s+only its screen:/i.test(t)
+        /^\[hc\]\s+only its screen:/i.test(t) ||
+        /^[└├]\s*[✓○●]/.test(t) ||
+        /^✓\s+\S/.test(t) ||
+        /^○\s+(?!Thought\b)\S/.test(t)
       ) {
         continue;
       }
 
-      // Live spinner status
+      const hc = consumeHcMessage(lines, i);
+      if (hc) {
+        blocks.push(hc.message);
+        i = hc.endIndex;
+        continue;
+      }
+
       const spinMatch = t.match(BRAILLE_SPINNER);
       if (spinMatch) {
         liveStatus = spinMatch[1]!.trim();
         continue;
       }
 
-      // Prompt lines: > ...
       const promptMatch = t.match(/^>\s+(.+)$/);
       if (promptMatch) {
         const parts = [promptMatch[1]!.trim()];
         while (i + 1 < lines.length && isContinuation(lines[i + 1]!)) {
           const cont = lines[i + 1]!.trim();
-          if (!cont || /^[○●▸>]/.test(cont)) break;
+          if (!cont || /^[○●▸>]|^<hc\b/i.test(cont)) break;
           parts.push(cont);
           i++;
         }
@@ -458,8 +541,7 @@ export const AgyTranscriptAdapter: AgentTranscriptAdapter = {
         continue;
       }
 
-      // Thought / Tool lines: ▸ Thought for ..., ○ Thought for ..., ● Explored/Ran/Edited ...
-      const agyToolMatch = t.match(/^(?:[▸○]\s*(Thought for\b.*)|●\s*((?:Explored|Ran|Edited|Read|Updated|Wrote|Searched)\b.*)|▸\s*(.+))$/);
+      const agyToolMatch = t.match(/^(?:[▸○]\s*(Thought for\b.*)|●\s*((?:Explored|Ran|Running|Edited|Editing|Read|Reading|Updated|Wrote|Writing|Searched|Searching|Checked|Checking)\b.*)|▸\s*(.+))$/);
       if (agyToolMatch) {
         const summary = (agyToolMatch[1] ?? agyToolMatch[2] ?? agyToolMatch[3] ?? "")
           .replace(/\s*\(ctrl\+o to expand\)\s*$/i, "")
@@ -469,8 +551,16 @@ export const AgyTranscriptAdapter: AgentTranscriptAdapter = {
         continue;
       }
 
-      if (DIFF_LINE.test(line)) {
+      if (isDiffLine(lines, i, line, blocks[blocks.length - 1]?.kind)) {
         pushCode(blocks, line.trimEnd());
+        continue;
+      }
+
+      const listBullet = parseBulletLine(line, true);
+      if (listBullet) {
+        const { item, endIdx } = collectBulletItem(lines, i, listBullet, /^[○●▸>]|^<hc\b/i);
+        pushListItem(blocks, item);
+        i = endIdx;
         continue;
       }
 
@@ -485,7 +575,7 @@ export const AgyTranscriptAdapter: AgentTranscriptAdapter = {
   },
 };
 
-/** OpenCode CLI adapter: strips box-drawing borders and status footer chrome into clean blocks. */
+/** OpenCode CLI adapter: strips box-drawing borders and status footer chrome into clean blocks, hc notes, and lists. */
 export const OpenCodeTranscriptAdapter: AgentTranscriptAdapter = {
   id: "opencode",
   matches(app: string | null, raw: string): boolean {
@@ -493,15 +583,14 @@ export const OpenCodeTranscriptAdapter: AgentTranscriptAdapter = {
     return /opencode\s+v?\d|ctrl\+p\s+commands|tab\s+switch agent/i.test(raw);
   },
   parse(raw: string): ParsedTranscript {
-    const lines = stripAnsi(raw).split("\n");
+    const rawLines = stripAnsi(raw).split("\n");
+    const unwrappedLines = rawLines.map((l) => l.replace(/^\s*[│┃]\s?/, "").replace(/\s?[│┃]\s*$/, ""));
     const blocks: TranscriptBlock[] = [];
     let liveStatus: string | null = null;
     let inFence = false;
 
-    for (let i = 0; i < lines.length; i++) {
-      // Unwrap left/right box borders (│ / ┃) before classifying
-      const rawLine = lines[i]!;
-      const unwrapped = rawLine.replace(/^\s*[│┃]\s?/, "").replace(/\s?[│┃]\s*$/, "");
+    for (let i = 0; i < unwrappedLines.length; i++) {
+      const unwrapped = unwrappedLines[i]!;
       const t = unwrapped.trim();
 
       if (t.startsWith("```")) {
@@ -512,8 +601,8 @@ export const OpenCodeTranscriptAdapter: AgentTranscriptAdapter = {
         pushCode(blocks, unwrapped);
         continue;
       }
-
       if (!t) continue;
+
       if (
         isRuleLine(unwrapped) ||
         t === ">" ||
@@ -524,6 +613,13 @@ export const OpenCodeTranscriptAdapter: AgentTranscriptAdapter = {
         /^opencode\s+v?\d/i.test(t) ||
         /^\[hc\]\s+only its screen:/i.test(t)
       ) {
+        continue;
+      }
+
+      const hc = consumeHcMessage(unwrappedLines, i);
+      if (hc) {
+        blocks.push(hc.message);
+        i = hc.endIndex;
         continue;
       }
 
@@ -546,12 +642,20 @@ export const OpenCodeTranscriptAdapter: AgentTranscriptAdapter = {
         continue;
       }
 
-      if (DIFF_LINE.test(unwrapped)) {
+      if (isDiffLine(unwrappedLines, i, unwrapped, blocks[blocks.length - 1]?.kind)) {
         pushCode(blocks, unwrapped.trimEnd());
         continue;
       }
 
-      if (i > 0 && !lines[i - 1]!.trim()) {
+      const listBullet = parseBulletLine(unwrapped, true);
+      if (listBullet) {
+        const { item, endIdx } = collectBulletItem(unwrappedLines, i, listBullet, /^[▸►⚙>❯]|^<hc\b/i);
+        pushListItem(blocks, item);
+        i = endIdx;
+        continue;
+      }
+
+      if (i > 0 && !unwrappedLines[i - 1]!.trim()) {
         blocks.push({ kind: "text", text: t });
       } else {
         pushText(blocks, t);

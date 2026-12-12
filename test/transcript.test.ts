@@ -126,7 +126,12 @@ describe("CodexTranscriptAdapter", () => {
     expect(parsed.liveStatus).not.toContain("esc to interrupt");
 
     const allText = parsed.blocks
-      .map((b) => (b.kind === "code" ? b.lines.join("\n") : b.kind === "tool" ? `${b.summary} ${b.detail ?? ""}` : b.text))
+      .map((b) =>
+        b.kind === "code" ? b.lines.join("\n")
+        : b.kind === "tool" ? `${b.summary} ${b.detail ?? ""}`
+        : b.kind === "list" ? b.items.map((it) => it.text).join("\n")
+        : b.kind === "hc" ? `${b.fromName} ${b.body}`
+        : b.text)
       .join("\n");
     expect(allText).not.toContain("weekly limit");
     expect(allText).not.toContain("Ask Codex to do anything");
@@ -150,7 +155,12 @@ describe("ClaudeTranscriptAdapter", () => {
     expect(parsed.liveStatus).toBe("Writing tests… (14s)");
 
     const allText = parsed.blocks
-      .map((b) => (b.kind === "code" ? b.lines.join("\n") : b.kind === "tool" ? `${b.summary} ${b.detail ?? ""}` : b.text))
+      .map((b) =>
+        b.kind === "code" ? b.lines.join("\n")
+        : b.kind === "tool" ? `${b.summary} ${b.detail ?? ""}`
+        : b.kind === "list" ? b.items.map((it) => it.text).join("\n")
+        : b.kind === "hc" ? `${b.fromName} ${b.body}`
+        : b.text)
       .join("\n");
     expect(allText).not.toContain("bypass permissions");
     expect(allText).not.toContain("mise upgrade claude");
@@ -172,7 +182,12 @@ describe("AgyTranscriptAdapter", () => {
     expect(parsed.liveStatus).toContain("Expanding safety rules");
 
     const allText = parsed.blocks
-      .map((b) => (b.kind === "code" ? b.lines.join("\n") : b.kind === "tool" ? `${b.summary} ${b.detail ?? ""}` : b.text))
+      .map((b) =>
+        b.kind === "code" ? b.lines.join("\n")
+        : b.kind === "tool" ? `${b.summary} ${b.detail ?? ""}`
+        : b.kind === "list" ? b.items.map((it) => it.text).join("\n")
+        : b.kind === "hc" ? `${b.fromName} ${b.body}`
+        : b.text)
       .join("\n");
     expect(allText).not.toContain("accept-edits");
     expect(allText).not.toContain("Press up to edit");
@@ -184,6 +199,44 @@ describe("AgyTranscriptAdapter", () => {
     expect(parsed.blocks.some((b) => b.kind === "tool" && b.summary.includes("Thought for 13.6s"))).toBe(true);
     expect(parsed.blocks.some((b) => b.kind === "tool" && b.summary === "Ran 2 commands")).toBe(true);
     expect(parsed.blocks.some((b) => b.kind === "text" && b.text.includes("passed all 39 checks"))).toBe(true);
+  });
+
+  test("parses <hc from=...> inter-agent messages and nested bullet lists cleanly without smashing lines", () => {
+    const sample = [
+      "> Check live review",
+      '<hc from="t79n gd-twin-look">Landed review fixes cleanly. /home/example/.local/share/herdr-lead/gd-twin/reports/gd-twin-look.md</hc>',
+      "Summary of remaining items:",
+      "- First bullet item with a long path /home/example/Work/herdr-mobile/web/src/styles.css",
+      "  - Nested detail under first item",
+      "- Second bullet item",
+      "  that wraps onto a continuation line",
+      "1. Numbered step one",
+      "2. Numbered step two",
+    ].join("\n");
+    const parsed = AgyTranscriptAdapter.parse(sample);
+    const hc = parsed.blocks.find((b) => b.kind === "hc");
+    expect(hc).toEqual({
+      kind: "hc",
+      fromId: "t79n",
+      fromName: "gd-twin-look",
+      body: "Landed review fixes cleanly.",
+      paths: ["/home/example/.local/share/herdr-lead/gd-twin/reports/gd-twin-look.md"],
+      tone: "good",
+    });
+    const list = parsed.blocks.find((b) => b.kind === "list");
+    expect(list?.kind).toBe("list");
+    if (list?.kind === "list") {
+      expect(list.items.length).toBe(5);
+      expect(list.items[0]).toEqual({
+        text: "First bullet item with a long path /home/example/Work/herdr-mobile/web/src/styles.css",
+        depth: 0,
+        ordered: false,
+      });
+      expect(list.items[1]).toEqual({ text: "Nested detail under first item", depth: 1, ordered: false });
+      expect(list.items[2]).toEqual({ text: "Second bullet item that wraps onto a continuation line", depth: 0, ordered: false });
+      expect(list.items[3]).toEqual({ text: "Numbered step one", depth: 0, ordered: true });
+      expect(list.items[4]).toEqual({ text: "Numbered step two", depth: 0, ordered: true });
+    }
   });
 });
 

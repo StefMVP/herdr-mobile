@@ -1,3 +1,5 @@
+import { cleanHcSnippet } from "../shared/hc-message.ts";
+
 // The newest thing an agent said, taken from its screen: the last prose paragraph above the input box.
 const CHROME = [
   /^[\s─━═╌┄\-│┃╭╮╰╯┌┐└┘├┤┬┴┼╪╫▔▁]*$/, // empty lines and box borders
@@ -7,7 +9,7 @@ const CHROME = [
   /│.*│/, // table rows
   /^\s*(?:[└⎿]\s*)?Tip:/,
 ];
-const STATUS = /^\s*[○◐✻✶✢✳✽·…⎿└▸▶\u2800-\u28FF]|^\s*<hc from=/; // also hints and messages from other agents // thoughts, spinners, tool output
+const STATUS = /^\s*[○◐✻✶✢✳✽·…⎿└▸▶\u2800-\u28FF]|^\s*<hc(?:\s+from=|\/|>)/i; // also hints and messages from other agents // thoughts, spinners, tool output
 const TOOL = /^\s*[●⏺]\s*(?:…|\(|(?:Ran|Running|Explored|Read|Reading|Thought|Thinking|Bash|Edit|Edited|Write|Wrote|Update|Updated|Search|Searched|Task|Agent|Fetch|List|Grep|Glob|Called|Listed|Killed|Waiting|Cooked|Worked|Brewed|Churned)\b|\w+\()/;
 const BULLET = /^\s*[●⏺]\s+/;
 
@@ -20,5 +22,5 @@ export function lastSaid(screen: string): string {
   let start = end;
   // A paragraph: continuation lines go up to its first line (a bullet, or the start of the block).
   while (start > 0 && end - start < 5 && prose(lines[start - 1]) && !BULLET.test(lines[start])) start--;
-  return lines.slice(start, end + 1).map((l) => l.replace(BULLET, "").trim()).join(" ").replace(/^.*<\/hc>\s*/, "").replace(/\s+/g, " ").slice(0, 280);
+  return cleanHcSnippet(lines.slice(start, end + 1).map((l) => l.replace(BULLET, "").trim()).join(" ")).slice(0, 280);
 }

@@ -302,6 +302,16 @@ async function runSuite() {
       await page.evaluate((sel: string) => (document.querySelector(sel) as HTMLElement).click(), openSel);
       await page.waitForSelector(taSel, { timeout: 5000 } as any);
       await waitFrames(page, 4);
+      if (flowName === "intake") {
+        // Voice intake auto-starts recording when dictation is enabled; cancel recording before testing keyboard toggle.
+        await page.evaluate(() => {
+          const sheet = document.querySelector(".sheet.compose-sheet");
+          if (sheet?.classList.contains("listening")) {
+            (document.querySelector("#imcancel") as HTMLElement | null)?.click();
+          }
+        });
+        await waitFrames(page, 3);
+      }
 
       if (screenshotDir) await page.screenshot({ path: join(screenshotDir, `${flowName}-1-closed.png`) });
       check(await inspectSheetGeometry(page, `${flowName}/closed`, 59, false));
@@ -418,7 +428,7 @@ async function runSuite() {
       await page.evaluate(() => (window as any).__iosSim.resetViewport());
     };
 
-    await runSheetFlow("compose", `${BASE}/t/t1`, "#cmp", "#ta", "#ckbd");
+    await runSheetFlow("compose", `${BASE}/t/t1`, "#rd-mic", "#ta", "#ckbd");
     await runSheetFlow("intake", `${BASE}/inbox`, "#voice-intake", "#ita", "#ikbd");
   } finally {
     await browser.close().catch(() => {});

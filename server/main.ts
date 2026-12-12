@@ -600,7 +600,7 @@ const server = Bun.serve<MuxWsData>({
           terminal: String(m.terminal ?? ""),
           cols: clamp(m.cols, 20, 400, 80),
           rows: clamp(m.rows, 5, 200, 24),
-          history: clamp(m.history, 0, 2000, 400),
+          history: clamp(m.history, 0, 5000, 1500),
           display: { bg: hexColor(m.bg, "#1f2026"), fg, cursor: fg },
           bg: new BgStreamBuffer(),
         };

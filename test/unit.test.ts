@@ -392,11 +392,11 @@ test("scroll snapshot preserves reader position across reconnect history replay"
   const short = Array.from({ length: 50 }, (_, i) => `other-${i}`);
   expect(findRestoredViewportY(makeBuf(short, 20, 20), snap)).toEqual({ y: 0, matched: false });
 
-  // Adaptive reattach history scales up when scrolled deep, capped at 2000.
-  expect(reattachHistoryLines(null, 30)).toBe(400);
-  expect(reattachHistoryLines(snap, 30)).toBe(400);
-  expect(reattachHistoryLines({ linesFromBottom: 600, anchor: "x", anchorOffset: 0 }, 30)).toBe(730);
-  expect(reattachHistoryLines({ linesFromBottom: 3000, anchor: "x", anchorOffset: 0 }, 30)).toBe(2000);
+  // Adaptive reattach history scales up when scrolled deep, capped at 5000.
+  expect(reattachHistoryLines(null, 30)).toBe(1500);
+  expect(reattachHistoryLines(snap, 30)).toBe(1500);
+  expect(reattachHistoryLines({ linesFromBottom: 2000, anchor: "x", anchorOffset: 0 }, 30)).toBe(2130);
+  expect(reattachHistoryLines({ linesFromBottom: 6000, anchor: "x", anchorOffset: 0 }, 30)).toBe(5000);
 });
 
 test("whois coalesces concurrent lookups for the same IP", async () => {

@@ -71,7 +71,12 @@ const reports = {
 const C = (s: string) => `\x1b[36m●\x1b[0m ${s}`, DIM = (s: string) => `\x1b[2m${s}\x1b[0m`, ADD = (s: string) => `\x1b[32m${s}\x1b[0m`;
 const TRANSCRIPT = [
   "\x1b[1m> Add tests for the checkout page\x1b[0m", "",
-  C("I read the checkout flow: cart,"), "  address, payment, confirm.", "",
+  '<hc from="t79n checkout-worker">Landed cart fixture updates cleanly. /home/user/code/storefront/reports/checkout-worker.md</hc>', "",
+  C("I read the checkout flow and verified:"),
+  "- Cart line-item tax totals across USD and EUR",
+  "  - Handles rounding without floating-point drift",
+  "- Address validation and postal code normalization",
+  "- Payment confirmation with long link https://example.com/storefront/reports/checkout/2026-12-12/summary.html", "",
   C("Update(test/checkout.test.ts)"),
   DIM("  ⎿  Added 24 lines"),
   ADD("     + test(\"keeps the cart\", async () => {"),
@@ -136,11 +141,23 @@ Bun.serve<{ timer?: Timer }>({
     });
     if (p === "/api/read") {
       const tid = new URL(req.url).searchParams.get("t") ?? "t1";
+      const linesReq = Number(new URL(req.url).searchParams.get("lines") ?? "600");
       const term = terminals.find((x) => x.a === tid);
+      const olderPrefix = linesReq > 600
+        ? [
+            "> Earlier architecture check before checkout tests",
+            "● Read 2 files, ran 1 shell command",
+            "- Confirmed zero regressions in shipping calculator",
+            "- Verified tax table seed in fixtures/rates.json",
+            "",
+          ].join("\n")
+        : "";
       if (term?.app === "codex") {
         return json({
-          text: [
+          text: olderPrefix + [
             "› Fix cart tax rounding and verify checkout tests",
+            "",
+            '<hc from="t78q tax-audit">Completed rounding check across 140 fixtures. /home/user/code/storefront/reports/tax-audit.md</hc>',
             "",
             "• Edited src/cart/totals.ts (+4 -2)",
             "    18 -  return Math.round(subtotal * rate);",
@@ -157,7 +174,7 @@ Bun.serve<{ timer?: Timer }>({
           ].join("\n"),
         });
       }
-      return json({ text: TRANSCRIPT.replace(/\x1b\[[0-9;]*m/g, "") });
+      return json({ text: olderPrefix + TRANSCRIPT.replace(/\x1b\[[0-9;]*m/g, "") });
     }
     if (p === "/api/put") return json({ path: "/tmp/demo-photo.jpg" });
     if (p === "/api/dictate") return (await req.arrayBuffer(), await Bun.sleep(600), json({ text: DICTATED }));

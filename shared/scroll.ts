@@ -75,7 +75,7 @@ export function findRestoredViewportY(
 }
 
 /** Computes how many history lines to request on reattach so scrolled-up readers keep context. */
-export function reattachHistoryLines(snap: ScrollSnapshot | null, rows: number, baseHistory = 400, maxHistory = 2000): number {
+export function reattachHistoryLines(snap: ScrollSnapshot | null, rows: number, baseHistory = 1500, maxHistory = 5000): number {
   if (!snap || snap.linesFromBottom <= 0) return baseHistory;
   return Math.min(maxHistory, Math.max(baseHistory, snap.linesFromBottom + rows + 100));
 }
