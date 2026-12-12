@@ -15,7 +15,7 @@ Your Herdr coding agents, in your pocket. Read clean output, toggle the live ter
 ## Why
 
 - **One clean Inbox for spaces, bots, and reports.** Green badges count working agents in each space, bots show unread summaries and age, and your newest reports sit right below a bottom-anchored dock (**Inbox**, **Reports**, **Speak**).
-- **Clean Reader by default, Raw TTY one tap away.** Structured output parses `<hc>` inter-agent cards, wrapped bullet lists, and deep scrollback (`Load earlier`), with a top-right **TTY** toggle into the full `xterm.js` terminal and key bar.
+- **Clean Reader by default, Raw TTY one tap away.** Open Markdown prose highlights technical entities inline, collapses tool bursts and noisy diffs until tapped, parses `<hc>` inter-agent cards, keeps live progress on one line, and loads deep scrollback (`Load earlier`), with a top-right **TTY** toggle into the full `xterm.js` terminal and key bar.
 - **Voice, text, photos, and clipboard paste.** Tap **Speak** on the dock to route a new task to the right space, or tap the mic inside any thread to dictate, attach photos, or paste screenshots straight from the clipboard.
 - **Built for iPhone safe areas and quiet focus.** Fixed headers clear the status bar, notifications default off (`HM_DEFAULT_NOTIFICATIONS=off`), and live updates never eat taps.
 - **Reports, ready to read.** HTML, Markdown, PDF, and images from local folders or [Folio](https://github.com/StefMVP/folio), newest first.
@@ -32,7 +32,7 @@ It is a web app that you add to your home screen. You do not need an app store.
       <br><b>Inbox</b><br><sub>Spaces, bots, and reports</sub>
     </td>
     <td align="center" width="25%">
-      <picture><source media="(prefers-color-scheme: dark)" srcset="docs/readme/reader-dark.webp"><img src="docs/readme/reader-light.webp" alt="Clean Reader view with structured hc worker card, bullet list, and Esc Reply Mic footer"></picture>
+      <picture><source media="(prefers-color-scheme: dark)" srcset="docs/readme/reader-dark.webp"><img src="docs/readme/reader-light.webp" alt="Clean Reader view with open prose, highlighted entities, collapsed tool and diff bursts, structured hc worker card, 1-line live status, and Esc Reply Mic footer"></picture>
       <br><b>Clean Reader</b><br><sub>Readable output, 1-tap TTY</sub>
     </td>
     <td align="center" width="25%">
@@ -123,7 +123,7 @@ HM_PORT=7791
 <summary><b>How each screen works</b></summary>
 
 - **Inbox.** Shows spaces ordered by live activity, followed by bots (read from `~/.local/share/herdr-bots/state.json` or `HM_BOTS_STATE`) and your most recent reports. Tap any space to open its lead terminal. Swipe right to toggle read state; swipe left to send Esc.
-- **Clean Reader &amp; Raw TTY.** Agent sessions open in Clean Reader with structured `<hc>` worker cards, wrapped Markdown lists, progressive scrollback (`Load earlier` up to 5,000 lines), and an **Esc / Reply / Mic** footer. Tap **TTY** in the header to switch to the full `xterm.js` terminal with key bar.
+- **Clean Reader &amp; Raw TTY.** Agent sessions open in Clean Reader with open Markdown prose, inline entity highlights, collapsed tool and diff bursts (tap to expand), structured `<hc>` worker cards, a 1-line live status bar, progressive scrollback (`Load earlier` up to 5,000 lines), and an **Esc / Reply / Mic** footer. Tap **TTY** in the header to switch to the full `xterm.js` terminal with key bar.
 - **Voice Dispatch &amp; Compose.** Tap **Speak** on the bottom dock to start or route a task by voice, text, photo, or clipboard paste. Tap the mic inside a thread to reply with the same toolbar. Tap outside any sheet to dismiss.
 - **Reports.** HTML, Markdown, PDF, and image files under your configured roots or Folio API, newest first. Filter by search or time window.
 - **New space &amp; Settings.** Create a space from recent or project folders (`+`), switch theme, default view (`Clean` or `TTY`), text size, or notification mode in Settings.

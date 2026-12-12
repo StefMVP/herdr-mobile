@@ -71,7 +71,7 @@ const reports = {
 const C = (s: string) => `\x1b[36m●\x1b[0m ${s}`, DIM = (s: string) => `\x1b[2m${s}\x1b[0m`, ADD = (s: string) => `\x1b[32m${s}\x1b[0m`;
 const TRANSCRIPT = [
   "\x1b[1m> Add tests for the checkout page\x1b[0m", "",
-  '<hc from="t79n checkout-worker">Landed cart fixture updates cleanly. /home/user/code/storefront/reports/checkout-worker.md</hc>', "",
+  '<hc from="t79n checkout-worker">Landed PR #57 (30b79abc) across src/cart/totals.ts. /home/user/code/storefront/reports/checkout-worker.md</hc>', "",
   C("I read the checkout flow and verified:"),
   "- Cart line-item tax totals across USD and EUR",
   "  - Handles rounding without floating-point drift",
@@ -85,7 +85,7 @@ const TRANSCRIPT = [
   ADD("     + });"), "",
   C("Bash(bun test checkout)"),
   DIM("  ⎿  12 pass, 0 fail (1.4s)"), "",
-  C("The cart and payment steps pass."),
+  C("The cart and payment steps pass on main (2f080980)."),
   "  Adding tests for the address form.", "",
   "\x1b[35m✻\x1b[0m Writing tests… \x1b[2m(42s)\x1b[0m", "",
 ].join("\r\n");

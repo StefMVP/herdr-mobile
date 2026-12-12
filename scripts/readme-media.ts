@@ -61,7 +61,7 @@ const prep = () => page.evaluate((css: string) => {
   if (document.getElementById("hm-media")) return;
   const s = document.createElement("style");
   s.id = "hm-media";
-  s.textContent = `${css} ::-webkit-scrollbar{display:none!important} *{scrollbar-width:none!important} body,button,input,textarea{font-family:Inter,sans-serif!important} .hm-tap{position:fixed;width:46px;height:46px;margin:-23px;border-radius:50%;background:rgba(126,166,255,.32);border:2px solid rgba(126,166,255,.85);z-index:99999;pointer-events:none;transition:transform .35s ease-out,opacity .35s ease-out}`;
+  s.textContent = `${css} ::-webkit-scrollbar{display:none!important} *{scrollbar-width:none!important} body{font-family:Inter,sans-serif} .hm-tap{position:fixed;width:46px;height:46px;margin:-23px;border-radius:50%;background:rgba(126,166,255,.32);border:2px solid rgba(126,166,255,.85);z-index:99999;pointer-events:none;transition:transform .35s ease-out,opacity .35s ease-out}`;
   document.head.append(s);
 }, FONT_CSS);
 
