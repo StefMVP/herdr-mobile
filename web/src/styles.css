@@ -104,8 +104,10 @@ svg { display: block; }
 .dots i.on { background: var(--fg); }
 .tbody { flex: 1; min-height: 0; position: relative; overflow: hidden; }
 .tbody.wide { overflow: auto; -webkit-overflow-scrolling: touch; }
-.thost { position: absolute; inset: 0 4px 0 10px; }
-.tbody.wide .thost { position: relative; inset: auto; padding-left: 8px; }
+.thost { position: absolute; inset: 0 4px 0 10px; touch-action: none; }
+.tbody.wide .thost { position: relative; inset: auto; padding-left: 8px; touch-action: pan-x; }
+.thost .xterm-viewport { touch-action: none; }
+.tbody.wide .thost .xterm-viewport { touch-action: pan-x; }
 .tnote { position: absolute; left: 50%; top: 42%; transform: translate(-50%, -50%); color: var(--mut); font-size: 15px; text-align: center; padding: 12px; pointer-events: none; }
 .textview { position: absolute; inset: 0; overflow: auto; -webkit-overflow-scrolling: touch; padding: 8px 12px 24px; font: 13px/1.45 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; -webkit-user-select: text; background: var(--term); z-index: 2; }
 .textview a { color: var(--accent); text-decoration: underline; }

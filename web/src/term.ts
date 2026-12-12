@@ -4,7 +4,7 @@ import { Terminal, type ITheme } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import { openChannel, recordMuxEvent, type MuxChannel, type PasteResult } from "./mux.ts";
 import { formatPastePayload } from "../../shared/mux.ts";
-import { captureScroll, findRestoredViewportY, reattachHistoryLines, type ScrollSnapshot } from "../../shared/scroll.ts";
+import { captureScroll, findRestoredViewportY, inertiaStep, mouseWheelCell, reattachHistoryLines, type ScrollSnapshot } from "../../shared/scroll.ts";
 import { computeSheetViewport } from "./ui-state.ts";
 
 const KEYS: Record<string, string> = {
@@ -196,10 +196,10 @@ function createPooled(poolKey: string, addr: string, wrap: HTMLElement, o: Opts)
   const stopInertia = () => { if (inertiaRaf) { cancelAnimationFrame(inertiaRaf); inertiaRaf = 0; } };
   const scroll = (n: number, x: number, y: number) => {
     if (term.modes.mouseTrackingMode !== "none") {
-      const col = Math.max(1, Math.min(term.cols, Math.ceil(((x - rect.left) / rect.width) * term.cols)));
-      const row = Math.max(1, Math.min(term.rows, Math.ceil(((y - rect.top) / rect.height) * term.rows)));
-      p.raw(`\x1b[<${n < 0 ? 64 : 65};${col};${row}M`.repeat(Math.abs(n)));
-    } else if (term.buffer.active.type === "alternate") p.raw((n < 0 ? KEYS.up : KEYS.down).repeat(Math.abs(n)));
+      const { col, row } = mouseWheelCell(x, y, rect, term.cols, term.rows);
+      const count = Math.min(6, Math.abs(n));
+      p.raw(`\x1b[<${n < 0 ? 64 : 65};${col};${row}M`.repeat(count));
+    } else if (term.buffer.active.type === "alternate") p.raw((n < 0 ? KEYS.up : KEYS.down).repeat(Math.min(6, Math.abs(n))));
     else term.scrollLines(n);
   };
 
@@ -207,10 +207,13 @@ function createPooled(poolKey: string, addr: string, wrap: HTMLElement, o: Opts)
     stopInertia();
     p.restoreScroll = null;
     p.restoreUntil = 0;
-    ty = e.touches[0].clientY; tx = e.touches[0].clientX;
+    const t0 = e.touches[0];
+    if (!t0) return;
+    ty = t0.clientY; tx = t0.clientX;
     lastX = tx; lastY = ty; lastT = performance.now();
     acc = 0; vy = 0; lock = "";
-    const r = host.getBoundingClientRect();
+    const target = (host.querySelector(".xterm-screen") as HTMLElement | null) ?? host;
+    const r = target.getBoundingClientRect();
     if (r.width > 0 && r.height > 0) rect = { left: r.left, top: r.top, width: r.width, height: r.height };
   }, { passive: true });
 
@@ -227,7 +230,7 @@ function createPooled(poolKey: string, addr: string, wrap: HTMLElement, o: Opts)
     const dy = ty - y;
     const dt = Math.max(1, now - lastT);
     // Exponential moving average for smooth flick velocity (px/ms).
-    vy = vy * 0.4 + (dy / dt) * 0.6;
+    vy = Math.max(-4, Math.min(4, vy * 0.4 + (dy / dt) * 0.6));
     lastT = now; lastX = x; lastY = y;
     acc += dy;
     ty = y;
@@ -237,16 +240,20 @@ function createPooled(poolKey: string, addr: string, wrap: HTMLElement, o: Opts)
 
   host.addEventListener("touchend", () => {
     if (lock !== "v" || Math.abs(vy) < 0.18 || performance.now() - lastT > 80) return;
-    let prev = performance.now();
+    let prev = 0;
     let carry = acc;
     const step = (now: number) => {
-      const dt = Math.min(32, now - prev);
+      if (prev === 0) {
+        prev = now;
+        inertiaRaf = requestAnimationFrame(step);
+        return;
+      }
+      const res = inertiaStep(vy, carry, now - prev, p.cellH);
       prev = now;
-      carry += vy * dt;
-      const n = Math.trunc(carry / p.cellH);
-      if (n) { carry -= n * p.cellH; scroll(n, lastX, lastY); }
-      vy *= Math.pow(0.92, dt / 16);
-      if (Math.abs(vy) >= 0.04) inertiaRaf = requestAnimationFrame(step);
+      carry = res.nextCarry;
+      vy = res.nextVy;
+      if (res.lines) scroll(res.lines, lastX, lastY);
+      if (!res.done) inertiaRaf = requestAnimationFrame(step);
       else inertiaRaf = 0;
     };
     inertiaRaf = requestAnimationFrame(step);

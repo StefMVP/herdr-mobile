@@ -2,7 +2,7 @@ import { test, expect } from "bun:test";
 import { Core, CLOSE, DATA, encode, FrameReader, applyEvent, type Terminal } from "../server/core.ts";
 import { check, authConfig, whois, clearWhoisCache, type AuthConfig } from "../server/auth.ts";
 import { EventLog } from "../server/log.ts";
-import { captureScroll, findRestoredViewportY, reattachHistoryLines, type ScrollBufferLike } from "../shared/scroll.ts";
+import { captureScroll, findRestoredViewportY, inertiaStep, mouseWheelCell, reattachHistoryLines, type ScrollBufferLike } from "../shared/scroll.ts";
 import { prepareHtml, renderMarkdownPage } from "../server/render.ts";
 import { resolveUnder, pickMain, titleOf, rootsFromEnv, labelRoots, ReportIndex } from "../server/reports.ts";
 import { encodeMuxFrame, decodeMuxFrame, formatPastePayload } from "../shared/mux.ts";
@@ -466,4 +466,36 @@ test("a late CLOSE for a detached channel does not close a later stream on the s
   core.frame(5, DATA, new Uint8Array(3));
   expect(closed).toEqual([]);
   expect(got).toEqual([3]);
+});
+
+test("mouseWheelCell clamps touches near row 1 and the bottom composer band into the scrollable transcript", () => {
+  const rect = { left: 10, top: 60, width: 380, height: 660 };
+  // Top edge (row 1) clamps to row 2.
+  expect(mouseWheelCell(200, 62, rect, 51, 33)).toEqual({ col: 26, row: 2 });
+  // Middle transcript row passes through unchanged.
+  expect(mouseWheelCell(200, 300, rect, 51, 33)).toEqual({ col: 26, row: 12 });
+  // Lower thumb zone / Codex composer area (rows 27..33) clamps to row 19 (60% of 33).
+  expect(mouseWheelCell(200, 620, rect, 51, 33)).toEqual({ col: 26, row: 19 });
+  expect(mouseWheelCell(200, 720, rect, 51, 33)).toEqual({ col: 26, row: 19 });
+  // Out-of-bounds x clamps to [1, cols].
+  expect(mouseWheelCell(-10, 300, rect, 51, 33).col).toBe(1);
+  expect(mouseWheelCell(999, 300, rect, 51, 33).col).toBe(51);
+});
+
+test("inertiaStep ignores negative rAF dt and bounds per-frame scroll lines", () => {
+  // Negative dt (when rAF timestamp precedes performance.now()) must not reverse scroll direction.
+  const neg = inertiaStep(-1.5, 0, -4, 16);
+  expect(neg.lines).toBe(0);
+  expect(neg.nextVy).toBe(-1.5);
+  expect(neg.done).toBe(false);
+
+  // Normal frame scrolls in the velocity direction and decays.
+  const normal = inertiaStep(-1.5, 0, 16, 16);
+  expect(normal.lines).toBe(-1);
+  expect(normal.nextVy).toBeCloseTo(-1.38, 2);
+
+  // Extreme velocity is clamped so PTY is never flooded.
+  const extreme = inertiaStep(-50, 0, 32, 16);
+  expect(extreme.lines).toBe(-6);
+  expect(Math.abs(extreme.nextVy)).toBeLessThanOrEqual(4);
 });

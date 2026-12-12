@@ -79,3 +79,61 @@ export function reattachHistoryLines(snap: ScrollSnapshot | null, rows: number, 
   if (!snap || snap.linesFromBottom <= 0) return baseHistory;
   return Math.min(maxHistory, Math.max(baseHistory, snap.linesFromBottom + rows + 100));
 }
+
+export type RectLike = {
+  readonly left: number;
+  readonly top: number;
+  readonly width: number;
+  readonly height: number;
+};
+
+/**
+ * Maps a touch point to a 1-based terminal (col, row) for SGR mouse-wheel events.
+ * Clamps `row` into the safe transcript band so touches near row 1 or the bottom
+ * composer/status bar (e.g. Codex TUI) still scroll the transcript instead of being ignored.
+ */
+export function mouseWheelCell(
+  x: number,
+  y: number,
+  rect: RectLike,
+  cols: number,
+  rows: number,
+): { col: number; row: number } {
+  const safeCols = Math.max(1, cols);
+  const safeRows = Math.max(1, rows);
+  const w = rect.width > 0 ? rect.width : 1;
+  const h = rect.height > 0 ? rect.height : 1;
+  const col = Math.max(1, Math.min(safeCols, Math.ceil(((x - rect.left) / w) * safeCols)));
+  const rawRow = Math.ceil(((y - rect.top) / h) * safeRows);
+  const minRow = safeRows >= 4 ? 2 : 1;
+  const maxRow = safeRows >= 6 ? Math.max(minRow, Math.floor(safeRows * 0.6)) : safeRows;
+  const row = Math.max(minRow, Math.min(maxRow, rawRow));
+  return { col, row };
+}
+
+const MAX_INERTIA_VY = 4;
+const MAX_LINES_PER_STEP = 6;
+
+/**
+ * Advances one frame of touch-scroll momentum inertia.
+ * Clamps `dt` to [0, 32] ms so an rAF timestamp earlier than `performance.now()`
+ * never reverses scroll direction, and bounds per-frame lines.
+ */
+export function inertiaStep(
+  vy: number,
+  carry: number,
+  dt: number,
+  cellH: number,
+): { lines: number; nextCarry: number; nextVy: number; done: boolean } {
+  const clampedVy = Math.max(-MAX_INERTIA_VY, Math.min(MAX_INERTIA_VY, vy));
+  const clampedDt = Math.max(0, Math.min(32, dt));
+  const h = cellH > 0 ? cellH : 16;
+  let nextCarry = carry + clampedVy * clampedDt;
+  let lines = Math.trunc(nextCarry / h);
+  if (lines !== 0) {
+    lines = Math.max(-MAX_LINES_PER_STEP, Math.min(MAX_LINES_PER_STEP, lines));
+    nextCarry -= lines * h;
+  }
+  const nextVy = clampedVy * Math.pow(0.92, clampedDt / 16);
+  return { lines, nextCarry, nextVy, done: Math.abs(nextVy) < 0.04 };
+}
