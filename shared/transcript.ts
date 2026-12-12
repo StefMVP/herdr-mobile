@@ -723,7 +723,7 @@ function parseUnified(adapter: AgentAdapterId, raw: string): ParsedTranscript {
         liveProgress = claudeLive;
         continue;
       }
-      const claudeDone = t.match(/^[✻*]\s+[A-Za-z]+ed\s+for\s+([^·—]+)(?:[·—]\s*done\s+.+)?$/i);
+      const claudeDone = t.match(/^[✻*]\s+[\p{L}]+ed\s+for\s+([^·—]+)(?:[·—]\s*done\s+.+)?$/iu);
       if (claudeDone) {
         pendingBurst.push({ kind: "thought", glyph: "○", label: `Worked ${claudeDone[1]!.trim()}` });
         flushBurst();

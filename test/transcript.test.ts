@@ -295,6 +295,10 @@ describe("ClaudeTranscriptAdapter (AG-style)", () => {
       .flatMap((b) => (b.kind === "burst" ? b.items : []))
       .filter((it) => it.kind === "edit");
     expect(editItems.some((e) => e.kind === "edit" && e.label.includes("split.py") && e.diffLines.length === 2)).toBe(true);
+    const thoughtItems = parsed.blocks
+      .flatMap((b) => (b.kind === "burst" ? b.items : []))
+      .filter((it) => it.kind === "thought");
+    expect(thoughtItems.some((th) => th.kind === "thought" && th.label === "Worked 22s")).toBe(true);
 
     // Blank line separates bullet list from trailing paragraph
     const prose = parsed.blocks.filter((b) => b.kind === "text");
