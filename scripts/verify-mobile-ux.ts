@@ -258,7 +258,7 @@ async function run() {
       const bgPill = document.querySelector(".rd-bg-pill") as HTMLElement | null;
       return {
         hasGreenDot: Boolean(body.querySelector(".rd-adot.green")),
-        hasAmberDot: Boolean(body.querySelector(".rd-adot.amber")),
+        hasVerb: Boolean(body.querySelector(".rd-averb.verb")),
         hasEntity: body.querySelectorAll(".rd-ent").length > 0,
         diffHiddenInitially: !body.querySelector(".rd-diff-box"),
         hasRawSignal: (body.textContent ?? "").includes("[fleet-signal]"),
@@ -268,7 +268,7 @@ async function run() {
         overflowX: document.documentElement.scrollWidth > document.documentElement.clientWidth,
       };
     });
-    assert(codexBefore.hasGreenDot && codexBefore.hasAmberDot, "Codex AG-style Clean Reader renders green edit + amber cmd semantic dots");
+    assert(codexBefore.hasGreenDot && codexBefore.hasVerb, "Codex AG-style Clean Reader renders green outcome dots + colored action verbs");
     assert(codexBefore.diffHiddenInitially && codexBefore.hasProse && !codexBefore.hasRawSignal, "Codex diffs hidden by default, prose open, and [fleet-signal] JSON parsed");
     assert(codexBefore.hasEntity, "Clean Reader highlights inline technical entities (.rd-ent)");
     assert(codexBefore.bgPillText === "2" && codexBefore.liveHeadH <= 32, `Live status stays 1 line with [2] badge (bg=${codexBefore.bgPillText}, h=${codexBefore.liveHeadH}px)`);

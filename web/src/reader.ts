@@ -4,6 +4,7 @@
 // quiet queued lines, floating jump-to-bottom pill, and deep scrollback.
 import {
   parseTranscript,
+  splitActionVerb,
   tokenizeProseEntities,
   type ActionItem,
   type AgentAdapterId,
@@ -81,6 +82,12 @@ function baseName(p: string): string {
   return parts[parts.length - 1] || p;
 }
 
+function renderActionLabel(label: string, verbClass: string, esc: (s: unknown) => string): string {
+  const { verb, rest } = splitActionVerb(label);
+  if (!verb) return `<span class="rd-atxt">${esc(label)}</span>`;
+  return `<span class="rd-atxt"><span class="rd-averb ${verbClass}">${esc(verb)}</span>${esc(rest)}</span>`;
+}
+
 function renderActionItem(
   it: ActionItem,
   key: string,
@@ -108,7 +115,8 @@ function renderActionItem(
       const hasDiff = it.diffLines.length > 0;
       const open = hasDiff && expandedKeys.has(key);
       const meta = it.meta ? `<span class="rd-ameta diff">${esc(it.meta)}</span>` : "";
-      const row = `<span class="rd-adot ${it.tone}">●</span><span class="rd-atxt">${esc(it.label)}</span>${meta}`;
+      const dotCls = it.tone === "red" ? "red" : "green";
+      const row = `<span class="rd-adot ${dotCls}">●</span>${renderActionLabel(it.label, "verb", esc)}${meta}`;
       if (!hasDiff) return `<div class="rd-act edit">${row}</div>`;
       const head = `<button type="button" class="rd-act edit rd-toggle" data-toggle="${esc(key)}" aria-expanded="${open}">${row}</button>`;
       return open
@@ -118,14 +126,17 @@ function renderActionItem(
 
     case "explore": {
       const meta = it.meta ? `<span class="rd-ameta${it.tone === "red" ? " bad" : ""}">${esc(it.meta)}</span>` : "";
-      return `<div class="rd-act explore"><span class="rd-adot ${it.tone}">●</span><span class="rd-atxt">${esc(it.label)}</span>${meta}</div>`;
+      const dotCls = it.tone === "red" ? "red" : "green";
+      return `<div class="rd-act explore"><span class="rd-adot ${dotCls}">●</span>${renderActionLabel(it.label, "verb", esc)}${meta}</div>`;
     }
 
     case "cmd": {
       const hasDetail = Boolean(it.detail);
       const open = hasDetail && expandedKeys.has(key);
       const meta = it.meta ? `<span class="rd-ameta${it.tone === "red" ? " bad" : ""}">${esc(it.meta)}</span>` : "";
-      const row = `<span class="rd-adot ${it.tone}">●</span><span class="rd-atxt">${esc(it.label)}</span>${meta}`;
+      // AG semantics: completed cmd gets green dot + amber verb; failed cmd gets red dot + amber verb
+      const dotCls = it.tone === "red" ? "red" : "green";
+      const row = `<span class="rd-adot ${dotCls}">●</span>${renderActionLabel(it.label, "verb", esc)}${meta}`;
       if (!hasDetail) return `<div class="rd-act cmd">${row}</div>`;
       const head = `<button type="button" class="rd-act cmd rd-toggle" data-toggle="${esc(key)}" aria-expanded="${open}">${row}</button>`;
       return open
@@ -135,11 +146,12 @@ function renderActionItem(
 
     case "signal": {
       const meta = it.meta ? `<span class="rd-ameta${it.tone === "red" ? " bad" : ""}">${esc(it.meta)}</span>` : "";
-      return `<div class="rd-act signal"><span class="rd-adot ${it.tone}">●</span><span class="rd-atxt">${esc(it.label)}</span>${meta}</div>`;
+      const verbCls = it.tone === "red" ? "bad" : "sig";
+      return `<div class="rd-act signal"><span class="rd-adot ${it.tone}">●</span>${renderActionLabel(it.label, verbCls, esc)}${meta}</div>`;
     }
 
     case "running":
-      return `<div class="rd-act running"><span class="rd-adot running">○</span><span class="rd-atxt">${esc(it.label)}</span></div>`;
+      return `<div class="rd-act running"><span class="rd-adot running">○</span>${renderActionLabel(it.label, "verb", esc)}</div>`;
 
     default: {
       const _exhaustive: never = it;

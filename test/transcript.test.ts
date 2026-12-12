@@ -206,16 +206,28 @@ describe("stripAnsi", () => {
 });
 
 describe("tokenizeProseEntities", () => {
-  test("highlights terminal IDs, hosts, ports, SHAs, flags, and paths without matching English words", () => {
+  test("highlights real entities (12-char SHAs, land #N, main, deploy_id: 12, terminal IDs, hosts, ports, flags) without over-coloring English", () => {
     const tokens = tokenizeProseEntities(
-      "That test then time ran on t7bv and mini2 with --allow-non-win (02f55594c) publishing to :8767.",
+      "Noted — land #34 (30b79abc08d4) and its follow-up #35 (2f080980) are already pulled on main and deployed live (deploy_id: 12, active). Passed 5/5 on Strand/Coast (+99.6s/ep). That test then time ran on t7bv and mini2 with --allow-non-win to :8767.",
     );
     const entities = tokens.filter((t) => t.kind === "entity").map((t) => t.text);
-    expect(entities).toEqual(["t7bv", "mini2", "--allow-non-win", "02f55594c", ":8767"]);
+    expect(entities).toEqual([
+      "land #34",
+      "30b79abc08d4",
+      "#35",
+      "2f080980",
+      "main",
+      "deploy_id: 12",
+      "t7bv",
+      "mini2",
+      "--allow-non-win",
+      ":8767",
+    ]);
+    expect(entities).not.toContain("follow-up");
+    expect(entities).not.toContain("5/5");
+    expect(entities).not.toContain("Strand/Coast");
     expect(entities).not.toContain("that");
     expect(entities).not.toContain("test");
-    expect(entities).not.toContain("then");
-    expect(entities).not.toContain("time");
   });
 });
 

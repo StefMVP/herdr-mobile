@@ -132,18 +132,40 @@ const PROSE_ENTITY_RE = new RegExp(
   [
     "https?:\\/\\/[^\\s<)]+",
     "`[^`]+`",
-    "(?:~|\\/(?:tmp|mnt|home|Users|var|etc))\\/[\\w./:+-]+",
+    "(?:~|\\/(?:tmp|mnt|home|Users|var|etc|usr|opt|inbox|settings|reports|t))\\/[\\w./:+-]*",
+    "\\/(?:inbox|settings|reports)\\b",
+    "\\b(?:origin|upstream|feat|fix|chore|docs|refactor|perf|scripts|src|crates|shared|mods|web|test|tests|server|layouts|reports|local-reports|herdr-mobile|herdr-mods|apps|packages|cmd|internal|pkg|lib|rust|bin)\\/[a-zA-Z0-9_./-]+\\b",
+    "\\b[a-zA-Z][a-zA-Z0-9_.-]*\\/[a-zA-Z0-9_.-]+\\/[a-zA-Z0-9_./-]+\\b",
+    "\\b[a-zA-Z][a-zA-Z0-9_.-]*\\/[a-zA-Z0-9_.-]+\\.(?:rs|ts|tsx|js|mjs|py|md|csv|json|bin|html|toml|css|sh|yml|yaml|txt)\\b",
     "(?:^|(?<=[\\s(\\[,]))--[a-z][a-z0-9-]+(?:=[^\\s,);]+)?",
     ":\\d{4,5}\\b",
-    "\\b(?:vcr-lint\\s+PASS|SIM_AUTHENTIC|ACCEPT|REJECT)\\b",
+    "\\b(?:ACCEPT|REJECT|PASS|FAIL)\\b",
+    "\\b[A-Z][A-Z0-9]+(?:_[A-Z0-9]+)+\\b",
+    "\\b(?:land|PR|deploy)\\s+#\\d+\\b",
+    "#[0-9]{1,5}\\b",
     "\\bt(?=[0-9a-z]*\\d)[0-9a-z]{3}\\b(?=[^a-zA-Z0-9_-]|$)",
-    "\\b(?:mini[12]|spark[1-4](?:\\.\\.4)?|GB10)\\b",
-    "#[0-9]{2,5}\\b",
-    "\\b(?=[0-9a-f]*\\d)(?=[0-9a-f]*[a-f])[0-9a-f]{7,10}…?(?=[\\s,).:]|$)",
-    "\\b[\\w-]+\\.(?:rs|ts|tsx|js|mjs|py|md|csv|json|lxvcr|bin|html|toml)\\b",
+    "\\b(?:mini[12]|spark[1-4](?:\\.\\.4)?)\\b",
+    "\\b(?=[0-9a-f]*\\d)(?=[0-9a-f]*[a-f])[0-9a-f]{7,12}…?(?=[\\s,).:\\]]|$)",
+    "\\b[a-z][a-z0-9]*(?:_[a-z0-9]+)+\\b(?:\\s*[:=]+\\s*[\\w./-]+)?",
+    "\\b[a-z][a-z0-9-]*=[\\w./+-]+\\b",
+    "(?:^|(?<=[\\s(\\[,]))\\.[a-z][a-z0-9_-]{2,}\\b",
+    "\\b[\\w-]+\\.(?:rs|ts|tsx|js|mjs|py|md|csv|json|bin|html|toml|css|sh)\\b",
+    "\\b(?:herdr|repo|sim|fleet|land|agent|clean|sidebar|toast|folio|space|design|test|file|actions)-[a-z0-9-]+\\b",
+    "\\b[A-Z][a-z]+[A-Z][A-Za-z0-9]*(?:::[A-Za-z0-9_]+)?\\b",
+    "(?<=\\b(?:on|into|from|to|pull|pulled on|branch|checkout)\\s+)(?:main|master)\\b",
   ].join("|"),
   "g",
 );
+
+/** Splits an action label into its leading AG-style verb ("Ran", "Explored", "Edited", "Running", etc.) and trailing detail. */
+export function splitActionVerb(label: string): { verb: string; rest: string } {
+  const s = label.trim();
+  const m = s.match(
+    /^(Blocked by hook|Fleet wakes?|Waited for terminal|(?:\d+\s+tool calls\s*·\s*)?(?:Running|Ran|Explored|Edited|Editing|Wrote|Writing|Added|Deleted|Updated|Read|Reading|Listed|Checked|Checking|Searched|Searching|Bash|Glob|Grep|Task|WebFetch|Fetch))\b(.*)$/i,
+  );
+  if (!m) return { verb: "", rest: s };
+  return { verb: m[1]!.trim(), rest: m[2]! };
+}
 
 /** Splits prose into plain text, clickable URLs, and subtle technical entity spans. */
 export function tokenizeProseEntities(text: string): ProseToken[] {
