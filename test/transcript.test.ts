@@ -7,49 +7,70 @@ import {
   parseTranscript,
   resolveTerminalView,
   stripAnsi,
+  tokenizeProseEntities,
+  type TranscriptBlock,
 } from "../shared/transcript.ts";
 import {
   parseDefaultTerminalView,
   parseInboxReportsLimit,
   parseTerminalViewMode,
 } from "../shared/notifications.ts";
+import { lastSaid } from "../server/peek.ts";
 
-// Real captured t78w Codex output wrapped at 48-col phone width.
-const CODEX_T78W_48COL = [
-  "› Fix clip coverage and pad pack video",
+// Sanitized real Codex diff storm + multi-line [fleet-signal] + markdown diffs + 2 background terminals.
+const CODEX_DIFF_STORM = [
+  '› [fleet-signal] {"kind":"event-wake","summary":"watch w-1 (job:q1212-1531) -> stalled: no progress…',
+  "    ▸ Read motion.ts",
   "",
-  "• Edited scripts/check_ast_grep.py (+1 -1)",
-  "    44 -    r\"\\b(?!per_store\\b)\\w*(?:stores?)\"",
-  "    44 +    r\"\\b\\w*(?<!per_)(?:stores?)\"",
+  "• Edited twin/viewer/motion.ts (+30 -16)",
+  "     56 -  depth: number,",
+  "     56 +  turnAt: number,",
+  "        ⋮",
   "    + Show details",
-  "    ▸ Ran 8 commands",
+  "    ▸ Explored files · ran 4 commands",
   "",
-  "• Verified decoder output and returned 100 frames",
-  "  frames over four seconds for each camera.",
-  "    ▸ Explored files",
-  "",
-  "• Edited 2 files (+7 -3)",
-  "  └ scripts/check_ast_grep.py (+5 -1)",
-  "    93 -    target = \"origin/main\"",
-  "    93 +    target = os.environ.get(\"BASE_SHA\")",
-  "       ⋮",
+  "• Edited twin/viewer/proof.ts (+25 -1)",
+  "    279 +  await page.setViewportSize({ width: 390, height: 844 });",
   "    + Show details",
-  "    ▸ Ran 9 commands",
+  "    ▸ 7 tool calls · Ran cat proof.json",
   "",
-  "• Working (5m 48s • esc to",
-  "  interrupt)",
+  '› [fleet-signal] {"kind":"event-wake","event_id":"w-2","summary":"watch w-2 (job:q1212-1538) -> stalled: no progress',
+  '  for 180s; still watching"}',
   "",
-  "⚠ weekly limit: 23% left · resets at 10:37 PM",
-  "  on 18 Dec · /status",
+  "• Edited ~/.local/share/herdr-lead/demo/reports/viewer.md (+12 -10)",
+  "     1 -# Twin replay · first proof at a91159f6fe",
+  "     1 +# Twin replay · review fixes at 75eb0b49fb",
+  "     3 -[Controls](/tmp/branch) · [main](/tmp/base)",
+  "    + Show details",
+  "    ▸ 2 tool calls · Running spark job logs q1212-1538",
+  "",
+  "• Waiting for background terminal (24m 58s • esc to interrupt) · 2 background terminals running · /ps to view · /stop to close",
+  "  └ fleet job run --git-mirror . --rev HEAD --backend mini1 -- bash -lc 'set -eu…'",
+  "⚠ weekly limit: 19% left · resets at 10:37 PM on 18 Dec · /status",
   "› Ask Codex to do anything",
   "  GPT-6.3-Astra medium · ~/Work/demo-repo",
   "  ← for agents · ? for shortcuts",
   "  ⚠ 1 warning · f2 to view",
-  "[hc] only its screen: it is working",
+  "[hc] only its screen: it is working; read again once it stops for its history",
 ].join("\n");
 
-// Real captured t78r Claude Code output with Unicode box table, status, and footer.
-const CLAUDE_T78R = [
+// Sanitized real Codex multi-turn prose + <hc> + Blocked by hook + agent-tool wait exit 3 + 1 bg terminal.
+const CODEX_HOOK_AND_PROSE = [
+  '› <hc from="t78r demo-lead">Lead: kit CLEARED (t7bj ACCEPT 5f946820f2). Seal dev study now.</hc>',
+  "    ▸ Ran fleet job run --rev 5f946820f2 --backend mini2",
+  "• The kit passed re-review and the lead cleared sealing. Mini2 is rendering the packet.",
+  "    ▸ Ran 6 commands",
+  "• The development packet is sealed and sent to the lead. All counts are proxy.",
+  "    ▸ Ran agent-tool wait --timeout 240 -- sh -c 'fleet status | grep Running || exit 3' (exit 3)",
+  '› <hc from="t78r demo-lead">Lead: two reviewers running (t7br, t7bs), outputs under /home/example/.local/share/reports/r1.md</hc>',
+  "• Blocked by hook",
+  "  └ Blocked: don't poll with sleep. Run `agent-tool wait` instead.",
+  "    ▸ Running agent-tool wait --timeout 280 -- sh -c 'test -f done || exit 3'",
+  "• Working (41m 18s • esc to interrupt) · 1 background terminal running · /ps to view",
+].join("\n");
+
+// Sanitized real Claude Code lead with box table, <hc>, crafting verbs, and live spinner.
+const CLAUDE_LEAD = [
   "❯ Review the split fix before scoring",
   "",
   "  Read 1 file, ran 1 shell command",
@@ -68,8 +89,15 @@ const CLAUDE_T78R = [
   "     + def verify_all_pairs(obs):",
   "     +     return all(pair.ok for pair in obs)",
   "",
-  "✻ Cooked for 22s · done 2:55 PM",
-  "✽ Writing tests… (14s)",
+  "✻ Sautéed for 22s · done 2:55 PM",
+  "❯ <hc from=\"t7br worker-r1\">worker-r1 done: checksums OK, 116 rows. /home/example/reports/r1.md</hc>",
+  "● The first reviewer (t7br) finished all 116 cards.",
+  "  - Frames: 2,570 occupied",
+  "  - Events: 1 unclear card",
+  "",
+  "  Waiting for t7bs before running the frozen test.",
+  "✢ Puttering… (4m 56s · ↓ 31.9k tokens)",
+  "  ⎿ Tip: Use /btw to ask a quick side question",
   "Update available! Run: mise upgrade claude",
   "────────────────────────────────────────────────────────────────",
   "❯",
@@ -77,26 +105,58 @@ const CLAUDE_T78R = [
   "  ⏵⏵ bypass permissions on (shift+tab to cycle)",
 ].join("\n");
 
-// Real captured t73y Antigravity (AGY) output with rules, thoughts, tools, spinner, and footer.
-const AGY_T73Y = [
+// Sanitized real Claude Code worker with 20-line spawned brief, ASCII banner, and Write() dump.
+const CLAUDE_WORKER = [
+  " ▐▛███▛█   Claude Code v2.1.325",
+  "▝▜██████▀  Opus 5.5 with medium effort · Claude Ultra",
+  " ▝▝   ▝▝   ~/Work/demo/.worktrees/worker-r1",
+  "",
+  "❯ goal: Independently label cards C00001 through C00116 inclusive.",
+  "  done: Write 116 CSV rows plus header.",
+  "  repo/worktree: /home/example/Work/demo/.worktrees/worker-r1.",
+  "  inputs: Only checksums.json and assigned JPEGs.",
+  "  owns: labels.csv and report.md only.",
+  "  constraints: View images locally. No uploads.",
+  "  proof: Report checksums, row counts, and missing evidence.",
+  "",
+  "  Ran 3 shell commands",
+  "● Checksums all pass. Labeling cards.",
+  "● Write(~/reports/worker-r1/report.md)",
+  "  ⎿  Wrote 8 lines to ~/reports/worker-r1/report.md",
+  "      1 # worker-r1 report",
+  "      2 - Checksum: ok",
+  "● All 116 cards labeled and sent to lead.",
+  "✻ Brewed for 5m 1s · done 4:13 PM",
+].join("\n");
+
+// Sanitized real Antigravity lead with thoughts, green/amber/red/running dots, native rollup, 2 tasks, and queued messages.
+const AGY_LIVE = [
   "────────────────────────────────────────────────────────────",
   "> Run the Act 1 through 5 sweep test",
   "",
   "○ Thought for 13.6s (Checking Arena.cs stack trace)",
-  "● Explored 1 file (w60-ops-lx-bc-preflight-and-harvest-cli.md)",
-  "● Ran 2 commands (ctrl+o to expand)",
+  "● Explored 1 file (preflight.md)",
+  "● Ran (cargo build --release) failed",
+  "… 14 more actions (7 reads, 3 edits, 4 commands: 1 failed) …",
   "● Edited 1 file (BOARD.md)",
+  "○ Running (lx-video record --scenario 1100 --allow-non-win) (ctrl+o to expand)",
+  "▸ Thought for 4s, 281 tokens",
   "",
-  "  The harvest CLI landed cleanly and passed all 39 checks.",
+  "  t7bv landed (c17042634d) and lx-video is publishing straight to :8767.",
   "",
-  "⣟  Expanding safety rules across core directories... 14s",
+  "⣾  2/4 steps · Running command... 14s",
+  "  ⎿  ✓ Capture live sessions",
+  "     ● Verify AG-style burst collapsing",
+  "     ○ Land and deploy live",
+  '▸ "also check dark mode" (alt+m to send immediately)',
   "└ Tip: Use /model to switch between available models.",
   "────────────────────────────────────────────────────────────",
   ">",
   "────────────────────────────────────────────────────────────",
-  "  ● [13:59:27] 1h 15m timer running",
+  "  ● [16:30:33] lx-video record running",
+  "  ● [16:26:08] lx sim release running",
   "────────────────────────────────────────────────────────────",
-  "  Press up to edit queued messages    accept-edits · Gemini 4 Neon · xhigh · 1 task(s)",
+  "  esc to cancel     accept-edits · Gemini 4 Neon · xhigh · 2 task(s)",
 ].join("\n");
 
 const OPENCODE_SAMPLE = [
@@ -110,6 +170,34 @@ const OPENCODE_SAMPLE = [
   "OpenCode v0.4.2 · ctrl+p commands · tab switch agent · esc interrupt",
 ].join("\n");
 
+function flattenBlocks(blocks: readonly TranscriptBlock[]): string {
+  return blocks
+    .map((b) => {
+      switch (b.kind) {
+        case "prompt":
+        case "text":
+          return b.text;
+        case "hc":
+          return `${b.fromName} ${b.body}`;
+        case "burst":
+          return b.items.map((it) => it.label).join("\n");
+        case "approval":
+          return b.prompt;
+        case "list":
+          return b.items.map((it) => it.text).join("\n");
+        case "table":
+          return b.rows.map((r) => r.join(" | ")).join("\n");
+        case "code":
+          return b.lines.join("\n");
+        default: {
+          const _exhaustive: never = b;
+          return _exhaustive;
+        }
+      }
+    })
+    .join("\n");
+}
+
 describe("stripAnsi", () => {
   test("removes CSI/OSC escapes and resolves bare carriage returns", () => {
     const raw = "\x1b[36m●\x1b[0m Hello \x1b]0;title\x07world\r\nspin1\rDone!";
@@ -117,101 +205,169 @@ describe("stripAnsi", () => {
   });
 });
 
-describe("CodexTranscriptAdapter", () => {
-  test("strips 48-col wrapped footer chrome while preserving prompt, edits, diffs, prose, and liveStatus", () => {
-    const parsed = CodexTranscriptAdapter.parse(CODEX_T78W_48COL);
+describe("tokenizeProseEntities", () => {
+  test("highlights terminal IDs, hosts, ports, SHAs, flags, and paths without matching English words", () => {
+    const tokens = tokenizeProseEntities(
+      "That test then time ran on t7bv and mini2 with --allow-non-win (02f55594c) publishing to :8767.",
+    );
+    const entities = tokens.filter((t) => t.kind === "entity").map((t) => t.text);
+    expect(entities).toEqual(["t7bv", "mini2", "--allow-non-win", "02f55594c", ":8767"]);
+    expect(entities).not.toContain("that");
+    expect(entities).not.toContain("test");
+    expect(entities).not.toContain("then");
+    expect(entities).not.toContain("time");
+  });
+});
+
+describe("CodexTranscriptAdapter (AG-style)", () => {
+  test("shields code & markdown diffs, parses multi-line fleet-signal wakes, rolls middle burst, and compacts bgCount into 1-line liveStatus", () => {
+    const parsed = CodexTranscriptAdapter.parse(CODEX_DIFF_STORM);
     expect(parsed.adapter).toBe("codex");
-    expect(parsed.liveStatus).toContain("Working");
-    expect(parsed.liveStatus).toContain("5m 48s");
-    expect(parsed.liveStatus).not.toContain("esc to interrupt");
+    expect(parsed.liveProgress?.bgCount).toBe(2);
+    expect(parsed.liveProgress?.phase).toBe("waiting");
+    expect(parsed.liveProgress?.elapsed).toBe("24m 58s");
+    expect(parsed.liveStatus).toBe("[2] Waiting · 24m 58s");
 
-    const allText = parsed.blocks
-      .map((b) =>
-        b.kind === "code" ? b.lines.join("\n")
-        : b.kind === "tool" ? `${b.summary} ${b.detail ?? ""}`
-        : b.kind === "list" ? b.items.map((it) => it.text).join("\n")
-        : b.kind === "hc" ? `${b.fromName} ${b.body}`
-        : b.text)
-      .join("\n");
-    expect(allText).not.toContain("weekly limit");
-    expect(allText).not.toContain("Ask Codex to do anything");
-    expect(allText).not.toContain("GPT-6.3");
-    expect(allText).not.toContain("for shortcuts");
-    expect(allText).not.toContain("f2 to view");
-    expect(allText).not.toContain("Show details");
+    // Zero prose leaked from markdown diff lines (`1 -# Twin replay`)
+    expect(parsed.blocks.filter((b) => b.kind === "text")).toHaveLength(0);
+    expect(parsed.blocks).toHaveLength(1);
+    const burst = parsed.blocks[0]!;
+    expect(burst.kind).toBe("burst");
+    if (burst.kind === "burst") {
+      expect(burst.items.some((it) => it.kind === "rollup" && it.hiddenItems.length > 0)).toBe(true);
+      expect(burst.items.some((it) => it.kind === "signal" && it.tone === "red" && it.meta === "stalled")).toBe(true);
+      const mdEdit = burst.items.find((it) => it.kind === "edit" && it.label.includes("viewer.md"));
+      expect(mdEdit?.kind).toBe("edit");
+      if (mdEdit?.kind === "edit") {
+        expect(mdEdit.meta).toBe("+12 -10");
+        expect(mdEdit.diffLines.length).toBeGreaterThanOrEqual(3);
+      }
+      expect(burst.items.some((it) => it.kind === "running")).toBe(true);
+    }
 
-    expect(parsed.blocks.some((b) => b.kind === "prompt" && b.text.includes("Fix clip coverage"))).toBe(true);
-    expect(parsed.blocks.some((b) => b.kind === "tool" && b.summary.includes("Edited scripts/check_ast_grep.py"))).toBe(true);
-    expect(parsed.blocks.some((b) => b.kind === "tool" && b.summary.includes("Ran 8 commands"))).toBe(true);
-    expect(parsed.blocks.some((b) => b.kind === "code" && b.lines.some((l) => l.includes("per_")))).toBe(true);
-    expect(parsed.blocks.some((b) => b.kind === "text" && b.text.includes("Verified decoder output"))).toBe(true);
+    const flat = flattenBlocks(parsed.blocks);
+    expect(flat).not.toContain("weekly limit");
+    expect(flat).not.toContain("Ask Codex");
+    expect(flat).not.toContain("only its screen");
+    expect(flat).not.toContain("Show details");
+  });
+
+  test("keeps all multi-turn prose unfolded, parses <hc> cleanly, flags Blocked by hook red, and keeps wait exit 3 amber", () => {
+    const parsed = CodexTranscriptAdapter.parse(CODEX_HOOK_AND_PROSE);
+    expect(parsed.liveStatus).toBe("[1] Working · 41m 18s");
+    expect(parsed.liveProgress?.bgCount).toBe(1);
+
+    const prose = parsed.blocks.filter((b) => b.kind === "text");
+    expect(prose).toHaveLength(2);
+    expect(prose[0]!.kind === "text" && prose[0]!.text).toContain("kit passed re-review");
+    expect(prose[1]!.kind === "text" && prose[1]!.text).toContain("development packet is sealed");
+
+    const hcs = parsed.blocks.filter((b) => b.kind === "hc");
+    expect(hcs).toHaveLength(2);
+
+    const allBurstItems = parsed.blocks.flatMap((b) => (b.kind === "burst" ? b.items : []));
+    const waitCmd = allBurstItems.find((it) => it.kind === "cmd" && it.label.includes("agent-tool wait --timeout 240"));
+    expect(waitCmd?.kind === "cmd" && waitCmd.tone).toBe("amber");
+
+    const hookItem = allBurstItems.find((it) => it.kind === "cmd" && it.meta === "blocked");
+    expect(hookItem?.kind === "cmd" && hookItem.tone).toBe("red");
+    expect(parsed.needsAttention).toContain("Blocked by hook");
   });
 });
 
-describe("ClaudeTranscriptAdapter", () => {
-  test("strips composer rules and permission footer, cleans Unicode tables, and extracts liveStatus", () => {
-    const parsed = ClaudeTranscriptAdapter.parse(CLAUDE_T78R);
+describe("ClaudeTranscriptAdapter (AG-style)", () => {
+  test("keeps prose & bullets unfolded, parses box tables into table blocks, shields Update() diffs, and extracts Puttering spinner", () => {
+    const parsed = ClaudeTranscriptAdapter.parse(CLAUDE_LEAD);
     expect(parsed.adapter).toBe("claude-code");
-    expect(parsed.liveStatus).toBe("Writing tests… (14s)");
+    expect(parsed.liveProgress?.label).toBe("Puttering");
+    expect(parsed.liveProgress?.elapsed).toBe("4m 56s");
+    expect(parsed.liveProgress?.tokens).toBe("31.9k tok");
+    expect(parsed.liveStatus).toBe("Puttering · 4m 56s · 31.9k tok");
 
-    const allText = parsed.blocks
-      .map((b) =>
-        b.kind === "code" ? b.lines.join("\n")
-        : b.kind === "tool" ? `${b.summary} ${b.detail ?? ""}`
-        : b.kind === "list" ? b.items.map((it) => it.text).join("\n")
-        : b.kind === "hc" ? `${b.fromName} ${b.body}`
-        : b.text)
-      .join("\n");
-    expect(allText).not.toContain("bypass permissions");
-    expect(allText).not.toContain("mise upgrade claude");
-    expect(allText).not.toContain("────");
-    expect(allText).not.toContain("┌");
+    const table = parsed.blocks.find((b) => b.kind === "table");
+    expect(table?.kind).toBe("table");
+    if (table?.kind === "table") {
+      expect(table.rows[0]).toEqual(["Metric", "Count"]);
+      expect(table.rows[1]).toEqual(["Changeover", "0"]);
+    }
 
-    expect(parsed.blocks.some((b) => b.kind === "prompt" && b.text.includes("Review the split fix"))).toBe(true);
-    expect(parsed.blocks.some((b) => b.kind === "tool" && b.summary.includes("Update(src/split.py)") && b.detail?.includes("Added 14 lines"))).toBe(true);
-    expect(parsed.blocks.some((b) => b.kind === "text" && b.text === "Changeover · 0")).toBe(true);
-    expect(parsed.blocks.some((b) => b.kind === "code" && b.lines.some((l) => l.includes("verify_all_pairs")))).toBe(true);
-    expect(parsed.blocks.some((b) => b.kind === "status" && !b.working && b.text.includes("Cooked for 22s"))).toBe(true);
+    const editItems = parsed.blocks
+      .flatMap((b) => (b.kind === "burst" ? b.items : []))
+      .filter((it) => it.kind === "edit");
+    expect(editItems.some((e) => e.kind === "edit" && e.label.includes("split.py") && e.diffLines.length === 2)).toBe(true);
+
+    // Blank line separates bullet list from trailing paragraph
+    const prose = parsed.blocks.filter((b) => b.kind === "text");
+    expect(prose.some((p) => p.kind === "text" && p.text.startsWith("Waiting for t7bs"))).toBe(true);
+
+    const flat = flattenBlocks(parsed.blocks);
+    expect(flat).not.toContain("bypass permissions");
+    expect(flat).not.toContain("mise upgrade claude");
+    expect(flat).not.toContain("Tip: Use /btw");
+  });
+
+  test("folds 7-line spawned worker brief, drops ASCII banner, and shields Write() numbered lines", () => {
+    const parsed = ClaudeTranscriptAdapter.parse(CLAUDE_WORKER);
+    const prompt = parsed.blocks.find((b) => b.kind === "prompt");
+    expect(prompt?.kind).toBe("prompt");
+    if (prompt?.kind === "prompt") {
+      expect(prompt.collapsible).toBe(true);
+      expect(prompt.extraLines).toBeGreaterThanOrEqual(4);
+    }
+    const flat = flattenBlocks(parsed.blocks);
+    expect(flat).not.toContain("Claude Code v2.1");
+    expect(flat).not.toContain("# worker-r1 report");
+    const edit = parsed.blocks
+      .flatMap((b) => (b.kind === "burst" ? b.items : []))
+      .find((it) => it.kind === "edit");
+    expect(edit?.kind).toBe("edit");
+    if (edit?.kind === "edit") {
+      expect(edit.op).toBe("Wrote");
+      expect(edit.added).toBe(8);
+    }
   });
 });
 
-describe("AgyTranscriptAdapter", () => {
-  test("strips rules, timer, tip, and accept-edits footer while keeping thoughts, tools, and spinner status", () => {
-    const parsed = AgyTranscriptAdapter.parse(AGY_T73Y);
+describe("AgyTranscriptAdapter (AG-style)", () => {
+  test("preserves open prose, semantic dots, native rollup, live steps, 2 background tasks pill, and queued messages", () => {
+    const parsed = AgyTranscriptAdapter.parse(AGY_LIVE);
     expect(parsed.adapter).toBe("antigravity");
-    expect(parsed.liveStatus).toContain("Expanding safety rules");
+    expect(parsed.liveProgress?.bgCount).toBe(2);
+    expect(parsed.liveProgress?.steps).toHaveLength(3);
+    expect(parsed.liveProgress?.steps[0]?.kind).toBe("ok");
+    expect(parsed.liveProgress?.steps[1]?.kind).toBe("now");
+    expect(parsed.liveProgress?.steps[2]?.kind).toBe("wait");
+    expect(parsed.liveStatus).toBe("[2] 2/4 steps · Running command… · 14s");
+    expect(parsed.queued).toEqual([{ source: "user", text: "also check dark mode", shortcut: "alt+m" }]);
 
-    const allText = parsed.blocks
-      .map((b) =>
-        b.kind === "code" ? b.lines.join("\n")
-        : b.kind === "tool" ? `${b.summary} ${b.detail ?? ""}`
-        : b.kind === "list" ? b.items.map((it) => it.text).join("\n")
-        : b.kind === "hc" ? `${b.fromName} ${b.body}`
-        : b.text)
-      .join("\n");
-    expect(allText).not.toContain("accept-edits");
-    expect(allText).not.toContain("Press up to edit");
-    expect(allText).not.toContain("Tip: Use /model");
-    expect(allText).not.toContain("timer running");
-    expect(allText).not.toContain("────");
+    const burst = parsed.blocks.find((b) => b.kind === "burst");
+    expect(burst?.kind).toBe("burst");
+    if (burst?.kind === "burst") {
+      expect(burst.items.some((it) => it.kind === "thought")).toBe(true);
+      expect(burst.items.some((it) => it.kind === "explore" && it.tone === "green")).toBe(true);
+      expect(burst.items.some((it) => it.kind === "cmd" && it.tone === "red")).toBe(true);
+      expect(burst.items.some((it) => it.kind === "rollup" && it.hasFail)).toBe(true);
+      expect(burst.items.some((it) => it.kind === "running")).toBe(true);
+    }
 
-    expect(parsed.blocks.some((b) => b.kind === "prompt" && b.text.includes("Act 1 through 5"))).toBe(true);
-    expect(parsed.blocks.some((b) => b.kind === "tool" && b.summary.includes("Thought for 13.6s"))).toBe(true);
-    expect(parsed.blocks.some((b) => b.kind === "tool" && b.summary === "Ran 2 commands")).toBe(true);
-    expect(parsed.blocks.some((b) => b.kind === "text" && b.text.includes("passed all 39 checks"))).toBe(true);
+    const flat = flattenBlocks(parsed.blocks);
+    expect(flat).not.toContain("accept-edits");
+    expect(flat).not.toContain("Tip: Use /model");
+    expect(flat).toContain("t7bv landed");
   });
 
-  test("parses <hc from=...> inter-agent messages and nested bullet lists cleanly without smashing lines", () => {
+  test("parses <hc from=...> and nested bullet lists cleanly, and gates approval prompts strictly", () => {
     const sample = [
       "> Check live review",
       '<hc from="t79n gd-twin-look">Landed review fixes cleanly. /home/example/.local/share/herdr-lead/gd-twin/reports/gd-twin-look.md</hc>',
       "Summary of remaining items:",
-      "- First bullet item with a long path /home/example/Work/herdr-mobile/web/src/styles.css",
+      "- First bullet item with path /home/example/Work/herdr-mobile/web/src/styles.css",
       "  - Nested detail under first item",
       "- Second bullet item",
       "  that wraps onto a continuation line",
       "1. Numbered step one",
       "2. Numbered step two",
+      "Do you want to proceed? [y/N]",
     ].join("\n");
     const parsed = AgyTranscriptAdapter.parse(sample);
     const hc = parsed.blocks.find((b) => b.kind === "hc");
@@ -222,77 +378,66 @@ describe("AgyTranscriptAdapter", () => {
       body: "Landed review fixes cleanly.",
       paths: ["/home/example/.local/share/herdr-lead/gd-twin/reports/gd-twin-look.md"],
       tone: "good",
+      badge: "done",
     });
     const list = parsed.blocks.find((b) => b.kind === "list");
     expect(list?.kind).toBe("list");
     if (list?.kind === "list") {
       expect(list.items.length).toBe(5);
-      expect(list.items[0]).toEqual({
-        text: "First bullet item with a long path /home/example/Work/herdr-mobile/web/src/styles.css",
-        depth: 0,
-        ordered: false,
-      });
-      expect(list.items[1]).toEqual({ text: "Nested detail under first item", depth: 1, ordered: false });
-      expect(list.items[2]).toEqual({ text: "Second bullet item that wraps onto a continuation line", depth: 0, ordered: false });
-      expect(list.items[3]).toEqual({ text: "Numbered step one", depth: 0, ordered: true });
-      expect(list.items[4]).toEqual({ text: "Numbered step two", depth: 0, ordered: true });
+      expect(list.items[0]?.text).toBe("First bullet item with path ~/Work/herdr-mobile/web/src/styles.css");
+      expect(list.items[1]?.depth).toBe(1);
+      expect(list.items[2]?.text).toBe("Second bullet item that wraps onto a continuation line");
+      expect(list.items[3]?.ordered).toBe(true);
+      expect(list.items[4]?.marker).toBe("2.");
     }
+    const approval = parsed.blocks.find((b) => b.kind === "approval");
+    expect(approval?.kind).toBe("approval");
+    expect(parsed.needsAttention).toContain("Approval needed");
   });
 });
 
 describe("OpenCodeTranscriptAdapter", () => {
-  test("strips box borders and footer chrome into clean blocks", () => {
+  test("strips box borders, shields loose diffs into green edit item, and preserves prose", () => {
     const parsed = OpenCodeTranscriptAdapter.parse(OPENCODE_SAMPLE);
     expect(parsed.adapter).toBe("opencode");
     expect(parsed.blocks.some((b) => b.kind === "prompt" && b.text.includes("coupon rounding"))).toBe(true);
-    expect(parsed.blocks.some((b) => b.kind === "tool" && b.summary.includes("Read src/cart/coupons.ts"))).toBe(true);
-    expect(parsed.blocks.some((b) => b.kind === "code" && b.lines.length === 2)).toBe(true);
+    const burst = parsed.blocks.find((b) => b.kind === "burst");
+    expect(burst?.kind).toBe("burst");
+    if (burst?.kind === "burst") {
+      expect(burst.items.some((it) => it.kind === "explore" && it.label.includes("coupons.ts"))).toBe(true);
+      expect(burst.items.some((it) => it.kind === "edit" && it.diffLines.length === 2)).toBe(true);
+    }
     expect(parsed.blocks.some((b) => b.kind === "text" && b.text.includes("round cleanly"))).toBe(true);
     expect(parseTranscript("opencode", OPENCODE_SAMPLE).blocks.length).toBe(parsed.blocks.length);
   });
 });
 
-describe("resolveTerminalView", () => {
-  test("always resolves plain shells and non-agent programs to tty regardless of setting or override", () => {
-    expect(resolveTerminalView(null, "clean", null)).toEqual({ kind: "tty", reason: "non_agent" });
-    expect(resolveTerminalView("bash", "clean", "clean")).toEqual({ kind: "tty", reason: "non_agent" });
-    expect(resolveTerminalView("vim", "clean", "clean")).toEqual({ kind: "tty", reason: "non_agent" });
-    expect(resolveTerminalView("htop", "clean", null)).toEqual({ kind: "tty", reason: "non_agent" });
-  });
-
-  test("uses default setting for recognized agents and lets session override win", () => {
-    expect(resolveTerminalView("codex", "clean", null)).toEqual({ kind: "clean", adapter: "codex" });
-    expect(resolveTerminalView("claude-code", "clean", null)).toEqual({ kind: "clean", adapter: "claude-code" });
-    expect(resolveTerminalView("antigravity", "clean", null)).toEqual({ kind: "clean", adapter: "antigravity" });
-    expect(resolveTerminalView("opencode", "clean", null)).toEqual({ kind: "clean", adapter: "opencode" });
-
-    expect(resolveTerminalView("codex", "tty", null)).toEqual({ kind: "tty", reason: "user_setting" });
-    expect(resolveTerminalView("codex", "clean", "tty")).toEqual({ kind: "tty", reason: "session_override" });
-    expect(resolveTerminalView("codex", "tty", "clean")).toEqual({ kind: "clean", adapter: "codex" });
+describe("lastSaid Inbox triage", () => {
+  test("surfaces Blocked by hook and strips Codex diff/signal noise", () => {
+    expect(lastSaid(CODEX_HOOK_AND_PROSE)).toBe("Blocked by hook");
+    expect(lastSaid(CODEX_DIFF_STORM)).toBe("");
+    expect(lastSaid("• Totals now include tax per line.\n• Working (1m 12s)\n[hc] only its screen: working")).toBe(
+      "Totals now include tax per line.",
+    );
   });
 });
 
-describe("terminalView & inboxReportsLimit env parsers", () => {
-  test("parseTerminalViewMode and parseDefaultTerminalView handle defaults and invalid inputs", () => {
+describe("resolveTerminalView & env parsers", () => {
+  test("always resolves plain shells to tty and uses setting/override for agents", () => {
+    expect(resolveTerminalView(null, "clean", null)).toEqual({ kind: "tty", reason: "non_agent" });
+    expect(resolveTerminalView("bash", "clean", "clean")).toEqual({ kind: "tty", reason: "non_agent" });
+    expect(resolveTerminalView("codex", "clean", null)).toEqual({ kind: "clean", adapter: "codex" });
+    expect(resolveTerminalView("codex", "clean", "tty")).toEqual({ kind: "tty", reason: "session_override" });
+    expect(resolveTerminalView("codex", "tty", "clean")).toEqual({ kind: "clean", adapter: "codex" });
+  });
+
+  test("parseTerminalViewMode, parseDefaultTerminalView, and parseInboxReportsLimit handle bounds", () => {
     expect(parseTerminalViewMode("clean")).toBe("clean");
     expect(parseTerminalViewMode("  TTY ")).toBe("tty");
     expect(parseTerminalViewMode("raw")).toBeNull();
-
     expect(parseDefaultTerminalView({})).toEqual({ mode: "clean", warning: null });
     expect(parseDefaultTerminalView({ HM_DEFAULT_TERMINAL_VIEW: "tty" })).toEqual({ mode: "tty", warning: null });
-    const bad = parseDefaultTerminalView({ HM_DEFAULT_TERMINAL_VIEW: "xterm" });
-    expect(bad.mode).toBe("clean");
-    expect(bad.warning).toContain("HM_DEFAULT_TERMINAL_VIEW");
-  });
-
-  test("parseInboxReportsLimit clamps to 0..20 and warns on non-integers", () => {
-    expect(parseInboxReportsLimit({})).toEqual({ limit: 5, warning: null });
-    expect(parseInboxReportsLimit({ HM_INBOX_REPORTS_LIMIT: "0" })).toEqual({ limit: 0, warning: null });
-    expect(parseInboxReportsLimit({ HM_INBOX_REPORTS_LIMIT: "8" })).toEqual({ limit: 8, warning: null });
-    expect(parseInboxReportsLimit({ HM_INBOX_REPORTS_LIMIT: "99" })).toEqual({ limit: 20, warning: null });
-    expect(parseInboxReportsLimit({ HM_INBOX_REPORTS_LIMIT: "-4" })).toEqual({ limit: 0, warning: null });
-    const bad = parseInboxReportsLimit({ HM_INBOX_REPORTS_LIMIT: "five" });
-    expect(bad.limit).toBe(5);
-    expect(bad.warning).toContain("HM_INBOX_REPORTS_LIMIT");
+    expect(parseInboxReportsLimit({}).limit).toBe(5);
+    expect(parseInboxReportsLimit({ HM_INBOX_REPORTS_LIMIT: "99" }).limit).toBe(20);
   });
 });

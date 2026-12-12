@@ -1,11 +1,21 @@
-// Pure, zero-DOM Ports & Adapters for Level 2 Clean Reader transcripts.
+// Pure, zero-DOM Ports & Adapters for the AG-Style Combined Clean Reader.
+// Parses real Codex, Claude Code, Antigravity, and OpenCode PTY scrollback into explicit typed states:
+// - Chronological open narrative (never folds assistant prose replies behind Turn N)
+// - Semantic dot-coded action bursts between prose replies (dim thought, green edit/explore, amber cmd, red fail/hook, hollow running)
+// - AG middle-rollup rule: > 4 items keeps first 2 + expandable `… N more actions (...) …` + red failures + last 2
+// - DiffShield: hides Codex Edited/Added/Deleted and Claude Write/Update/Edit diffs behind expandable green `● Edited ... (+A -R)` rows
+// - Multi-line [fleet-signal] JSON and <hc from="..."> inter-agent notes
+// - Collapsible genuinely tall prompts (>= 6 lines or > 520 chars; normal user messages stay open)
+// - Strictly-gated inline approval prompts (only when explicitly waiting on interactive confirmation)
+// - Strict 1-line LiveProgress with colored bgCount badge + live Antigravity step checklist
+// - Quiet inline QueuedEntry list + pure inline entity tokenizer for prose scannability
 import {
   detectAgentAdapter,
   resolveTerminalView,
   type AgentAdapterId,
   type ResolvedTerminalView,
 } from "./terminal-view.ts";
-import { consumeHcMessage, type HcMessage } from "./hc-message.ts";
+import { compactDisplayText, consumeHcMessage, type HcMessage } from "./hc-message.ts";
 
 export { detectAgentAdapter, resolveTerminalView, type AgentAdapterId, type ResolvedTerminalView };
 export type { HcMessage };
@@ -14,22 +24,74 @@ export type ListItem = {
   text: string;
   depth: 0 | 1 | 2;
   ordered: boolean;
+  marker: string;
 };
+
+export type LiveStep = {
+  readonly kind: "ok" | "now" | "wait";
+  readonly text: string;
+};
+
+export type LiveProgress = {
+  readonly phase: "working" | "waiting" | "blocked";
+  readonly label: string;
+  readonly elapsed: string | null;
+  readonly bgCount: number;
+  readonly tokens: string | null;
+  readonly steps: readonly LiveStep[];
+};
+
+export type QueuedEntry = {
+  readonly source: "user" | "worker";
+  readonly text: string;
+  readonly shortcut: string | null;
+};
+
+export type EditOp = "Edited" | "Added" | "Deleted" | "Wrote";
+
+export type ActionItem =
+  | { kind: "thought"; glyph: "○" | "▸"; label: string }
+  | {
+      kind: "edit";
+      tone: "green" | "red";
+      op: EditOp;
+      files: string[];
+      added: number;
+      removed: number;
+      label: string;
+      meta: string;
+      diffLines: string[];
+    }
+  | { kind: "explore"; tone: "green" | "red"; label: string; meta?: string }
+  | { kind: "cmd"; tone: "amber" | "red"; label: string; meta?: string; detail?: string }
+  | { kind: "signal"; tone: "dim" | "red"; label: string; meta?: string; count: number }
+  | { kind: "running"; label: string }
+  | { kind: "rollup"; label: string; hasFail: boolean; hiddenItems: ActionItem[] };
 
 export type TranscriptBlock =
-  | { kind: "prompt"; text: string }
+  | { kind: "prompt"; text: string; preview: string; extraLines: number; collapsible: boolean }
   | HcMessage
+  | { kind: "burst"; id: string; items: ActionItem[] }
+  | { kind: "approval"; prompt: string; allowKey: string }
   | { kind: "list"; items: ListItem[] }
-  | { kind: "tool"; summary: string; detail?: string; tone: "neutral" | "good" | "bad" }
+  | { kind: "table"; rows: string[][] }
   | { kind: "code"; lines: string[] }
-  | { kind: "text"; text: string }
-  | { kind: "status"; text: string; working: boolean };
+  | { kind: "text"; text: string };
 
 export type ParsedTranscript = {
-  adapter: AgentAdapterId;
-  blocks: TranscriptBlock[];
-  liveStatus: string | null;
+  readonly adapter: AgentAdapterId;
+  readonly blocks: TranscriptBlock[];
+  readonly liveProgress: LiveProgress | null;
+  readonly liveStatus: string | null;
+  readonly queued: QueuedEntry[];
+  readonly needsAttention: string | null;
 };
+
+export type ProseToken =
+  | { kind: "plain"; text: string }
+  | { kind: "link"; text: string; href: string }
+  | { kind: "entity"; text: string }
+  | { kind: "warn"; text: string };
 
 export interface AgentTranscriptAdapter {
   readonly id: AgentAdapterId;
@@ -55,50 +117,495 @@ export function stripAnsi(raw: string): string {
 }
 
 const RULE_ONLY = /^[\s─━═╌╍┄┅┈┉\-_=~•·┌┐└┘├┤┬┴┼╭╮╰╯┃│▀▄█░▒▓]+$/;
-const NUMBERED_CODE = /^\s*\d+\s+[+-]/;
-const PLUS_DIFF_LINE = /^\s*(?:\d+\s+)?\+(?:\s|$)/;
-const CODE_MINUS_CONTENT = /^(?:return|const|let|var|import|export|function|class|if|else|for|while|switch|case|def|fn|pub|struct|enum|impl|async|await|try|catch|throw)\b|[{}();=<>]|^\S+\(/;
-const BRAILLE_SPINNER = /^[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⣾⣽⣻⢿⡿⣟⣯⣷]\s+(.+)$/;
+const CLAUDE_BANNER = /^[▐▝▜█▛▀\s]+(?:Claude Code|Opus|Sonnet|Haiku|~\/|\/)/;
+const NUMBERED_DIFF = /^\s*\d+\s+[+-]/;
+const NUMBERED_LINE = /^\s*\d+\s+\S/;
+const PLUS_DIFF = /^\s*(?:\d+\s+)?\+(?:\s|\S|$)/;
+const BRAILLE_SPIN = /^[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⣾⣽⣻⢿⡿⣟⣯⣷]\s+(.+)$/;
 const UNORDERED_BULLET = /^(\s*)(?:[-*◦▪]|[•●](?=\s))\s+(.+)$/;
-const ORDERED_BULLET = /^(\s*)\d+[.)]\s+(.+)$/;
+const ORDERED_BULLET = /^(\s*)(\d+)[.)]\s+(.+)$/;
+const FLEET_SIGNAL_OPEN = /^(?:[›>❯]\s*)?\[fleet-signal\]\s*\{/;
+const APPROVAL_PROMPT_RE = /^(?:Allow\s+(?:once|this|command|tool)|Do you want to (?:proceed|run|allow)|Approve\s+command|Proceed\?\s*\([yY]\/[nN]\)|.*\[y\/N\]|.*\[Y\/n\])/i;
+
+// Matches technical entities inside plain English prose for AG-style visual scannability.
+const PROSE_ENTITY_RE = new RegExp(
+  [
+    "https?:\\/\\/[^\\s<)]+",
+    "`[^`]+`",
+    "(?:~|\\/(?:tmp|mnt|home|Users|var|etc))\\/[\\w./:+-]+",
+    "(?:^|(?<=[\\s(\\[,]))--[a-z][a-z0-9-]+(?:=[^\\s,);]+)?",
+    ":\\d{4,5}\\b",
+    "\\b(?:vcr-lint\\s+PASS|SIM_AUTHENTIC|ACCEPT|REJECT)\\b",
+    "\\bt(?=[0-9a-z]*\\d)[0-9a-z]{3}\\b(?=[^a-zA-Z0-9_-]|$)",
+    "\\b(?:mini[12]|spark[1-4](?:\\.\\.4)?|GB10)\\b",
+    "#[0-9]{2,5}\\b",
+    "\\b(?=[0-9a-f]*\\d)(?=[0-9a-f]*[a-f])[0-9a-f]{7,10}…?(?=[\\s,).:]|$)",
+    "\\b[\\w-]+\\.(?:rs|ts|tsx|js|mjs|py|md|csv|json|lxvcr|bin|html|toml)\\b",
+  ].join("|"),
+  "g",
+);
+
+/** Splits prose into plain text, clickable URLs, and subtle technical entity spans. */
+export function tokenizeProseEntities(text: string): ProseToken[] {
+  const tokens: ProseToken[] = [];
+  let last = 0;
+  for (const m of text.matchAll(PROSE_ENTITY_RE)) {
+    const idx = m.index ?? 0;
+    if (idx > last) tokens.push({ kind: "plain", text: text.slice(last, idx) });
+    const raw = m[0];
+    if (/^https?:\/\//.test(raw)) {
+      const cleanHref = raw.replace(/[.,;:)\]]+$/, "");
+      const trail = raw.slice(cleanHref.length);
+      tokens.push({ kind: "link", text: cleanHref, href: cleanHref });
+      if (trail) tokens.push({ kind: "plain", text: trail });
+    } else if (raw.startsWith("`") && raw.endsWith("`")) {
+      tokens.push({ kind: "entity", text: raw.slice(1, -1) });
+    } else if (raw === "REJECT") {
+      tokens.push({ kind: "warn", text: raw });
+    } else {
+      tokens.push({ kind: "entity", text: raw });
+    }
+    last = idx + raw.length;
+  }
+  if (last < text.length) tokens.push({ kind: "plain", text: text.slice(last) });
+  return tokens;
+}
+
+function baseName(p: string): string {
+  const clean = p.replace(/\/+$/, "");
+  const idx = clean.lastIndexOf("/");
+  return idx >= 0 ? clean.slice(idx + 1) : clean;
+}
 
 function isRuleLine(line: string): boolean {
   const t = line.trim();
   if (!t) return true;
-  if (t.length >= 3 && RULE_ONLY.test(t)) return true;
+  return t.length >= 3 && RULE_ONLY.test(t);
+}
+
+function isUniversalChrome(line: string, app: AgentAdapterId): boolean {
+  const t = line.trim();
+  if (!t) return true;
+  if (isRuleLine(line)) return true;
+  if (/^\[hc\]\s+only its screen:/i.test(t)) return true;
+  if (/^\+\s*Show details$/i.test(t) || t === "⋮") return true;
+  if (/^[⎿└]\s*Tip:/i.test(t)) return true;
+  if (/^Update available!\s*Run:/i.test(t)) return true;
+  if (/^0%\s+until auto-compact/i.test(t)) return true;
+  if (/^⏵⏵\s*bypass permissions/i.test(t) || /shift\+tab to cycle/i.test(t)) return true;
+  if (/^\(esc to interrupt\)$/i.test(t) || /^esc to cancel\b/i.test(t)) return true;
+  if (t === "❯" || t === ">" || t === "›") return true;
+  if (CLAUDE_BANNER.test(t)) return true;
+  if (
+    /^⚠\s*weekly limit/i.test(t) ||
+    /^⚠\s*\d+\s+warning/i.test(t) ||
+    /^[›>❯]\s*(?:Ask Codex to do anything|Press up to edit queued messages)$/i.test(t) ||
+    /^Press up to edit queued messages/i.test(t) ||
+    /^←\s*for agents\b/i.test(t) ||
+    /^\?\s*for shortcuts\b/i.test(t) ||
+    /^GPT-[\w.-]+.*(?:·\s*~\/|medium|high|low)/i.test(t) ||
+    /^resets at\s+\d/i.test(t) ||
+    /^\/\s*status$/i.test(t) ||
+    /f2 to view$/i.test(t)
+  ) {
+    return true;
+  }
+  if (app === "antigravity" && /accept-edits\s*·/i.test(t)) return true;
+  if (app === "opencode" && (/ctrl\+p\s+commands/i.test(t) || /tab\s+switch agent/i.test(t) || /^opencode\s+v?\d/i.test(t))) {
+    return true;
+  }
   return false;
 }
 
-function inferToolTone(text: string): "neutral" | "good" | "bad" {
-  const s = text.toLowerCase();
-  if (/\b0\s+fail(?:s|ed|ures?)?\b|\b0\s+errors?\b/.test(s)) return "good";
-  if (/\b(fail|failed|error|reject|rejected|crash|panic|denied|timeout)\b/.test(s)) return "bad";
-  if (/\b(pass|passed|ok|landed|success|succeeded|clean)\b/.test(s)) return "good";
-  return "neutral";
+export function formatLiveStatus(live: LiveProgress | null): string | null {
+  if (!live) return null;
+  const parts = [live.label];
+  if (live.elapsed) parts.push(live.elapsed);
+  if (live.tokens) parts.push(live.tokens);
+  const body = parts.join(" · ");
+  return live.bgCount > 0 ? `[${live.bgCount}] ${body}` : body;
 }
 
-function isDiffLine(lines: readonly string[], idx: number, line: string, prevBlockKind?: TranscriptBlock["kind"]): boolean {
-  if (NUMBERED_CODE.test(line)) return true;
-  if (PLUS_DIFF_LINE.test(line)) return true;
-  const minusMatch = line.match(/^(\s*)-\s+(.+)$/);
-  if (!minusMatch) return false;
-  if (prevBlockKind === "code") return true;
-  const body = minusMatch[2]!.trim();
-  // Detect diff removals (`- return foo;` or paired with an adjacent `+ ` line).
-  const prevLine = idx > 0 ? lines[idx - 1]! : "";
-  const nextLine = idx + 1 < lines.length ? lines[idx + 1]! : "";
-  const neighborIsPlus = PLUS_DIFF_LINE.test(prevLine) || PLUS_DIFF_LINE.test(nextLine);
-  if (neighborIsPlus) return true;
-  if ((minusMatch[1]?.length ?? 0) >= 4 && CODE_MINUS_CONTENT.test(body)) return true;
-  return false;
+function parseCodexLive(lines: readonly string[], startIdx: number): { live: LiveProgress; endIdx: number } | null {
+  const t = lines[startIdx]!.trim();
+  const m = t.match(/^[•●]\s*(Working|Waiting(?:\s+for\s+background\s+terminal)?|Compacting\s+context)\b(.*)$/i);
+  if (!m) return null;
+  let combined = `${m[1]}${m[2] ?? ""}`;
+  let endIdx = startIdx;
+  if (!combined.includes(")") && endIdx + 1 < lines.length) {
+    const next = lines[endIdx + 1]!.trim();
+    if (next && /interrupt|esc|\)|background terminal/i.test(next)) {
+      combined = `${combined} ${next}`;
+      endIdx++;
+    }
+  }
+  // Absorb live Codex subline (`└ fleet job run...` or `└ Making room to continue.`)
+  if (endIdx + 1 < lines.length && /^└\s+/.test(lines[endIdx + 1]!.trim())) {
+    endIdx++;
+  }
+  const bgMatch = combined.match(/(\d+)\s+background\s+terminals?\s+running/i);
+  const bgCount = bgMatch ? Number(bgMatch[1]) : 0;
+  const durMatch = combined.match(/\(([^)]+)\)/);
+  const rawDur = durMatch ? durMatch[1]!.replace(/[•·]?\s*esc to interrupt/gi, "").trim() : null;
+  const elapsed = rawDur && /\d/.test(rawDur) ? rawDur : null;
+  const rawVerb = m[1]!.toLowerCase();
+  const isWaiting = rawVerb.startsWith("waiting");
+  const label = isWaiting ? "Waiting" : rawVerb.startsWith("compacting") ? "Compacting context" : "Working";
+  return {
+    live: {
+      phase: isWaiting ? "waiting" : "working",
+      label,
+      elapsed,
+      bgCount,
+      tokens: null,
+      steps: [],
+    },
+    endIdx,
+  };
 }
 
-function parseBulletLine(line: string, allowFilledDot = true): { text: string; depth: 0 | 1 | 2; ordered: boolean } | null {
+function parseAgyOrBrailleLive(lines: readonly string[], startIdx: number): { live: LiveProgress; endIdx: number } | null {
+  const t = lines[startIdx]!.trim();
+  const m = t.match(BRAILLE_SPIN);
+  if (!m) return null;
+  const body = m[1]!.trim();
+  const stepsMatch = body.match(/^(\d+\/\d+\s+steps\s*·\s*.+?)(?:\s+(\d+[smh](?:\s+\d+s)?))?$/);
+  if (stepsMatch) {
+    const steps: LiveStep[] = [];
+    let j = startIdx + 1;
+    while (j < lines.length) {
+      const s = lines[j]!.trim().replace(/^[⎿└├]\s*/, "");
+      if (/^[✓✔●○]\s+/.test(s)) {
+        const kind: LiveStep["kind"] = s.startsWith("✓") || s.startsWith("✔") ? "ok" : s.startsWith("●") ? "now" : "wait";
+        steps.push({ kind, text: compactDisplayText(s.replace(/^[✓✔●○]\s+/, "").trim()) });
+        j++;
+        continue;
+      }
+      break;
+    }
+    return {
+      live: {
+        phase: "working",
+        label: stepsMatch[1]!.trim().replace(/\.\.\.$/, "…"),
+        elapsed: stepsMatch[2]?.trim() ?? null,
+        bgCount: 0,
+        tokens: null,
+        steps,
+      },
+      endIdx: j - 1,
+    };
+  }
+  const durMatch = body.match(/^(.+?)\s+(\d+[smh](?:\s+\d+s)?)$/);
+  const rawLabel = (durMatch ? durMatch[1]! : body).trim().replace(/\.\.\.$/, "…");
+  const label = rawLabel.length > 56 ? `${rawLabel.slice(0, 55)}…` : rawLabel;
+  return {
+    live: {
+      phase: "working",
+      label,
+      elapsed: durMatch ? durMatch[2]!.trim() : null,
+      bgCount: 0,
+      tokens: null,
+      steps: [],
+    },
+    endIdx: startIdx,
+  };
+}
+
+function parseClaudeLive(t: string): LiveProgress | null {
+  const m = t.match(/^[·✢✳✶✻✽]\s+([A-Z][A-Za-z0-9 -]{1,30}?)[….]+\s*(?:\(([^)]+)\))?$/);
+  if (!m) return null;
+  const label = m[1]!.trim();
+  const meta = (m[2] ?? "").replace(/[•·]?\s*esc to interrupt/gi, "").trim();
+  const tokMatch = meta.match(/↓?\s*([\d.]+[km]?)\s*tokens?/i);
+  const elapsedMatch = meta.match(/\b(\d+[smh](?:\s+\d+[sm])?)\b/);
+  return {
+    phase: "working",
+    label,
+    elapsed: elapsedMatch ? elapsedMatch[1]! : null,
+    bgCount: 0,
+    tokens: tokMatch ? `${tokMatch[1]!} tok` : null,
+    steps: [],
+  };
+}
+
+function parseFleetSignal(lines: readonly string[], startIdx: number): { item: Extract<ActionItem, { kind: "signal" }>; endIdx: number } | null {
+  const first = lines[startIdx]!.trim();
+  if (!FLEET_SIGNAL_OPEN.test(first)) return null;
+  let combined = first;
+  let j = startIdx;
+  while (!/\}\s*$/.test(combined) && j + 1 < lines.length && j - startIdx < 8) {
+    const nxt = lines[j + 1]!.trim();
+    if (!nxt || /^(?:▸|•|›|>|❯|─)/.test(nxt)) break;
+    combined = `${combined} ${nxt}`;
+    j++;
+  }
+  const idx = combined.indexOf("{");
+  let label = "Fleet wake";
+  let meta: string | undefined;
+  let failed = false;
+  if (idx >= 0) {
+    try {
+      const obj = JSON.parse(combined.slice(idx)) as { summary?: unknown; kind?: unknown };
+      const rawSum = String(obj.summary ?? obj.kind ?? "event").trim();
+      const jobMatch = rawSum.match(/\(job:([^)]+)\)\s*->\s*([a-z0-9_=-]+)/i);
+      const landMatch = rawSum.match(/land\s+#(\d+)\s+landed\s*\(([0-9a-f]+)\)/i);
+      if (jobMatch) {
+        label = `Fleet wake (${jobMatch[1]!})`;
+        meta = jobMatch[2]!;
+        failed = /fail|stalled|timeout|exit=[1-9]/i.test(rawSum);
+      } else if (landMatch) {
+        label = `Fleet wake (land #${landMatch[1]!} landed ${landMatch[2]!.slice(0, 8)})`;
+      } else {
+        const short = compactDisplayText(rawSum.replace(/^watch\s+\S+\s*/, ""));
+        label = `Fleet wake (${short.slice(0, 56)}${short.length > 56 ? "…" : ""})`;
+        failed = /fail|stalled/i.test(short);
+      }
+    } catch {
+      const jobFallback = combined.match(/\(job:([^)]+)\)\s*->\s*([a-z0-9_=-]+)/i);
+      if (jobFallback) {
+        label = `Fleet wake (${jobFallback[1]!})`;
+        meta = jobFallback[2]!;
+        failed = /fail|stalled|timeout|exit=[1-9]/i.test(jobFallback[2]!);
+      }
+    }
+  }
+  return {
+    item: {
+      kind: "signal",
+      tone: failed ? "red" : "dim",
+      label,
+      ...(meta ? { meta } : {}),
+      count: 1,
+    },
+    endIdx: j,
+  };
+}
+
+function parseTableRow(line: string): string[] | null {
+  const t = line.trim();
+  if (/^[┌├└╭╰╞╠╚][─━═┬┼┴┐┤┘╮╯]+$/.test(t)) return null;
+  if (!t.startsWith("│") || !t.endsWith("│")) return null;
+  const cells = t.slice(1, -1).split("│").map((c) => compactDisplayText(c.trim()));
+  return cells.some(Boolean) ? cells : null;
+}
+
+function classifyActionLine(trimmed: string, detail?: string): ActionItem {
+  const clean = trimmed.replace(/\s*\(ctrl\+o to expand\)\s*$/i, "").trim();
+
+  if (/^…\s+\d+\s+more actions/i.test(clean)) {
+    return {
+      kind: "rollup",
+      label: clean,
+      hasFail: /\bfailed\b/i.test(clean),
+      hiddenItems: [],
+    };
+  }
+
+  if (/^[○▸]\s+Thought\b/i.test(clean)) {
+    const glyph: "○" | "▸" = clean.startsWith("▸") ? "▸" : "○";
+    const txt = compactDisplayText(clean.replace(/^[○▸]\s+/, ""));
+    return {
+      kind: "thought",
+      glyph,
+      label: txt.length > 104 ? `${txt.slice(0, 103)}…` : txt,
+    };
+  }
+
+  const body = compactDisplayText(clean.replace(/^(?:○|●|▸|►|⚙)\s*/, "").trim());
+
+  if (/^(?:\d+\s+tool calls\s*·\s*)?Running\b/i.test(body)) {
+    return { kind: "running", label: body.length > 92 ? `${body.slice(0, 91)}…` : body };
+  }
+
+  const exitMatch = body.match(/\(exit\s+(\d+)\)\s*$/i);
+  const isWaitPending = Boolean(exitMatch && exitMatch[1] === "3" && /\bagent-tool\s+wait\b/i.test(body));
+  const detailFailed = Boolean(detail && /\b(?:failed|error|panic|denied)\b/i.test(detail) && !/\b0\s+fail(?:s|ed|ures?)?\b/i.test(detail));
+  const isFailed =
+    /\bfailed\s*$/i.test(body) ||
+    /\(\d+\s+failed\)/i.test(body) ||
+    /:\s*failed\b/i.test(body) ||
+    Boolean(exitMatch && exitMatch[1] !== "0" && !isWaitPending) ||
+    detailFailed;
+
+  if (/^(?:Edited|Wrote|Added|Deleted|Updated)\b/i.test(body)) {
+    return {
+      kind: "edit",
+      tone: isFailed ? "red" : "green",
+      op: "Edited",
+      files: [],
+      added: 0,
+      removed: 0,
+      label: body.length > 92 ? `${body.slice(0, 91)}…` : body,
+      meta: isFailed ? "failed" : "",
+      diffLines: detail ? detail.split("\n") : [],
+    };
+  }
+
+  if (/^(?:Explored|Read|Reading|Listed|Checked|Searched)\b/i.test(body) && !/\bran\b/i.test(body)) {
+    return {
+      kind: "explore",
+      tone: isFailed ? "red" : "green",
+      label: body.length > 92 ? `${body.slice(0, 91)}…` : body,
+      ...(isFailed ? { meta: "failed" } : {}),
+    };
+  }
+
+  const label = body.length > 94 ? `${body.slice(0, 93)}…` : body;
+  return {
+    kind: "cmd",
+    tone: isFailed ? "red" : "amber",
+    label,
+    ...(isFailed ? { meta: "failed" } : {}),
+    ...(detail ? { detail } : {}),
+  };
+}
+
+function isFailedItem(it: ActionItem): boolean {
+  return (
+    (it.kind === "edit" && it.tone === "red") ||
+    (it.kind === "explore" && it.tone === "red") ||
+    (it.kind === "cmd" && it.tone === "red") ||
+    (it.kind === "signal" && it.tone === "red")
+  );
+}
+
+function summarizeMiddle(items: ActionItem[]): Extract<ActionItem, { kind: "rollup" }> {
+  let reads = 0;
+  let edits = 0;
+  let cmds = 0;
+  let signals = 0;
+  let failed = 0;
+  for (const it of items) {
+    if (isFailedItem(it)) failed++;
+    if (it.kind === "edit") edits += Math.max(1, it.files.length);
+    else if (it.kind === "explore") reads++;
+    else if (it.kind === "signal") signals += it.count;
+    else cmds++;
+  }
+  const bits: string[] = [];
+  if (reads) bits.push(`${reads} read${reads === 1 ? "" : "s"}`);
+  if (edits) bits.push(`${edits} edit${edits === 1 ? "" : "s"}`);
+  if (cmds) {
+    bits.push(`${cmds} command${cmds === 1 ? "" : "s"}${failed ? `: ${failed} failed` : ""}`);
+  } else if (failed) {
+    bits.push(`${failed} failed`);
+  }
+  if (signals) bits.push(`${signals} signal${signals === 1 ? "" : "s"}`);
+  const n = items.length;
+  return {
+    kind: "rollup",
+    label: `… ${n} more action${n === 1 ? "" : "s"}${bits.length ? ` (${bits.join(", ")})` : ""} …`,
+    hasFail: failed > 0,
+    hiddenItems: items,
+  };
+}
+
+function formatEditLabel(op: EditOp, files: string[]): string {
+  const shown = files.slice(0, 3).map(baseName).join(", ");
+  const extra = files.length > 3 ? `, +${files.length - 3}` : "";
+  const verb = files.length === 1 ? op : "Edited";
+  return `${verb} ${files.length} file${files.length === 1 ? "" : "s"} (${shown}${extra})`;
+}
+
+/**
+ * Compacts a tool burst using Antigravity's exact collapsing rules:
+ * 1. Leading & trailing thoughts stay 1 dim line each.
+ * 2. Consecutive file edits merge into 1 green-dot line with expandable diffLines.
+ * 3. Consecutive fleet signals merge into 1 dim line.
+ * 4. If > 4 action rows remain (without an existing AG rollup), keep first 2 + expandable middle rollup + red failures + last 2.
+ */
+function compactBurstItems(rawItems: ActionItem[]): ActionItem[] {
+  const firstNonThought = rawItems.findIndex((x) => x.kind !== "thought");
+  if (firstNonThought === -1) return rawItems;
+
+  let lastNonThought = rawItems.length - 1;
+  while (lastNonThought >= firstNonThought && rawItems[lastNonThought]!.kind === "thought") {
+    lastNonThought--;
+  }
+
+  const leadingThoughts = rawItems.slice(0, firstNonThought);
+  const trailingThoughts = rawItems.slice(lastNonThought + 1);
+  const core: ActionItem[] = [];
+
+  for (let i = firstNonThought; i <= lastNonThought; i++) {
+    const it = rawItems[i]!;
+    const prev = core[core.length - 1];
+
+    if (it.kind === "edit" && it.files.length > 0 && prev && prev.kind === "edit" && prev.files.length > 0) {
+      const mergedFiles = [...new Set([...prev.files, ...it.files])];
+      const added = prev.added + it.added;
+      const removed = prev.removed + it.removed;
+      core[core.length - 1] = {
+        ...prev,
+        tone: prev.tone === "red" || it.tone === "red" ? "red" : "green",
+        files: mergedFiles,
+        added,
+        removed,
+        label: formatEditLabel(it.op, mergedFiles),
+        meta: added || removed ? `+${added}${removed ? ` -${removed}` : ""}` : prev.meta,
+        diffLines: [...prev.diffLines, ...it.diffLines],
+      };
+      continue;
+    }
+
+    if (it.kind === "signal" && prev && prev.kind === "signal") {
+      const count = prev.count + it.count;
+      core[core.length - 1] = {
+        kind: "signal",
+        tone: prev.tone === "red" || it.tone === "red" ? "red" : "dim",
+        label: `Fleet wakes (${count} events)`,
+        ...(prev.meta || it.meta ? { meta: it.meta ?? prev.meta } : {}),
+        count,
+      };
+      continue;
+    }
+
+    core.push(it);
+  }
+
+  const hasNativeRollup = core.some((x) => x.kind === "rollup");
+  let compacted = core;
+  if (!hasNativeRollup && core.length > 4) {
+    const head = core.slice(0, 2);
+    const mid = core.slice(2, -2);
+    const tail = core.slice(-2);
+    const midFailed = mid.filter(isFailedItem);
+    const midRest = mid.filter((x) => !isFailedItem(x));
+    compacted = [
+      ...head,
+      ...(midRest.length ? [summarizeMiddle(midRest)] : []),
+      ...midFailed,
+      ...tail,
+    ];
+  }
+
+  return [...leadingThoughts.slice(-1), ...compacted, ...trailingThoughts.slice(-1)];
+}
+
+function buildPromptBlock(promptLines: string[]): Extract<TranscriptBlock, { kind: "prompt" }> {
+  const cleanLines = promptLines.map((l) => compactDisplayText(l.trim())).filter(Boolean);
+  const fullText = cleanLines.join("\n");
+  const flatText = cleanLines.join(" ");
+  // Fold only genuinely tall briefs (>= 6 lines or > 520 chars); normal 1-4 line user replies stay open.
+  const collapsible = cleanLines.length >= 6 || flatText.length > 520;
+  const previewSrc = cleanLines.slice(0, 2).join(" ");
+  const preview = previewSrc.length > 175 ? `${previewSrc.slice(0, 174)}…` : previewSrc;
+  const extraLines = Math.max(0, cleanLines.length - 2);
+  return {
+    kind: "prompt",
+    text: fullText,
+    preview,
+    extraLines: extraLines || (collapsible ? 1 : 0),
+    collapsible,
+  };
+}
+
+function parseBulletLine(line: string, allowFilledDot: boolean): ListItem | null {
   const ord = line.match(ORDERED_BULLET);
   if (ord) {
     const spaces = ord[1]!.length;
     const depth: 0 | 1 | 2 = spaces >= 4 ? 2 : spaces >= 2 ? 1 : 0;
-    return { text: ord[2]!.trim(), depth, ordered: true };
+    return { text: compactDisplayText(ord[3]!.trim()), depth, ordered: true, marker: `${ord[2]!}.` };
   }
   const m = line.match(UNORDERED_BULLET);
   if (!m) return null;
@@ -106,590 +613,493 @@ function parseBulletLine(line: string, allowFilledDot = true): { text: string; d
   if (!allowFilledDot && (marker === "•" || marker === "●")) return null;
   const spaces = m[1]!.length;
   const depth: 0 | 1 | 2 = spaces >= 4 ? 2 : spaces >= 2 ? 1 : 0;
-  return { text: m[2]!.trim(), depth, ordered: false };
+  return { text: compactDisplayText(m[2]!.trim()), depth, ordered: false, marker: "•" };
 }
 
-function pushListItem(blocks: TranscriptBlock[], item: ListItem) {
-  const prev = blocks[blocks.length - 1];
-  if (prev && prev.kind === "list") {
-    prev.items.push(item);
-    return;
-  }
-  blocks.push({ kind: "list", items: [item] });
-}
+function parseUnified(adapter: AgentAdapterId, raw: string): ParsedTranscript {
+  const rawLines = stripAnsi(raw).split("\n");
+  const lines =
+    adapter === "opencode"
+      ? rawLines.map((l) => l.replace(/^\s*[│┃]\s?/, "").replace(/\s?[│┃]\s*$/, ""))
+      : rawLines;
 
-function pushText(blocks: TranscriptBlock[], line: string) {
-  const text = line.trim();
-  if (!text) return;
-  const prev = blocks[blocks.length - 1];
-  if (prev && prev.kind === "text") {
-    prev.text = `${prev.text} ${text}`;
-    return;
-  }
-  blocks.push({ kind: "text", text });
-}
+  const blocks: TranscriptBlock[] = [];
+  let pendingBurst: ActionItem[] = [];
+  let burstSeq = 0;
 
-function pushCode(blocks: TranscriptBlock[], line: string) {
-  const prev = blocks[blocks.length - 1];
-  if (prev && prev.kind === "code") {
-    prev.lines.push(line);
-    return;
-  }
-  blocks.push({ kind: "code", lines: [line] });
-}
+  const flushBurst = () => {
+    if (!pendingBurst.length) return;
+    blocks.push({ kind: "burst", id: `b${burstSeq++}`, items: compactBurstItems(pendingBurst) });
+    pendingBurst = [];
+  };
 
-function isContinuation(line: string): boolean {
-  return /^\s{2,}\S/.test(line);
-}
+  const pushText = (text: string, forceNew = false) => {
+    flushBurst();
+    const clean = compactDisplayText(text.trim());
+    if (!clean) return;
+    const prev = blocks[blocks.length - 1];
+    if (!forceNew && prev && prev.kind === "text") {
+      prev.text = `${prev.text} ${clean}`;
+      return;
+    }
+    blocks.push({ kind: "text", text: clean });
+  };
 
-function collectBulletItem(
-  lines: readonly string[],
-  startIdx: number,
-  initial: { text: string; depth: 0 | 1 | 2; ordered: boolean },
-  stopRe: RegExp,
-): { item: ListItem; endIdx: number } {
-  const parts = [initial.text];
-  let idx = startIdx;
-  while (idx + 1 < lines.length) {
-    const next = lines[idx + 1]!;
-    const nt = next.trim();
-    if (!nt || !isContinuation(next)) break;
-    if (stopRe.test(nt) || UNORDERED_BULLET.test(next) || ORDERED_BULLET.test(next) || NUMBERED_CODE.test(next) || PLUS_DIFF_LINE.test(next)) break;
-    parts.push(nt);
-    idx++;
-  }
-  return { item: { ...initial, text: parts.join(" ") }, endIdx: idx };
-}
+  const pushListItem = (item: ListItem) => {
+    flushBurst();
+    const prev = blocks[blocks.length - 1];
+    if (prev && prev.kind === "list") {
+      prev.items.push(item);
+      return;
+    }
+    blocks.push({ kind: "list", items: [item] });
+  };
 
-/** Codex CLI adapter: strips wrapped status/limit/model/shortcut footers and groups edits, tools, diffs, hc notes, lists, and prose. */
-export const CodexTranscriptAdapter: AgentTranscriptAdapter = {
-  id: "codex",
-  matches(app: string | null, raw: string): boolean {
-    if (app && /codex/i.test(app)) return true;
-    return /Ask Codex to do anything|← for agents · \? for shortcuts/i.test(raw);
-  },
-  parse(raw: string): ParsedTranscript {
-    const lines = stripAnsi(raw).split("\n");
-    const blocks: TranscriptBlock[] = [];
-    let liveStatus: string | null = null;
-    let skipFooterRun = false;
+  const pushTableRow = (cells: string[]) => {
+    flushBurst();
+    const prev = blocks[blocks.length - 1];
+    if (prev && prev.kind === "table") {
+      prev.rows.push(cells);
+      return;
+    }
+    blocks.push({ kind: "table", rows: [cells] });
+  };
 
-    for (let i = 0; i < lines.length; i++) {
-      const line = lines[i]!;
-      const t = line.trim();
+  const pushCode = (line: string) => {
+    flushBurst();
+    const prev = blocks[blocks.length - 1];
+    if (prev && prev.kind === "code") {
+      prev.lines.push(line);
+      return;
+    }
+    blocks.push({ kind: "code", lines: [line] });
+  };
 
-      if (!t) continue;
-      if (/^\[hc\]\s+only its screen:/i.test(t)) continue;
-      if (/^\+\s*Show details$/i.test(t) || t === "⋮") continue;
+  let liveProgress: LiveProgress | null = null;
+  let agyBgTasks = 0;
+  const queued: QueuedEntry[] = [];
+  let inFence = false;
+  let skipCodexFooter = false;
 
-      const hc = consumeHcMessage(lines, i);
-      if (hc) {
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!;
+    const t = line.trim();
+
+    if (t.startsWith("```")) {
+      inFence = !inFence;
+      continue;
+    }
+    if (inFence) {
+      pushCode(line);
+      continue;
+    }
+    if (!t) continue;
+
+    // 1. Live spinners / active status lines
+    if (adapter === "codex") {
+      const codexLive = parseCodexLive(lines, i);
+      if (codexLive) {
+        liveProgress = codexLive.live;
+        i = codexLive.endIdx;
+        skipCodexFooter = true;
+        continue;
+      }
+    }
+    if (adapter === "antigravity" || adapter === "opencode") {
+      if (adapter === "antigravity" && /^●\s*\[\d{2}:\d{2}:\d{2}\].*(?:running|timer running)$/i.test(t)) {
+        agyBgTasks++;
+        continue;
+      }
+      const braille = parseAgyOrBrailleLive(lines, i);
+      if (braille) {
+        liveProgress = braille.live;
+        i = braille.endIdx;
+        continue;
+      }
+    }
+    if (adapter === "claude-code") {
+      const claudeLive = parseClaudeLive(t);
+      if (claudeLive) {
+        liveProgress = claudeLive;
+        continue;
+      }
+      const claudeDone = t.match(/^[✻*]\s+[A-Za-z]+ed\s+for\s+([^·—]+)(?:[·—]\s*done\s+.+)?$/i);
+      if (claudeDone) {
+        pendingBurst.push({ kind: "thought", glyph: "○", label: `Worked ${claudeDone[1]!.trim()}` });
+        flushBurst();
+        continue;
+      }
+    }
+
+    // 2. Queued user message lines (`▸ "..." (alt+m to send immediately)`)
+    const agyQueued = t.match(/^▸\s+(.+?)\s*\((alt\+m|ctrl\+enter)[^)]*\)$/i);
+    if (agyQueued) {
+      queued.push({
+        source: "user",
+        text: compactDisplayText(agyQueued[1]!.replace(/^"|"$/g, "").trim()),
+        shortcut: agyQueued[2]!.toLowerCase(),
+      });
+      continue;
+    }
+
+    // 3. Universal chrome & Codex wrapped footer tail
+    if (isUniversalChrome(line, adapter)) {
+      if (adapter === "antigravity") {
+        const taskCount = t.match(/(\d+)\s+task\(s\)/i);
+        if (taskCount) agyBgTasks = Math.max(agyBgTasks, Number(taskCount[1]));
+      }
+      if (adapter === "codex" && /weekly limit|Ask Codex|for agents|GPT-/i.test(t)) {
+        skipCodexFooter = true;
+      }
+      continue;
+    }
+    if (skipCodexFooter) {
+      if (/^(?:~\/|\/home\/|\/Users\/|·\s|resets at|for shortcuts|to view|esc to interrupt)/i.test(t) || /weekly limit|\/status|for agents/i.test(t)) {
+        continue;
+      }
+      skipCodexFooter = false;
+    }
+
+    // 4. Multi-line [fleet-signal] JSON
+    const sig = parseFleetSignal(lines, i);
+    if (sig) {
+      pendingBurst.push(sig.item);
+      i = sig.endIdx;
+      continue;
+    }
+
+    // 5. <hc from="..."> inter-agent message (normal or queued)
+    const hc = consumeHcMessage(lines, i);
+    if (hc) {
+      i = hc.endIndex;
+      if (hc.isQueued) {
+        const who = [hc.message.fromId, hc.message.fromName].filter(Boolean).join(" ");
+        queued.push({
+          source: "worker",
+          text: `${who}: ${hc.message.body}`,
+          shortcut: "ctrl+enter",
+        });
+      } else {
+        flushBurst();
         blocks.push(hc.message);
-        i = hc.endIndex;
-        continue;
       }
+      continue;
+    }
 
-      const workMatch = t.match(/^[•●]\s*Working\b(.*)$/i);
-      if (workMatch) {
-        let combined = `Working${workMatch[1] ?? ""}`;
-        if (!combined.includes(")") && i + 1 < lines.length) {
-          const next = lines[i + 1]!.trim();
-          if (next && /interrupt|esc|\)/i.test(next)) {
-            combined = `${combined} ${next}`;
-            i++;
-          }
-        }
-        const cleanedStatus = combined
-          .replace(/[•·]?\s*esc to interrupt/gi, "")
-          .replace(/\(\s*\)/g, "")
-          .replace(/\(\s*/g, "· ")
-          .replace(/\s*\)/g, "")
-          .replace(/\s+/g, " ")
-          .trim();
-        liveStatus = cleanedStatus || "Working";
-        skipFooterRun = true;
-        continue;
+    // 6. Codex `• Blocked by hook` (red-dot failure item, never folded away)
+    if (/^[•●]\s+Blocked by hook\b/i.test(t)) {
+      const parts: string[] = [];
+      let j = i;
+      while (j + 1 < lines.length) {
+        const nxt = lines[j + 1]!.trim();
+        if (!nxt || /^(?:▸|•|●|›|>|❯|─)/.test(nxt)) break;
+        parts.push(nxt.replace(/^[└⎿]\s*/, ""));
+        j++;
       }
+      i = j;
+      const msg = compactDisplayText(parts.join(" ").replace(/^Blocked:\s*/i, "").trim() || "Blocked by hook");
+      pendingBurst.push({
+        kind: "cmd",
+        tone: "red",
+        label: `Blocked by hook (${msg.slice(0, 74)}${msg.length > 74 ? "…" : ""})`,
+        meta: "blocked",
+        detail: msg,
+      });
+      continue;
+    }
 
-      if (
-        /^⚠\s*weekly limit/i.test(t) ||
-        /^⚠\s*\d+\s+warning/i.test(t) ||
-        /^›\s*Ask Codex to do anything$/i.test(t) ||
-        /^←\s*for agents\b/i.test(t) ||
-        /^\?\s*for shortcuts\b/i.test(t) ||
-        /^GPT-[\w.-]+/i.test(t) ||
-        /^resets at\s+\d/i.test(t) ||
-        /^\/\s*status$/i.test(t) ||
-        /f2 to view$/i.test(t)
-      ) {
-        skipFooterRun = true;
-        continue;
-      }
+    // 7. Strictly-gated interactive approval prompt (ONLY near end of stream when genuinely waiting)
+    if (APPROVAL_PROMPT_RE.test(t) && i >= lines.length - 8) {
+      flushBurst();
+      blocks.push({ kind: "approval", prompt: compactDisplayText(t), allowKey: "y" });
+      continue;
+    }
 
-      if (skipFooterRun) {
-        if (
-          /^(?:~\/|\/home\/|·\s|resets at|for shortcuts|to view|esc to interrupt)/i.test(t) ||
-          /weekly limit|\/status|for agents/i.test(t)
-        ) {
+    // 8. Claude Unicode box table rows
+    if (adapter === "claude-code" && t.startsWith("│") && t.endsWith("│")) {
+      const row = parseTableRow(line);
+      if (row) pushTableRow(row);
+      continue;
+    }
+
+    // 9. Codex `• Edited/Added/Deleted file (+N -M)` + DiffShield
+    const codexEdit = t.match(/^[•●]\s+(Edited|Added|Deleted)\s+(.+?)\s*\(\+(\d+)\s+-(\d+)\)\s*$/);
+    if (codexEdit) {
+      const op = codexEdit[1] as EditOp;
+      const rawTarget = codexEdit[2]!.trim();
+      const added = Number(codexEdit[3]);
+      const removed = Number(codexEdit[4]);
+      const files: string[] = [];
+      const diffLines: string[] = [];
+      const isCountTarget = /^\d+\s+files?$/i.test(rawTarget);
+      if (!isCountTarget) files.push(rawTarget);
+
+      let j = i;
+      while (j + 1 < lines.length) {
+        const nxtRaw = lines[j + 1]!;
+        const nxt = nxtRaw.trim();
+        if (!nxt) { j++; continue; }
+        const subFile = nxt.match(/^└\s+(\S+)\s+\(\+\d+\s+-\d+\)/);
+        if (subFile) {
+          files.push(subFile[1]!);
+          j++;
           continue;
         }
-        skipFooterRun = false;
-      }
-
-      if (isRuleLine(line)) continue;
-
-      const promptMatch = t.match(/^›\s+(.+)$/);
-      if (promptMatch) {
-        const parts = [promptMatch[1]!.trim()];
-        while (i + 1 < lines.length && isContinuation(lines[i + 1]!)) {
-          const cont = lines[i + 1]!.trim();
-          if (!cont || /^[▸•└]|^<hc\b/i.test(cont)) break;
-          parts.push(cont);
-          i++;
+        if (NUMBERED_DIFF.test(nxtRaw) || PLUS_DIFF.test(nxtRaw) || nxt === "⋮" || /^\+\s*Show details$/i.test(nxt)) {
+          if (NUMBERED_DIFF.test(nxtRaw) || PLUS_DIFF.test(nxtRaw)) diffLines.push(nxtRaw.trimEnd());
+          j++;
+          continue;
         }
-        blocks.push({ kind: "prompt", text: parts.join(" ") });
-        continue;
+        break;
       }
+      i = j;
+      const resolvedFiles = files.length ? files : [rawTarget];
+      pendingBurst.push({
+        kind: "edit",
+        tone: "green",
+        op,
+        files: resolvedFiles,
+        added,
+        removed,
+        label: isCountTarget && files.length === 0 ? `${op} ${rawTarget}` : formatEditLabel(op, resolvedFiles),
+        meta: `+${added}${removed ? ` -${removed}` : ""}`,
+        diffLines,
+      });
+      continue;
+    }
 
-      const toolMatch = t.match(/^(?:[•●]\s*(Edited\b.*)|[▸►]\s*(.+))$/);
-      if (toolMatch) {
-        const summary = (toolMatch[1] ?? toolMatch[2] ?? "").trim();
-        const details: string[] = [];
-        while (i + 1 < lines.length) {
-          const nt = lines[i + 1]!.trim();
-          if (!nt) break;
-          if (/^└\s+(.+)$/.test(nt)) {
-            details.push(nt.replace(/^└\s+/, ""));
-            i++;
+    // 10. Claude `● Write(...)` / `Update(...)` / `Edit(...)` + DiffShield
+    const claudeEdit = t.match(/^●\s+(Write|Update|Edit)\(([^)]+)\)/);
+    if (claudeEdit) {
+      const op: EditOp = claudeEdit[1] === "Write" ? "Wrote" : "Edited";
+      const file = claudeEdit[2]!.trim();
+      let added = 0;
+      let removed = 0;
+      const diffLines: string[] = [];
+      let j = i;
+      while (j + 1 < lines.length) {
+        const nxtRaw = lines[j + 1]!;
+        const nxt = nxtRaw.trim();
+        if (!nxt) break;
+        const wroteMatch = nxt.match(/^⎿\s+(?:Wrote|Added)\s+(\d+)\s+lines?/i);
+        if (wroteMatch) {
+          added = Math.max(added, Number(wroteMatch[1]));
+          j++;
+          continue;
+        }
+        if (nxt.startsWith("⎿")) {
+          j++;
+          continue;
+        }
+        if (PLUS_DIFF.test(nxtRaw) || NUMBERED_DIFF.test(nxtRaw) || (op === "Wrote" && NUMBERED_LINE.test(nxtRaw))) {
+          if (/^\s*(?:\d+\s+)?\+/.test(nxtRaw)) added++;
+          else if (/^\s*(?:\d+\s+)?-/.test(nxtRaw)) removed++;
+          diffLines.push(nxtRaw.trimEnd());
+          j++;
+          continue;
+        }
+        break;
+      }
+      i = j;
+      pendingBurst.push({
+        kind: "edit",
+        tone: "green",
+        op,
+        files: [file],
+        added,
+        removed,
+        label: formatEditLabel(op, [file]),
+        meta: added || removed ? `+${added}${removed ? ` -${removed}` : ""}` : "",
+        diffLines,
+      });
+      continue;
+    }
+
+    // 11. User prompts (`› `, `❯ `, `> `)
+    const promptPrefix = adapter === "codex" ? /^›\s+(.+)$/ : adapter === "antigravity" ? /^>\s+(.+)$/ : /^[❯>]\s+(.+)$/;
+    const pm = t.match(promptPrefix);
+    if (pm) {
+      flushBurst();
+      const promptLines = [pm[1]!.trim()];
+      let j = i;
+      while (j + 1 < lines.length) {
+        const nxtRaw = lines[j + 1]!;
+        const nxt = nxtRaw.trim();
+        if (!nxt) {
+          const after = lines[j + 2];
+          if (after && /^\s{2,}\S/.test(after) && !/^(?:Ran |Read |Listed |●|•|○|▸|✻)/.test(after.trim())) {
+            j++;
             continue;
           }
           break;
         }
-        const detail = details.length ? details.join("\n") : undefined;
-        blocks.push({
-          kind: "tool",
-          summary,
-          ...(detail ? { detail } : {}),
-          tone: inferToolTone(detail ? `${summary} ${detail}` : summary),
-        });
-        continue;
-      }
-
-      if (isDiffLine(lines, i, line, blocks[blocks.length - 1]?.kind)) {
-        pushCode(blocks, line.trimEnd());
-        continue;
-      }
-
-      if (/^└\s+(.+)$/.test(t)) {
-        blocks.push({ kind: "tool", summary: t.replace(/^└\s+/, ""), tone: "neutral" });
-        continue;
-      }
-
-      // Codex prose bullets (`• ...`) remain prose paragraphs; `- ` / `* ` / numbered bullets render as semantic lists.
-      const bulletMatch = t.match(/^[•●]\s+(.+)$/);
-      if (bulletMatch) {
-        const parts = [bulletMatch[1]!.trim()];
-        while (i + 1 < lines.length && isContinuation(lines[i + 1]!)) {
-          const cont = lines[i + 1]!.trim();
-          if (!cont || /^[▸•└›\-*]|^<hc\b/i.test(cont) || NUMBERED_CODE.test(lines[i + 1]!)) break;
-          parts.push(cont);
-          i++;
-        }
-        blocks.push({ kind: "text", text: parts.join(" ") });
-        continue;
-      }
-
-      const listBullet = parseBulletLine(line, false);
-      if (listBullet) {
-        const { item, endIdx } = collectBulletItem(lines, i, listBullet, /^[▸•●└›]|^<hc\b/i);
-        pushListItem(blocks, item);
-        i = endIdx;
-        continue;
-      }
-
-      if (i > 0 && !lines[i - 1]!.trim()) {
-        blocks.push({ kind: "text", text: t });
-      } else {
-        pushText(blocks, t);
-      }
-    }
-
-    return { adapter: "codex", blocks, liveStatus };
-  },
-};
-
-function cleanBoxTableRow(line: string): string | null {
-  const t = line.trim();
-  if (/^[┌├└╭╰╞╠╚][─━═┬┼┴┐┤┘╮╯]+$/.test(t)) return null;
-  if (!t.startsWith("│") || !t.endsWith("│")) return null;
-  const cells = t
-    .slice(1, -1)
-    .split("│")
-    .map((c) => c.trim())
-    .filter(Boolean);
-  return cells.length ? cells.join(" · ") : null;
-}
-
-/** Claude Code adapter: strips composer rules, empty prompt, permission footer, cleans tables, hc notes, and bullet lists. */
-export const ClaudeTranscriptAdapter: AgentTranscriptAdapter = {
-  id: "claude-code",
-  matches(app: string | null, raw: string): boolean {
-    if (app && /claude/i.test(app)) return true;
-    return /bypass permissions|shift\+tab to cycle|Update available!\s*Run:\s*mise upgrade claude/i.test(raw);
-  },
-  parse(raw: string): ParsedTranscript {
-    const lines = stripAnsi(raw).split("\n");
-    const blocks: TranscriptBlock[] = [];
-    let liveStatus: string | null = null;
-    let inFence = false;
-
-    for (let i = 0; i < lines.length; i++) {
-      const line = lines[i]!;
-      const t = line.trim();
-
-      if (t.startsWith("```")) {
-        inFence = !inFence;
-        continue;
-      }
-      if (inFence) {
-        pushCode(blocks, line);
-        continue;
-      }
-      if (!t) continue;
-
-      if (
-        isRuleLine(line) ||
-        t === "❯" ||
-        t === ">" ||
-        /bypass permissions/i.test(t) ||
-        /shift\+tab to cycle/i.test(t) ||
-        /^Update available!\s*Run:/i.test(t) ||
-        /^\(esc to interrupt\)$/i.test(t) ||
-        /^\[hc\]\s+only its screen:/i.test(t)
-      ) {
-        continue;
-      }
-
-      const hc = consumeHcMessage(lines, i);
-      if (hc) {
-        blocks.push(hc.message);
-        i = hc.endIndex;
-        continue;
-      }
-
-      const statusMatch = t.match(/^[✻✽✶✳*]\s+(.+)$/);
-      if (statusMatch) {
-        const text = statusMatch[1]!.replace(/[•·]?\s*esc to interrupt/gi, "").trim();
-        const isDone = /\bdone\b|\bcooked for\b|\bbrewed for\b|\bcogitated for\b|\bchurned for\b|\bbaked for\b|\bworked for\b/i.test(text);
-        if (isDone) {
-          blocks.push({ kind: "status", text, working: false });
-        } else if (!t.startsWith("* ")) {
-          liveStatus = text;
-        }
-        if (isDone || !t.startsWith("* ")) continue;
-      }
-
-      if (/^[┌├└╭╰╞╠╚]/.test(t) && /[─━═]/.test(t)) continue;
-      if (t.startsWith("│") && t.endsWith("│")) {
-        const row = cleanBoxTableRow(line);
-        if (row) blocks.push({ kind: "text", text: row });
-        continue;
-      }
-
-      const promptMatch = t.match(/^[❯>]\s+(.+)$/);
-      if (promptMatch) {
-        const parts = [promptMatch[1]!.trim()];
-        while (i + 1 < lines.length && isContinuation(lines[i + 1]!)) {
-          const cont = lines[i + 1]!.trim();
-          if (!cont || /^[●❯✻✽│]|^<hc\b/i.test(cont)) break;
-          parts.push(cont);
-          i++;
-        }
-        blocks.push({ kind: "prompt", text: parts.join(" ") });
-        continue;
-      }
-
-      const callMatch = t.match(/^●\s+((?:Update|Bash|Read|Edit|Write|Glob|Grep|Search|Task|WebFetch|Fetch)\([^)]*\).*)$/);
-      const summaryToolMatch = /^(?:Read|Ran|Edited|Updated|Searched)\s+\d+\s+(?:file|command|shell|match)/i.test(t);
-      if (callMatch || summaryToolMatch) {
-        const summary = (callMatch ? callMatch[1]! : t).trim();
-        const details: string[] = [];
-        while (i + 1 < lines.length) {
-          const nt = lines[i + 1]!.trim();
-          if (nt.startsWith("⎿")) {
-            details.push(nt.replace(/^⎿\s*/, "").trim());
-            i++;
-            continue;
-          }
+        if (/^(?:●|•|○|▸|✻|❯|>|›|─|Ran \d|Read \d|Listed \d)/.test(nxt) || /^<hc(?:\s+from=|>)/i.test(nxt)) break;
+        if (/^\s{2,}\S/.test(nxtRaw)) {
+          promptLines.push(nxt);
+          j++;
+        } else {
           break;
         }
-        const detail = details.length ? details.join("\n") : undefined;
-        blocks.push({
-          kind: "tool",
-          summary,
-          ...(detail ? { detail } : {}),
-          tone: inferToolTone(detail ? `${summary} ${detail}` : summary),
+      }
+      i = j;
+      blocks.push(buildPromptBlock(promptLines));
+      continue;
+    }
+
+    // 12. Tool calls, thoughts, action rollups, and indented `⎿` / `└` sublines
+    const isAction =
+      /^[▸►⚙]\s+\S/.test(t) ||
+      /^○\s+Thought\b/i.test(t) ||
+      /^○\s+(?:Ran|Running|Explored|Edited|Read|Checked)\b/i.test(t) ||
+      /^●\s+(?:Ran|Running|Explored|Edited|Editing|Read|Reading|Updated|Wrote|Writing|Searched|Searching|Checked|Checking|Bash|Glob|Grep|Task|WebFetch|Fetch)\b/i.test(t) ||
+      /^…\s+\d+\s+more actions/i.test(t) ||
+      /^(?:Read|Ran|Listed|Edited|Updated|Searched)\s+\d+\s+(?:file|command|shell|director|match)/i.test(t) ||
+      /^(?:Reading|Checking)\s+\S/.test(t) ||
+      /^[⎿└]\s+/.test(t);
+    if (isAction) {
+      const subDetails: string[] = [];
+      while (i + 1 < lines.length) {
+        const nt = lines[i + 1]!.trim();
+        if (/^[⎿└]\s+/.test(nt)) {
+          subDetails.push(compactDisplayText(nt.replace(/^[⎿└]\s+/, "")));
+          i++;
+          continue;
+        }
+        break;
+      }
+      if (!/^[⎿└]\s+/.test(t)) {
+        pendingBurst.push(classifyActionLine(t, subDetails.length ? subDetails.join("\n") : undefined));
+      }
+      continue;
+    }
+
+    // 13. Loose diff lines in OpenCode -> shield into expandable green edit item
+    if (adapter === "opencode" && (PLUS_DIFF.test(line) || /^\s*-\s+\S/.test(line))) {
+      const isAdd = PLUS_DIFF.test(line);
+      const lastAct = pendingBurst[pendingBurst.length - 1];
+      if (lastAct && lastAct.kind === "edit") {
+        lastAct.added += isAdd ? 1 : 0;
+        lastAct.removed += isAdd ? 0 : 1;
+        lastAct.meta = `+${lastAct.added}${lastAct.removed ? ` -${lastAct.removed}` : ""}`;
+        lastAct.diffLines.push(line.trimEnd());
+      } else {
+        pendingBurst.push({
+          kind: "edit",
+          tone: "green",
+          op: "Edited",
+          files: ["changes"],
+          added: isAdd ? 1 : 0,
+          removed: isAdd ? 0 : 1,
+          label: "Edited 1 file (changes)",
+          meta: isAdd ? "+1" : "+0 -1",
+          diffLines: [line.trimEnd()],
         });
-        continue;
       }
-
-      if (isDiffLine(lines, i, line, blocks[blocks.length - 1]?.kind)) {
-        pushCode(blocks, line.trimEnd());
-        continue;
-      }
-
-      const bulletMatch = t.match(/^●\s+(.+)$/);
-      if (bulletMatch) {
-        const parts = [bulletMatch[1]!.trim()];
-        while (i + 1 < lines.length && isContinuation(lines[i + 1]!)) {
-          const next = lines[i + 1]!;
-          const nt = next.trim();
-          if (!nt || /^[●❯✻✽│\-\d+\.]|^<hc\b/i.test(nt) || PLUS_DIFF_LINE.test(next)) break;
-          parts.push(nt);
-          i++;
-        }
-        blocks.push({ kind: "text", text: parts.join(" ") });
-        continue;
-      }
-
-      const listBullet = parseBulletLine(line, true);
-      if (listBullet) {
-        const { item, endIdx } = collectBulletItem(lines, i, listBullet, /^[●❯✻✽│]|^<hc\b/i);
-        pushListItem(blocks, item);
-        i = endIdx;
-        continue;
-      }
-
-      if (i > 0 && !lines[i - 1]!.trim()) {
-        blocks.push({ kind: "text", text: t });
-      } else {
-        pushText(blocks, t);
-      }
+      continue;
     }
 
-    return { adapter: "claude-code", blocks, liveStatus };
-  },
-};
-
-/** Antigravity (AGY) CLI adapter: strips rules, shortcut/model footers, banner art, and groups thoughts, tools, hc notes, and lists. */
-export const AgyTranscriptAdapter: AgentTranscriptAdapter = {
-  id: "antigravity",
-  matches(app: string | null, raw: string): boolean {
-    if (app && /^(?:antigravity|agy)$/i.test(app.trim())) return true;
-    if (app && /antigravity|agy/i.test(app)) return true;
-    return /accept-edits\s*·\s*Gemini|Press up to edit queued messages/i.test(raw);
-  },
-  parse(raw: string): ParsedTranscript {
-    const lines = stripAnsi(raw).split("\n");
-    const blocks: TranscriptBlock[] = [];
-    let liveStatus: string | null = null;
-    let inFence = false;
-
-    for (let i = 0; i < lines.length; i++) {
-      const line = lines[i]!;
-      const t = line.trim();
-
-      if (t.startsWith("```")) {
-        inFence = !inFence;
-        continue;
-      }
-      if (inFence) {
-        pushCode(blocks, line);
-        continue;
-      }
-      if (!t) continue;
-
-      if (
-        isRuleLine(line) ||
-        t === ">" ||
-        /^\?\s*for shortcuts/i.test(t) ||
-        /accept-edits\s*·\s*Gemini/i.test(t) ||
-        /Press up to edit queued messages/i.test(t) ||
-        /^└\s*Tip:\s*/i.test(t) ||
-        /^●\s*\[\d{2}:\d{2}:\d{2}\].*timer running/i.test(t) ||
-        /^\[hc\]\s+only its screen:/i.test(t) ||
-        /^[└├]\s*[✓○●]/.test(t) ||
-        /^✓\s+\S/.test(t) ||
-        /^○\s+(?!Thought\b)\S/.test(t)
-      ) {
-        continue;
-      }
-
-      const hc = consumeHcMessage(lines, i);
-      if (hc) {
-        blocks.push(hc.message);
-        i = hc.endIndex;
-        continue;
-      }
-
-      const spinMatch = t.match(BRAILLE_SPINNER);
-      if (spinMatch) {
-        liveStatus = spinMatch[1]!.trim();
-        continue;
-      }
-
-      const promptMatch = t.match(/^>\s+(.+)$/);
-      if (promptMatch) {
-        const parts = [promptMatch[1]!.trim()];
-        while (i + 1 < lines.length && isContinuation(lines[i + 1]!)) {
-          const cont = lines[i + 1]!.trim();
-          if (!cont || /^[○●▸>]|^<hc\b/i.test(cont)) break;
-          parts.push(cont);
-          i++;
-        }
-        blocks.push({ kind: "prompt", text: parts.join(" ") });
-        continue;
-      }
-
-      const agyToolMatch = t.match(/^(?:[▸○]\s*(Thought for\b.*)|●\s*((?:Explored|Ran|Running|Edited|Editing|Read|Reading|Updated|Wrote|Writing|Searched|Searching|Checked|Checking)\b.*)|▸\s*(.+))$/);
-      if (agyToolMatch) {
-        const summary = (agyToolMatch[1] ?? agyToolMatch[2] ?? agyToolMatch[3] ?? "")
-          .replace(/\s*\(ctrl\+o to expand\)\s*$/i, "")
-          .replace(/\s*\(alt\+m to send immediately\)\s*$/i, "")
-          .trim();
-        blocks.push({ kind: "tool", summary, tone: inferToolTone(summary) });
-        continue;
-      }
-
-      if (isDiffLine(lines, i, line, blocks[blocks.length - 1]?.kind)) {
-        pushCode(blocks, line.trimEnd());
-        continue;
-      }
-
-      const listBullet = parseBulletLine(line, true);
-      if (listBullet) {
-        const { item, endIdx } = collectBulletItem(lines, i, listBullet, /^[○●▸>]|^<hc\b/i);
-        pushListItem(blocks, item);
-        i = endIdx;
-        continue;
-      }
-
-      if (i > 0 && !lines[i - 1]!.trim()) {
-        blocks.push({ kind: "text", text: t });
-      } else {
-        pushText(blocks, t);
-      }
+    // 14. Antigravity stray checklist lines outside active live block
+    if (adapter === "antigravity" && (/^[└├]\s*[✓○●]/.test(t) || /^[✓✔]\s+\S/.test(t) || /^○\s+(?!Thought\b)\S/.test(t))) {
+      continue;
     }
 
-    return { adapter: "antigravity", blocks, liveStatus };
-  },
-};
-
-/** OpenCode CLI adapter: strips box-drawing borders and status footer chrome into clean blocks, hc notes, and lists. */
-export const OpenCodeTranscriptAdapter: AgentTranscriptAdapter = {
-  id: "opencode",
-  matches(app: string | null, raw: string): boolean {
-    if (app && /opencode/i.test(app)) return true;
-    return /opencode\s+v?\d|ctrl\+p\s+commands|tab\s+switch agent/i.test(raw);
-  },
-  parse(raw: string): ParsedTranscript {
-    const rawLines = stripAnsi(raw).split("\n");
-    const unwrappedLines = rawLines.map((l) => l.replace(/^\s*[│┃]\s?/, "").replace(/\s?[│┃]\s*$/, ""));
-    const blocks: TranscriptBlock[] = [];
-    let liveStatus: string | null = null;
-    let inFence = false;
-
-    for (let i = 0; i < unwrappedLines.length; i++) {
-      const unwrapped = unwrappedLines[i]!;
-      const t = unwrapped.trim();
-
-      if (t.startsWith("```")) {
-        inFence = !inFence;
-        continue;
+    // 15. Open prose paragraphs & nested semantic bullet lists (NEVER FOLDED)
+    const isAgentPara = (adapter === "codex" && /^•\s+/.test(line)) || (adapter === "claude-code" && /^●\s+/.test(t));
+    const listBullet = !isAgentPara ? parseBulletLine(line, adapter !== "codex") : null;
+    if (listBullet) {
+      const parts = [listBullet.text];
+      let j = i;
+      while (j + 1 < lines.length) {
+        const nxt = lines[j + 1]!;
+        const nt = nxt.trim();
+        if (!nt || !/^\s{2,}\S/.test(nxt)) break;
+        if (/^[●•○▸►✻✽│❯>›]|^<hc\b/i.test(nt) || UNORDERED_BULLET.test(nxt) || ORDERED_BULLET.test(nxt)) break;
+        parts.push(compactDisplayText(nt));
+        j++;
       }
-      if (inFence) {
-        pushCode(blocks, unwrapped);
-        continue;
-      }
-      if (!t) continue;
-
-      if (
-        isRuleLine(unwrapped) ||
-        t === ">" ||
-        t === "❯" ||
-        /ctrl\+p\s+commands/i.test(t) ||
-        /tab\s+switch agent/i.test(t) ||
-        /esc\s+(?:to\s+)?interrupt/i.test(t) ||
-        /^opencode\s+v?\d/i.test(t) ||
-        /^\[hc\]\s+only its screen:/i.test(t)
-      ) {
-        continue;
-      }
-
-      const hc = consumeHcMessage(unwrappedLines, i);
-      if (hc) {
-        blocks.push(hc.message);
-        i = hc.endIndex;
-        continue;
-      }
-
-      const spinMatch = t.match(BRAILLE_SPINNER);
-      if (spinMatch) {
-        liveStatus = spinMatch[1]!.trim();
-        continue;
-      }
-
-      const promptMatch = t.match(/^[>❯]\s+(.+)$/);
-      if (promptMatch) {
-        blocks.push({ kind: "prompt", text: promptMatch[1]!.trim() });
-        continue;
-      }
-
-      const toolMatch = t.match(/^(?:[▸►⚙]\s*(.+)|((?:Tool|Bash|Read|Edit|Write|Glob|Grep)\b[:(].*))$/);
-      if (toolMatch) {
-        const summary = (toolMatch[1] ?? toolMatch[2] ?? "").trim();
-        blocks.push({ kind: "tool", summary, tone: inferToolTone(summary) });
-        continue;
-      }
-
-      if (isDiffLine(unwrappedLines, i, unwrapped, blocks[blocks.length - 1]?.kind)) {
-        pushCode(blocks, unwrapped.trimEnd());
-        continue;
-      }
-
-      const listBullet = parseBulletLine(unwrapped, true);
-      if (listBullet) {
-        const { item, endIdx } = collectBulletItem(unwrappedLines, i, listBullet, /^[▸►⚙>❯]|^<hc\b/i);
-        pushListItem(blocks, item);
-        i = endIdx;
-        continue;
-      }
-
-      if (i > 0 && !unwrappedLines[i - 1]!.trim()) {
-        blocks.push({ kind: "text", text: t });
-      } else {
-        pushText(blocks, t);
-      }
+      i = j;
+      pushListItem({ ...listBullet, text: parts.join(" ") });
+      continue;
     }
 
-    return { adapter: "opencode", blocks, liveStatus };
-  },
-};
+    const cleanProse = t.replace(/^[●•]\s+/, "");
+    const prevBlock = blocks[blocks.length - 1];
+    const hasBlankBefore = i > 0 && !lines[i - 1]!.trim();
+    if (!hasBlankBefore && prevBlock && prevBlock.kind === "list" && /^\s{2,}\S/.test(line) && !/^[●•]/.test(t)) {
+      prevBlock.items[prevBlock.items.length - 1]!.text += ` ${compactDisplayText(cleanProse)}`;
+      continue;
+    }
+    const forceNewPara = isAgentPara || hasBlankBefore;
+    pushText(cleanProse, forceNewPara);
+  }
 
-export const TRANSCRIPT_ADAPTERS: readonly AgentTranscriptAdapter[] = [
-  CodexTranscriptAdapter,
-  ClaudeTranscriptAdapter,
-  AgyTranscriptAdapter,
-  OpenCodeTranscriptAdapter,
-];
+  flushBurst();
 
-export function getTranscriptAdapter(id: AgentAdapterId): AgentTranscriptAdapter {
-  switch (id) {
-    case "codex":
-      return CodexTranscriptAdapter;
-    case "claude-code":
-      return ClaudeTranscriptAdapter;
-    case "antigravity":
-      return AgyTranscriptAdapter;
-    case "opencode":
-      return OpenCodeTranscriptAdapter;
-    default: {
-      const _exhaustive: never = id;
-      return _exhaustive;
+  if (agyBgTasks > 0) {
+    if (liveProgress) {
+      liveProgress = { ...liveProgress, bgCount: Math.max(liveProgress.bgCount, agyBgTasks) };
+    } else {
+      liveProgress = {
+        phase: "working",
+        label: "Running",
+        elapsed: null,
+        bgCount: agyBgTasks,
+        tokens: null,
+        steps: [],
+      };
     }
   }
+
+  let needsAttention: string | null = null;
+  for (let idx = blocks.length - 1; idx >= 0; idx--) {
+    const b = blocks[idx]!;
+    if (b.kind === "approval") {
+      needsAttention = `Approval needed: ${b.prompt}`;
+      break;
+    }
+    if (b.kind === "burst") {
+      const hook = b.items.find((it) => it.kind === "cmd" && it.meta === "blocked");
+      if (hook && hook.kind === "cmd") {
+        needsAttention = hook.label;
+        break;
+      }
+    }
+    if (b.kind === "hc" && (b.badge === "REJECT" || b.badge === "blocked")) {
+      needsAttention = `${b.badge} · ${b.fromName}`;
+      break;
+    }
+  }
+
+  return {
+    adapter,
+    blocks,
+    liveProgress,
+    liveStatus: formatLiveStatus(liveProgress),
+    queued,
+    needsAttention,
+  };
 }
 
+function makeAdapter(id: AgentAdapterId): AgentTranscriptAdapter {
+  return {
+    id,
+    matches: (app) => detectAgentAdapter(app) === id,
+    parse: (raw) => parseUnified(id, raw),
+  };
+}
+
+export const CodexTranscriptAdapter: AgentTranscriptAdapter = makeAdapter("codex");
+export const ClaudeTranscriptAdapter: AgentTranscriptAdapter = makeAdapter("claude-code");
+export const AgyTranscriptAdapter: AgentTranscriptAdapter = makeAdapter("antigravity");
+export const OpenCodeTranscriptAdapter: AgentTranscriptAdapter = makeAdapter("opencode");
+
+const ADAPTERS: Record<AgentAdapterId, AgentTranscriptAdapter> = {
+  codex: CodexTranscriptAdapter,
+  "claude-code": ClaudeTranscriptAdapter,
+  antigravity: AgyTranscriptAdapter,
+  opencode: OpenCodeTranscriptAdapter,
+};
+
 export function parseTranscript(adapterId: AgentAdapterId, raw: string): ParsedTranscript {
-  return getTranscriptAdapter(adapterId).parse(raw);
+  return ADAPTERS[adapterId].parse(raw);
 }

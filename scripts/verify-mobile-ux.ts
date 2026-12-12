@@ -246,6 +246,44 @@ async function run() {
     });
     assert(readerAfter.hasEarlierText && readerAfter.listItems > readerBefore.listItemCount, `Load earlier fetches deeper scrollback (${readerBefore.listItemCount} -> ${readerAfter.listItems} list items)`);
 
+    // 3b. Codex AG-style Clean Reader (/t/t2): hidden diffs expandable on tap, colored [2] bg pill on 1-line live bar, zero raw fleet-signal!
+    await page.goto(`${BASE}/t/t2`);
+    await page.waitForSelector(".rd-burst", { timeout: 8000 } as any);
+    await injectIosSafeArea(page);
+    if (screenshotDir) await page.screenshot({ path: join(screenshotDir, "verify-reader-codex.png") });
+
+    const codexBefore = await page.evaluate(() => {
+      const body = document.querySelector("#rd-body") as HTMLElement;
+      const liveHead = document.querySelector(".rd-live-head") as HTMLElement | null;
+      const bgPill = document.querySelector(".rd-bg-pill") as HTMLElement | null;
+      return {
+        hasGreenDot: Boolean(body.querySelector(".rd-adot.green")),
+        hasAmberDot: Boolean(body.querySelector(".rd-adot.amber")),
+        hasEntity: body.querySelectorAll(".rd-ent").length > 0,
+        diffHiddenInitially: !body.querySelector(".rd-diff-box"),
+        hasRawSignal: (body.textContent ?? "").includes("[fleet-signal]"),
+        hasProse: (body.textContent ?? "").includes("Totals now include per-line tax"),
+        liveHeadH: liveHead ? Math.round(liveHead.getBoundingClientRect().height) : 999,
+        bgPillText: bgPill?.textContent?.trim() ?? "",
+        overflowX: document.documentElement.scrollWidth > document.documentElement.clientWidth,
+      };
+    });
+    assert(codexBefore.hasGreenDot && codexBefore.hasAmberDot, "Codex AG-style Clean Reader renders green edit + amber cmd semantic dots");
+    assert(codexBefore.diffHiddenInitially && codexBefore.hasProse && !codexBefore.hasRawSignal, "Codex diffs hidden by default, prose open, and [fleet-signal] JSON parsed");
+    assert(codexBefore.hasEntity, "Clean Reader highlights inline technical entities (.rd-ent)");
+    assert(codexBefore.bgPillText === "2" && codexBefore.liveHeadH <= 32, `Live status stays 1 line with [2] badge (bg=${codexBefore.bgPillText}, h=${codexBefore.liveHeadH}px)`);
+    assert(!codexBefore.overflowX, "Codex Clean Reader has zero horizontal overflow at 390px");
+
+    await clickSelector(page, ".rd-act.edit.rd-toggle");
+    await Bun.sleep(80);
+    const diffExpanded = await page.evaluate(() => Boolean(document.querySelector(".rd-diff-box")));
+    assert(diffExpanded, "Tapping green Edited row expands hidden diff lines on demand");
+
+    // Return to /t/t1 for footer & sheet checks
+    await page.goto(`${BASE}/t/t1`);
+    await page.waitForSelector(".rd-hc", { timeout: 8000 } as any);
+    await injectIosSafeArea(page);
+
     // 4. Clean Reader footer sizing + Terminal menu sheet cleanup + Compose unified toolbar (no Repaste / no Cancel / photo input)
     const footerMetrics = await page.evaluate(() => {
       const inp = document.querySelector("#rd-in") as HTMLElement;

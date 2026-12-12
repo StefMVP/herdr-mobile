@@ -9,6 +9,7 @@ export type HcMessage = {
   readonly body: string;
   readonly paths: string[];
   readonly tone: HcMessageTone;
+  readonly badge: "REJECT" | "blocked" | "done" | "question" | "";
 };
 
 export interface HcMessageParserPort {
@@ -18,13 +19,26 @@ export interface HcMessageParserPort {
 
 const HC_OPEN_RE = /^(?:[❯>›]\s*)?<hc(?:\s+from=(?:"([^"]*)"|'([^']*)'|([^\s>]+)))?\s*>(.*)$/i;
 const HC_CLOSE_RE = /<\/hc>/i;
-const REPORT_PATH_RE = /(?:~|\/home\/[^\s"'<>|]+|\/[^\s"'<>|]+\/reports)\/[^\s"'<>|]+\.(?:md|html|htm|png|pdf)\b/gi;
+const REPORT_PATH_RE = /(?:~|\/(?:home|Users)\/[^\s"'<>|]+|\/[^\s"'<>|]+\/reports)\/[^\s"'<>|]+\.(?:md|html|htm|png|pdf|csv)\b/gi;
+const LONG_HASH_RE = /\b([0-9a-f]{8})[0-9a-f]{32,56}\b/g;
+const HOME_PREFIX_RE = /\/(?:home|Users)\/[a-zA-Z0-9._-]+\//g;
 
-function inferHcTone(text: string): HcMessageTone {
+/** Shortens bare 40–64 char Git/SHA-256 hashes and home-dir prefixes for clean single-column reading. */
+export function compactDisplayText(text: string): string {
+  return text.replace(LONG_HASH_RE, "$1…").replace(HOME_PREFIX_RE, "~/");
+}
+
+function inferHcToneAndBadge(text: string): { tone: HcMessageTone; badge: HcMessage["badge"] } {
   const s = text.toLowerCase();
-  if (/\b(?:blocked|failed|failure|error|rejected|crashed|panic|timed?\s*out)\b/.test(s)) return "bad";
-  if (/\b(?:done|landed|completed|passed|pass\b|deployed|green|merged|verified|ready)\b/.test(s)) return "good";
-  return "neutral";
+  if (/\breject(?:ed)?\b/.test(s)) return { tone: "bad", badge: "REJECT" };
+  if (/\b(?:blocked|failed|failure|error|crashed|panic|timed?\s*out)\b/.test(s)) {
+    return { tone: "bad", badge: "blocked" };
+  }
+  if (/\b(?:accept(?:ed)?|cleared|done|landed|completed|passed|pass\b|deployed|green|merged|verified|ready)\b/.test(s)) {
+    return { tone: "good", badge: "done" };
+  }
+  if (/\?\s*$/.test(text.trim())) return { tone: "neutral", badge: "question" };
+  return { tone: "neutral", badge: "" };
 }
 
 function splitSender(rawFrom: string | undefined): { fromId: string | null; fromName: string } {
@@ -54,7 +68,13 @@ function extractPathsAndBody(rawBody: string): { body: string; paths: string[] }
     .replace(/\s*\|\s*$/g, "")
     .replace(/\s+/g, " ")
     .trim();
-  return { body: cleaned || rawBody.trim(), paths };
+  return { body: compactDisplayText(cleaned || rawBody.trim()), paths };
+}
+
+export function isLikelyHcOpeningLine(line: string): boolean {
+  const trimmed = line.trim();
+  if (!HC_OPEN_RE.test(trimmed)) return false;
+  return /\bfrom=/i.test(trimmed) || HC_CLOSE_RE.test(trimmed) || /^(?:[❯>›]\s*)?<hc>\s*(?:t[a-z0-9]+\b|\S+\s+is\s+blocked)/i.test(trimmed);
 }
 
 export function parseHcTag(raw: string): HcMessage | null {
@@ -68,13 +88,15 @@ export function parseHcTag(raw: string): HcMessage | null {
   const { fromId, fromName } = splitSender(fromAttr);
   const { body, paths } = extractPathsAndBody(inner);
   if (!body && !paths.length) return null;
+  const { tone, badge } = inferHcToneAndBadge(`${fromName} ${body}`);
   return {
     kind: "hc",
     fromId,
     fromName,
     body,
     paths,
-    tone: inferHcTone(`${fromName} ${body}`),
+    tone,
+    badge,
   };
 }
 
@@ -86,9 +108,9 @@ export function consumeHcMessage(
   lines: readonly string[],
   startIndex: number,
   maxSpan = 20,
-): { message: HcMessage; endIndex: number } | null {
+): { message: HcMessage; endIndex: number; isQueued: boolean } | null {
   const first = (lines[startIndex] ?? "").trim();
-  if (!HC_OPEN_RE.test(first)) return null;
+  if (!isLikelyHcOpeningLine(first)) return null;
 
   let combined = first;
   let endIndex = startIndex;
@@ -97,26 +119,32 @@ export function consumeHcMessage(
     for (let i = startIndex + 1; i <= limit; i++) {
       const next = (lines[i] ?? "").trim();
       if (!next) continue;
-      // Stop if another tag or prompt starts before closing tag was seen.
-      if (HC_OPEN_RE.test(next)) break;
+      if (isLikelyHcOpeningLine(next)) break;
       combined = `${combined} ${next}`;
       endIndex = i;
       if (HC_CLOSE_RE.test(next)) break;
     }
   }
 
+  let isQueued = false;
+  if (endIndex + 1 < lines.length && /\bctrl\+enter\s+to\s+send\s+now\b/i.test(lines[endIndex + 1] ?? "")) {
+    isQueued = true;
+    endIndex += 1;
+  }
+
   const message = parseHcTag(combined);
   if (!message) return null;
-  return { message, endIndex };
+  return { message, endIndex, isQueued };
 }
 
 /** Formats an `<hc ...>` line cleanly for single-line previews (e.g. Inbox peek). */
 export function cleanHcSnippet(text: string): string {
   const parsed = parseHcTag(text);
   if (parsed) {
-    return `${parsed.fromName}: ${parsed.body}`.trim();
+    const tag = parsed.badge === "REJECT" || parsed.badge === "blocked" ? `${parsed.badge} · ` : "";
+    return `${tag}${parsed.fromName}: ${parsed.body}`.trim();
   }
-  return text.replace(/<\/?hc(?:\s+[^>]*)?>/gi, "").replace(/\s+/g, " ").trim();
+  return compactDisplayText(text.replace(/<\/?hc(?:\s+[^>]*)?>/gi, "").replace(/\s+/g, " ").trim());
 }
 
 export const DefaultHcMessageAdapter: HcMessageParserPort = {

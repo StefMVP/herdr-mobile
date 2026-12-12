@@ -28,6 +28,7 @@ describe("HcMessagePort", () => {
       body: "BLOCKED on collector drift during land submit.",
       paths: ["/home/example/.local/share/herdr-lead/herdr/reports/herdr-mods-unify.md"],
       tone: "bad",
+      badge: "blocked",
     });
 
     const lines = [

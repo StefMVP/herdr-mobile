@@ -1284,7 +1284,7 @@ function viewTerm(r: Route) {
   const onVis = () => { header(); term?.focusStream(document.visibilityState === "visible"); };
   document.addEventListener("visibilitychange", onVis);
 
-  // swipe the header for the next pane in this tab
+  // swipe the header for the next pane in this tab, or sibling tab in this space when 1 pane
   let hx = 0;
   const th = $("#th")!;
   th.addEventListener("touchstart", (e) => { hx = e.touches[0].clientX; }, { passive: true });
@@ -1292,8 +1292,11 @@ function viewTerm(r: Route) {
     const dx = e.changedTouches[0].clientX - hx;
     const t = findTerm(key);
     if (!t || Math.abs(dx) < 60) return;
-    const panes = panesOf(t), i = panes.indexOf(t.a);
-    const next = panes[(i + (dx < 0 ? 1 : -1) + panes.length) % panes.length];
+    const panes = panesOf(t);
+    const sp = panes.length > 1 ? null : placeOf(S, t).space;
+    const ring = panes.length > 1 ? panes : (sp ? sp.tabs.flatMap((tab) => terminalsIn(tab.root)) : [t.a]);
+    const i = ring.indexOf(t.a);
+    const next = i >= 0 ? ring[(i + (dx < 0 ? 1 : -1) + ring.length) % ring.length] : null;
     if (next && next !== t.a) go(`/t/${next}`, true);
   });
   $("#tm")!.onclick = () => {

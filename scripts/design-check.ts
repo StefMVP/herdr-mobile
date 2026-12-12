@@ -28,7 +28,7 @@ async function waitReady(url: string, timeoutMs = 8000) {
   throw new Error(`demo server did not become ready at ${url}`);
 }
 
-const routes = ["/inbox", "/settings", "/reports", "/t/t1"];
+const routes = ["/inbox", "/settings", "/reports", "/t/t1", "/t/t2"];
 let failed = false;
 
 try {

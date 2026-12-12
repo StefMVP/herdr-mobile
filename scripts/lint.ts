@@ -229,10 +229,20 @@ if (/^Environment=PATH=/m.test(read("scripts/herdr-mobile.service"))) {
       fail("web/src/styles.css", `${sel} must use font-size >= 16px to prevent iOS Safari zoom-on-focus`);
     }
   }
+  // 15. Clean Reader AG-style invariants: strict 1-line live bar (.rd-live-head nowrap + .rd-bg-pill) and zero Turn-N prose folding.
+  const liveHeadIdx = css.indexOf(".rd-live-head {");
+  const liveHeadBody = liveHeadIdx >= 0 ? extractBlock(css, liveHeadIdx) : "";
+  if (!liveHeadBody.includes("white-space: nowrap") || !css.includes(".rd-bg-pill")) {
+    fail("web/src/styles.css", "Clean Reader live status bar must stay strictly 1-line (.rd-live-head nowrap + .rd-bg-pill)");
+  }
+  const readerSrc = read("web/src/reader.ts");
+  if (/▸\s*Turn\s+/i.test(readerSrc)) {
+    fail("web/src/reader.ts", "Clean Reader must never fold assistant prose replies behind Turn N headers");
+  }
 }
 
 if (errors.length) {
   console.error("Structural lint failed:\n" + errors.map((e) => `  - ${e}`).join("\n"));
   process.exit(1);
 }
-console.log("lint ok (14 structural checks passed)");
+console.log("lint ok (15 structural checks passed)");
