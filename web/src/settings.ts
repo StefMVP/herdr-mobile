@@ -2,14 +2,9 @@
 import { openDiagSheet } from "./diag.ts";
 import { muxStats, type MeInfo } from "./mux.ts";
 import type { State } from "./model.ts";
+import type { SettingsState } from "../../shared/notifications.ts";
 
-export type SettingsState = {
-  theme: "dark" | "light" | "system";
-  font: number;
-  wide: boolean;
-  banners: boolean;
-  inbox: "leads" | "all";
-};
+export type { SettingsState };
 
 export type SettingsDeps = {
   main: HTMLElement;
@@ -51,7 +46,7 @@ export function mountSettingsView(deps: SettingsDeps): () => void {
         <div class="set"><span class="grow">Text size</span><div class="step"><button data-font="-1">−</button><span class="val" style="width:34px;text-align:center">${s.font}</span><button data-font="1">+</button></div></div>
         <div class="set"><span class="grow">Width<small>Fit sets the terminal to the phone width. Desktop keeps the desktop size and scrolls sideways.</small></span>${seg("wide", [["0", "Fit"], ["1", "Desktop"]], s.wide ? "1" : "0")}</div></div>
       <div class="label">Alerts</div><div class="group">
-        <div class="set"><span class="grow">Banner when an agent needs you or is done</span><button class="toggle ${s.banners ? "on" : ""}" data-toggle="banners" aria-label="Banners"></button></div></div>
+        <div class="set"><span class="grow">Notifications<small>Off disables banners and the home-screen badge.</small></span>${seg("notifications", [["off", "Off"], ["badge", "Badge"], ["all", "All"]], s.notifications)}</div></div>
       <div class="label">Inbox</div><div class="group">
         <div class="set"><span class="grow">Show<small>Leads shows one row for each space. All shows every agent.</small></span>${seg("inbox", [["leads", "Leads"], ["all", "All"]], s.inbox)}</div></div>
       <div class="label">Reports</div><div class="group">
@@ -83,7 +78,6 @@ export function mountSettingsView(deps: SettingsDeps): () => void {
     }
     const f = t.closest("[data-font]") as HTMLElement | null;
     if (f) { deps.save({ font: Math.max(10, Math.min(18, deps.settings().font + Number(f.dataset.font))) }); return draw(); }
-    if (t.closest("[data-toggle]")) { deps.save({ banners: !deps.settings().banners }); return draw(); }
     if (t.closest("#rescan")) {
       toast("Scanning…");
       reportsCount = await deps.loadReportsCount(true);

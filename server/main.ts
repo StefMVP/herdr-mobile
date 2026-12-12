@@ -7,6 +7,7 @@ import { slimState } from "./state.ts";
 import { activityScreens, screenTarget } from "./activity.ts";
 import { SCREEN_INTERVAL } from "../shared/activity.js";
 import { encodeMuxFrame, decodeMuxFrame } from "../shared/mux.ts";
+import { parseDefaultNotifications } from "../shared/notifications.ts";
 import { BgStreamBuffer } from "./bg-buffer.ts";
 import { createBotProvider } from "./bots.ts";
 import { createAgentCatalogProvider } from "./agent-catalog.ts";
@@ -26,6 +27,10 @@ const HOME_FILES = process.env.HM_HOME_FILES === "1";
 const LINK_PREFIXES = (process.env.HM_LINK_PREFIXES ?? "").split(",").map((s) => s.trim()).filter(Boolean);
 // Optional tools: the Herdr app (new and close space) and Hex with ffmpeg (dictation).
 const HERDR_BOT = process.env.HM_HERDR_BOT ?? "herdr-bot";
+const { mode: DEFAULT_NOTIFICATIONS, warning: defaultNotificationsWarning } = parseDefaultNotifications(process.env);
+if (defaultNotificationsWarning) {
+  console.warn(JSON.stringify({ event: "config.default_notifications_invalid", reason: defaultNotificationsWarning }));
+}
 const FEATURES = {
   app: !!Bun.which(process.env.HM_APP ?? "herdr-app"),
   dictate: !!Bun.which(process.env.HM_HEX ?? "hex") && !!Bun.which("ffmpeg"),
@@ -400,7 +405,17 @@ async function attachMuxChannel(
 }
 
 function mePayload(login: string, device: string) {
-  return { login, device, core: core.hello?.core?.name ?? null, up: core.up, home: HOME_FILES ? HOME.path : null, links: LINK_PREFIXES, features: FEATURES, agents: agentCatalog.agents() };
+  return {
+    login,
+    device,
+    core: core.hello?.core?.name ?? null,
+    up: core.up,
+    home: HOME_FILES ? HOME.path : null,
+    links: LINK_PREFIXES,
+    features: FEATURES,
+    defaults: { notifications: DEFAULT_NOTIFICATIONS },
+    agents: agentCatalog.agents(),
+  };
 }
 
 const hexColor = (v: unknown, d: string) => (typeof v === "string" && /^#[0-9a-f]{6}$/i.test(v) ? v : d);

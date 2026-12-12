@@ -107,7 +107,7 @@ body{font:15px/1.5 -apple-system,system-ui,sans-serif;margin:0;padding:20px;colo
 <h2>Changes</h2><ul><li>Product images load from the CDN at the size shown.</li><li>The payment form loads after the cart paints.</li></ul>`;
 
 const json = (v: unknown) => new Response(JSON.stringify(v), { headers: { "content-type": "application/json" } });
-const demoMe = { login: "demo@example.com", device: "phone", core: "devbox", up: true, home: null, links: [], features: { app: true, dictate: true, botRead: true, intake: true } };
+const demoMe = { login: "demo@example.com", device: "phone", core: "devbox", up: true, home: null, links: [], features: { app: true, dictate: true, botRead: true, intake: true }, defaults: { notifications: "all" as const } };
 for (const term of terminals) {
   const p = peek[String(term.a)];
   if (p) (term as Record<string, unknown>).peek = p;

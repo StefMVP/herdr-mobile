@@ -2,6 +2,7 @@
 // All connection lifecycle transitions live in pure `mux-state.ts`.
 import type { State, Me } from "./model.ts";
 import { encodeMuxFrame, decodeMuxFrame } from "../../shared/mux.ts";
+import type { NotificationMode } from "../../shared/notifications.ts";
 import {
   MUX_TIMINGS,
   deriveConnStatus,
@@ -22,6 +23,7 @@ export type MeInfo = Me & {
   core?: string | null;
   up?: boolean;
   features: { app: boolean; dictate: boolean; botRead: boolean; intake?: boolean };
+  defaults?: { notifications?: NotificationMode };
 };
 
 export type AttachParams = {

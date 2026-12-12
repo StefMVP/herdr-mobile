@@ -1,6 +1,6 @@
 import "@xterm/xterm/css/xterm.css";
 import "./styles.css";
-import { type State, type T, type Space, type Node, type Kind, AGENTS, inbox, kindOf, disconnectedState, counts, activeInSpace, spaceTerminals, isUnattachedChild, ago, placeOf, homeLink, findTerm as findTermIn, linkPattern, rowTitle, terminalsIn, leadOf, type Bot, botStatusLabel, userSpaces, userTerminals, matchFolders, type FolderList } from "./model.ts";
+import { type State, type T, type Space, type Node, type Kind, AGENTS, inbox, kindOf, disconnectedState, counts, activeInSpace, spaceTerminals, isUnattachedChild, ago, placeOf, homeLink, findTerm as findTermIn, linkPattern, rowTitle, terminalsIn, leadOf, botStatusLabel, userSpaces, userTerminals, matchFolders, type FolderList } from "./model.ts";
 import { startMux, reconnectMux, muxConnStatus, type MeInfo, type MuxConnStatus } from "./mux.ts";
 import {
   KEYBOARD_TRANSITION_TIMEOUT_MS,
@@ -20,6 +20,13 @@ import {
   type ViewportSample,
 } from "./ui-state.ts";
 import type { MicUI } from "./dictation.ts";
+import {
+  appBadgeAction,
+  parseNotificationMode,
+  resolveSettings,
+  shouldShowBanner,
+  type SettingsState,
+} from "../../shared/notifications.ts";
 
 // ---------- helpers ----------
 const $ = <E extends Element = HTMLElement>(sel: string, root: ParentNode = document) => root.querySelector(sel) as E | null;
@@ -72,11 +79,32 @@ function toast(text: string) {
   setTimeout(() => el.remove(), 1800);
 }
 
+// ---------- this server: home folder for links, optional tools (hydrated from cache, updated over mux) ----------
+const DEFAULT_ME: MeInfo = { home: null, links: [], features: { app: false, dictate: false, botRead: false, intake: false } };
+function loadCached<X>(key: string, fallback: X): X {
+  try { const raw = localStorage.getItem(key); return raw ? { ...fallback, ...JSON.parse(raw) } : fallback; } catch { return fallback; }
+}
+let ME: MeInfo = loadCached("hm.me", DEFAULT_ME);
+const meListeners = new Set<() => void>();
+
 // ---------- settings ----------
-type Settings = { theme: "dark" | "light" | "system"; font: number; wide: boolean; banners: boolean; inbox: "leads" | "all" };
-const DEFAULTS: Settings = { theme: "dark", font: 13, wide: false, banners: true, inbox: "leads" };
-function settings(): Settings { try { return { ...DEFAULTS, ...JSON.parse(localStorage.getItem("hm.settings") ?? "{}") }; } catch { return DEFAULTS; } }
-function save(p: Partial<Settings>) { localStorage.setItem("hm.settings", JSON.stringify({ ...settings(), ...p })); applyTheme(); }
+type Settings = SettingsState;
+function settings(): Settings {
+  return resolveSettings(localStorage.getItem("hm.settings"), parseNotificationMode(ME.defaults?.notifications) ?? "all").settings;
+}
+const clearBanners = () => document.querySelectorAll(".banner").forEach((e) => e.remove());
+function applyNotifications() {
+  const mode = settings().notifications;
+  const c = counts(S, userTerminals(S));
+  const a = appBadgeAction(mode, c.needs + c.done + unreadBots().length);
+  const n = navigator as Navigator & { clearAppBadge?: () => Promise<void>; setAppBadge?: (v?: number) => Promise<void> };
+  (a.kind === "set" ? n.setAppBadge?.(a.count) : n.clearAppBadge?.() ?? n.setAppBadge?.(0))?.catch(() => {});
+  if (!shouldShowBanner(mode)) clearBanners();
+}
+function save(p: Partial<Settings>) {
+  localStorage.setItem("hm.settings", JSON.stringify({ ...settings(), ...p }));
+  applyTheme(); applyNotifications();
+}
 function themeName(): "dark" | "light" {
   const t = settings().theme;
   return t === "system" ? (matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark") : t;
@@ -88,14 +116,6 @@ function applyTheme() {
 }
 applyTheme();
 matchMedia("(prefers-color-scheme: light)").addEventListener("change", applyTheme);
-
-// ---------- this server: home folder for links, optional tools (hydrated from cache, updated over mux) ----------
-const DEFAULT_ME: MeInfo = { home: null, links: [], features: { app: false, dictate: false, botRead: false, intake: false } };
-function loadCached<X>(key: string, fallback: X): X {
-  try { const raw = localStorage.getItem(key); return raw ? { ...fallback, ...JSON.parse(raw) } : fallback; } catch { return fallback; }
-}
-let ME: MeInfo = loadCached("hm.me", DEFAULT_ME);
-const meListeners = new Set<() => void>();
 
 // ---------- live state (hydrated synchronously from localStorage for 0 ms first paint) ----------
 let S: State = loadCached<State>("hm.state", { up: false, core: null, at: 0, spaces: [], terminals: [] });
@@ -162,6 +182,7 @@ function connect() {
     onMe(nextMe) {
       ME = { ...DEFAULT_ME, ...nextMe };
       try { localStorage.setItem("hm.me", JSON.stringify(ME)); } catch {}
+      applyNotifications();
       for (const fn of meListeners) fn();
     },
     onState(next) {
@@ -169,8 +190,7 @@ function connect() {
       notice(next);
       S = next;
       persistState(next);
-      const c = counts(S, userTerminals(S));
-      (navigator as any).setAppBadge?.(c.needs + c.done + unreadBots().length)?.catch?.(() => {});
+      applyNotifications();
       redraw();
     },
     onStatus(status) {
@@ -196,35 +216,25 @@ function connect() {
 const unreadBots = (s = S) => (s.bots ?? []).filter((b) => b.unread);
 function notice(next: State) {
   const kinds = new Map(next.terminals.map((t) => [t.a, kindOf(t)] as const));
-  if (!first && settings().banners) {
+  if (!first && shouldShowBanner(settings().notifications)) {
     const was = new Set(unreadBots().map((b) => b.name));
-    for (const b of unreadBots(next)) if (!was.has(b.name)) botBanner(b);
+    for (const b of unreadBots(next)) if (!was.has(b.name)) showBanner(b.name, "bot", b.summary, "/bots");
     for (const t of userTerminals(next)) {
       const k = kinds.get(t.a)!;
       if (t.st == null || prevKinds.get(t.a) === k || (k !== "needs" && k !== "done")) continue;
       if (route().name === "term" && findTerm(route().arg)?.a === t.a) continue;
-      banner(next, t, k);
+      const { project, task } = rowTitle(next, t);
+      showBanner(project, k === "needs" ? "needs you" : "is done", task, `/t/${t.a}`);
     }
   }
   prevKinds = kinds; first = false;
 }
-function banner(s: State, t: T, k: Kind) {
-  document.querySelectorAll(".banner").forEach((e) => e.remove());
-  const { project, task } = rowTitle(s, t);
+function showBanner(title: string, tag: string, sub: string, to: string) {
+  clearBanners();
   const el = document.createElement("button");
   el.className = "banner";
-  el.innerHTML = `<div class="rb"><div class="l1"><b>${esc(project)}</b><span>${k === "needs" ? "needs you" : "is done"}</span></div><small>${esc(task)}</small></div>`;
-  el.onclick = () => { el.remove(); go(`/t/${t.a}`); };
-  document.body.append(el);
-  setTimeout(() => el.remove(), 5000);
-}
-
-function botBanner(b: Bot) {
-  document.querySelectorAll(".banner").forEach((e) => e.remove());
-  const el = document.createElement("button");
-  el.className = "banner";
-  el.innerHTML = `<div class="rb"><div class="l1"><b>${esc(b.name)}</b><span>bot</span></div><small>${esc(b.summary)}</small></div>`;
-  el.onclick = () => { el.remove(); go("/bots"); };
+  el.innerHTML = `<div class="rb"><div class="l1"><b>${esc(title)}</b><span>${tag}</span></div><small>${esc(sub)}</small></div>`;
+  el.onclick = () => { el.remove(); go(to); };
   document.body.append(el);
   setTimeout(() => el.remove(), 5000);
 }
