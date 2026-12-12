@@ -7,7 +7,7 @@ import {
   type IntakeResult,
   type IntakeRunner,
 } from "../server/intake.ts";
-import { buildConfirmChoices } from "../web/src/intake.ts";
+import { buildConfirmChoices, notifyIntakeRouted, type IntakeReply } from "../web/src/intake.ts";
 
 function fakeResult(overrides: Partial<IntakeResult>): IntakeResult {
   return {
@@ -222,4 +222,25 @@ test("real fleet intake plan output parses cleanly into confirm choices when fle
   expect(parsed!.status).toBe("planned");
   const choices = buildConfirmChoices({ ...parsed!, status: "needs_confirm" });
   expect(choices.length).toBeGreaterThan(0);
+});
+
+test("notifyIntakeRouted invokes row-glow callback without creating a receipt popup", () => {
+  const routed: IntakeReply[] = [];
+  const reply: IntakeReply = {
+    status: "routed",
+    space_id: "s1",
+    space_name: "storefront",
+    lead_terminal: "t1",
+  };
+  // Works in headless test runtime without DOM receipt elements.
+  const prevDoc = globalThis.document;
+  (globalThis as unknown as { document?: unknown }).document = {
+    querySelectorAll: () => [],
+  };
+  try {
+    notifyIntakeRouted(reply, { onRouted: (r) => routed.push(r) });
+  } finally {
+    (globalThis as unknown as { document?: unknown }).document = prevDoc;
+  }
+  expect(routed).toEqual([reply]);
 });

@@ -1,4 +1,4 @@
-// Lazy-loaded Voice-to-Space Auto-Router UI (sheet, receipt toast, and 2-option confirm pill).
+// Lazy-loaded Voice-to-Space Auto-Router UI (minimal Speak sheet and 2-option confirm pill).
 import {
   INTAKE_DRAFT_KEY,
   appendDraftText,
@@ -63,11 +63,10 @@ export type IntakeDeps = {
   icons: { mic: string; spin: string; kbd: string; retry: string };
   canDictate: boolean;
   canApp: boolean;
+  onRouted?: (res: IntakeReply) => void;
 };
 
 export { INTAKE_DRAFT_KEY };
-
-let intakeReceiptTimer = 0;
 
 function shortFolder(folder: string | null | undefined): string {
   if (!folder) return "";
@@ -107,7 +106,7 @@ export function buildConfirmChoices(res: IntakeReply): ConfirmChoice[] {
   }
   const out: ConfirmChoice[] = [];
   for (let i = 0; i < raw.length && out.length < 2; i++) {
-    const choice = altToChoice(raw[i], i);
+    const choice = altToChoice(raw[i]!, i);
     if (!choice) continue;
     const dup = out.some((existing) =>
       existing.kind === choice.kind && (
@@ -133,59 +132,13 @@ function saveIntakeDraft(text: string) {
 }
 
 export function clearIntakeOverlay() {
-  clearTimeout(intakeReceiptTimer);
-  intakeReceiptTimer = 0;
   document.querySelectorAll(".intake-dock, .toast").forEach((e) => e.remove());
 }
 
-function intakeOpenTarget(res: IntakeReply): string | null {
-  if (res.lead_terminal) return `/t/${encodeURIComponent(res.lead_terminal)}`;
-  if (res.space_id) return `/spaces/${encodeURIComponent(res.space_id)}`;
-  return null;
-}
-
-function formatIntakeReceipt(res: IntakeReply): string {
-  const name = res.space_name || res.space_id || "space";
-  if (res.status === "created") return `Created space "${name}"`;
-  if (res.status === "planned") return `Planned → ${name}`;
-  return `Routed → ${name}${res.lead_terminal ? ` (${res.lead_terminal})` : ""}`;
-}
-
-function showIntakeReceipt(res: IntakeReply, deps: IntakeDeps) {
+/** Dispatch a completed routing reply to the subtle row-glow callback without any receipt popup. */
+export function notifyIntakeRouted(res: IntakeReply, deps: Pick<IntakeDeps, "onRouted">) {
   clearIntakeOverlay();
-  const dock = document.createElement("div");
-  dock.className = "intake-dock";
-  const target = intakeOpenTarget(res);
-  const canUndo = res.status === "created" && !!res.space_id && deps.canApp;
-  dock.innerHTML = `<div class="intake-card" role="status" aria-live="polite">
-    <div class="intake-line">${deps.esc(formatIntakeReceipt(res))}</div>
-    <div class="intake-acts">
-      ${target ? `<button class="intake-pill primary" type="button" data-act="open">Open</button>` : ""}
-      ${canUndo ? `<button class="intake-pill" type="button" data-act="undo">Undo</button>` : `<button class="intake-pill" type="button" data-act="close">Close</button>`}
-    </div>
-  </div>`;
-  dock.addEventListener("click", async (e) => {
-    const act = ((e.target as HTMLElement).closest("[data-act]") as HTMLElement | null)?.dataset.act;
-    if (!act) return;
-    if (act === "open" && target) {
-      clearIntakeOverlay();
-      deps.go(target);
-      return;
-    }
-    if (act === "undo" && res.space_id) {
-      clearIntakeOverlay();
-      try {
-        await deps.post("space/close", { id: res.space_id });
-        deps.toast(`Closed ${res.space_name ?? "space"}`);
-      } catch (err) {
-        deps.toast(`Could not undo: ${(err as Error).message}`);
-      }
-      return;
-    }
-    if (act === "close") clearIntakeOverlay();
-  });
-  document.body.append(dock);
-  intakeReceiptTimer = window.setTimeout(clearIntakeOverlay, 9000);
+  deps.onRouted?.(res);
 }
 
 function buildConfirmPayload(text: string, choice: ConfirmChoice): Record<string, unknown> {
@@ -243,7 +196,7 @@ function showIntakeConfirm(text: string, res: IntakeReply, deps: IntakeDeps) {
       const next = await deps.post("intake", buildConfirmPayload(text, choice)) as IntakeReply;
       if (next.status === "routed" || next.status === "created" || next.status === "planned") {
         saveIntakeDraft("");
-        showIntakeReceipt(next, deps);
+        notifyIntakeRouted(next, deps);
       } else {
         deps.toast(next.error || next.reason || "Could not route");
         clearIntakeOverlay();
@@ -266,15 +219,16 @@ export function openVoiceIntakeSheet(deps: IntakeDeps, { autoRecord = false }: {
   const draft = loadIntakeDraft();
 
   const { el, close, bindKeyboard } = deps.sheet(`<div class="compose intake-sheet">
-    <div class="intake-head"><h2>Voice dispatch</h2><span class="intake-hint" id="istatus">Speak or type to route</span></div>
-    <textarea id="ita" rows="3" placeholder="Example: check checkout test failures in storefront" enterkeyhint="send">${deps.esc(draft)}</textarea>
+    <div class="intake-pill-status" id="istatus" hidden></div>
+    <textarea id="ita" rows="3" placeholder="Ask or route…" enterkeyhint="send">${deps.esc(draft)}</textarea>
     <div class="recover" id="irecov" hidden></div>
     <div class="intake-err" id="ierr" hidden></div>
     <div class="cfoot">
       <div class="crow intake-row">
         <button class="btn ghost cicon" id="ikbd" type="button" aria-label="Toggle keyboard" aria-pressed="false">${deps.icons.kbd}</button>
-        ${deps.canDictate ? `<button class="btn ghost intake-act" id="imic" type="button" aria-label="Record">${deps.icons.mic}<span>Record</span></button>` : ""}
-        <button class="btn intake-act" id="igo" type="button">Route</button>
+        ${deps.canDictate ? `<button class="btn ghost cicon" id="imic" type="button" aria-label="Record">${deps.icons.mic}</button>` : ""}
+        <button class="btn ghost intake-act" id="icancel" type="button">Cancel</button>
+        <button class="btn intake-act" id="igo" type="button">Send</button>
       </div>
       <div class="microw" id="ims">
         <button class="btn ghost mcancel" id="imcancel" type="button">Cancel</button>
@@ -289,6 +243,7 @@ export function openVoiceIntakeSheet(deps: IntakeDeps, { autoRecord = false }: {
 
   const ta = el.querySelector("#ita") as HTMLTextAreaElement;
   const goBtn = el.querySelector("#igo") as HTMLButtonElement;
+  const cancelBtn = el.querySelector("#icancel") as HTMLButtonElement;
   const kbdBtn = el.querySelector("#ikbd") as HTMLButtonElement;
   const micBtn = el.querySelector("#imic") as HTMLElement | null;
   const statusEl = el.querySelector("#istatus") as HTMLElement;
@@ -317,14 +272,16 @@ export function openVoiceIntakeSheet(deps: IntakeDeps, { autoRecord = false }: {
     const routing = sheetPhase.kind === "routing";
     const busy = routing || micState === "rec" || micState === "busy";
     goBtn.disabled = busy || !ta.value.trim();
-    goBtn.textContent = routing ? "Routing…" : "Route";
-    statusEl.textContent = routing
+    goBtn.textContent = routing ? "Sending…" : "Send";
+    const pillText = routing
       ? "Routing…"
       : micState === "rec"
         ? "Listening…"
         : micState === "busy"
           ? "Transcribing…"
-          : "Speak or type to route";
+          : "";
+    statusEl.hidden = !pillText;
+    statusEl.textContent = pillText;
   };
 
   async function dispatch(rawText: string) {
@@ -338,7 +295,7 @@ export function openVoiceIntakeSheet(deps: IntakeDeps, { autoRecord = false }: {
       if (res.status === "routed" || res.status === "created" || res.status === "planned") {
         saveIntakeDraft("");
         close();
-        showIntakeReceipt(res, deps);
+        notifyIntakeRouted(res, deps);
       } else if (res.status === "needs_confirm") {
         close();
         showIntakeConfirm(text, res, deps);
@@ -366,6 +323,7 @@ export function openVoiceIntakeSheet(deps: IntakeDeps, { autoRecord = false }: {
     }
   });
   goBtn.onclick = () => { void dispatch(ta.value); };
+  cancelBtn.onclick = () => close();
 
   const onTranscribed = (text: string) => {
     ta.value = appendDraftText(ta.value, text);

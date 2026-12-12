@@ -43,6 +43,7 @@ export function mountSettingsView(deps: SettingsDeps): () => void {
       <div class="label">Appearance</div><div class="group">
         <div class="set"><span class="grow">Theme</span>${seg("theme", [["dark", "Dark"], ["light", "Light"], ["system", "Auto"]], s.theme)}</div></div>
       <div class="label">Terminal</div><div class="group">
+        <div class="set"><span class="grow">View<small>Clean strips CLI footer chrome on phone. Switch anytime in the header.</small></span>${seg("terminalView", [["clean", "Clean"], ["tty", "Raw TTY"]], s.terminalView)}</div>
         <div class="set"><span class="grow">Text size</span><div class="step"><button data-font="-1">−</button><span class="val" style="width:34px;text-align:center">${s.font}</span><button data-font="1">+</button></div></div>
         <div class="set"><span class="grow">Width<small>Fit sets the terminal to the phone width. Desktop keeps the desktop size and scrolls sideways.</small></span>${seg("wide", [["0", "Fit"], ["1", "Desktop"]], s.wide ? "1" : "0")}</div></div>
       <div class="label">Alerts</div><div class="group">

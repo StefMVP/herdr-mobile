@@ -22,13 +22,28 @@ export type Term = {
   dispose(): void;
 };
 
+const DARK_THEME: ITheme = {
+  background: "#1f2026", foreground: "#e6e6ea", cursor: "#e6e6ea", cursorAccent: "#1f2026", selectionBackground: "#3a4a75",
+  black: "#2a2b33", red: "#ff7a72", green: "#7bd88f", yellow: "#f0c674", blue: "#8fb2ff", magenta: "#b4a2ff", cyan: "#7dd3e0", white: "#c9c9d1",
+  brightBlack: "#6b6c78", brightRed: "#ff9a93", brightGreen: "#9be3a9", brightYellow: "#ffd98e", brightBlue: "#aac4ff", brightMagenta: "#c9bbff", brightCyan: "#9fe2ec", brightWhite: "#ffffff",
+};
+const LIGHT_THEME: ITheme = {
+  background: "#ffffff", foreground: "#1d2127", cursor: "#1d2127", cursorAccent: "#ffffff", selectionBackground: "#cfe0ff",
+  black: "#1d2127", red: "#c0262d", green: "#1a7f37", yellow: "#9a6700", blue: "#0b5cd5", magenta: "#8250df", cyan: "#0e7490", white: "#6e7781",
+  brightBlack: "#57606a", brightRed: "#d1242f", brightGreen: "#1f883d", brightYellow: "#b35900", brightBlue: "#1f6feb", brightMagenta: "#a475f9", brightCyan: "#0891b2", brightWhite: "#8c959f",
+};
+
+export function resolveTermTheme(theme: "dark" | "light" | ITheme): ITheme {
+  return theme === "dark" ? DARK_THEME : theme === "light" ? LIGHT_THEME : theme;
+}
+
 type Opts = {
   links: RegExp;
   wide: boolean;
   cols: number;
   rows: number;
   fontSize: number;
-  theme: ITheme;
+  theme: "dark" | "light" | ITheme;
   onNote(s: string): void;
   onLink(url: string): void;
   onKeyboard?(open: boolean): void;
@@ -95,9 +110,10 @@ function createPooled(poolKey: string, addr: string, wrap: HTMLElement, o: Opts)
   host.className = "thost";
   wrap.prepend(host);
 
+  const resolvedTheme = resolveTermTheme(o.theme);
   const term = new Terminal({
     fontFamily: 'ui-monospace, "SF Mono", SFMono-Regular, Menlo, "JetBrains Mono", monospace',
-    fontSize: o.fontSize, lineHeight: 1.18, scrollback: 3000, cursorBlink: false, allowProposedApi: true, theme: o.theme,
+    fontSize: o.fontSize, lineHeight: 1.18, scrollback: 3000, cursorBlink: false, allowProposedApi: true, theme: resolvedTheme,
   });
   const fit = new FitAddon();
   term.loadAddon(fit);
@@ -343,8 +359,8 @@ function createPooled(poolKey: string, addr: string, wrap: HTMLElement, o: Opts)
   const { cols, rows } = p.resizeToFit();
   p.sentCols = cols;
   p.sentRows = rows;
-  const bg = String(o.theme.background ?? "#1f2026");
-  const fg = String(o.theme.foreground ?? "#e6e6ea");
+  const bg = String(resolvedTheme.background ?? "#1f2026");
+  const fg = String(resolvedTheme.foreground ?? "#e6e6ea");
   p.channel = openChannel({ terminal: addr, cols, rows, history: 400, bg, fg }, {
     onAttached() {
       if (p.lifecycle.kind === "destroyed") return;
@@ -436,7 +452,7 @@ function createPooled(poolKey: string, addr: string, wrap: HTMLElement, o: Opts)
 }
 
 export function openTerm(wrap: HTMLElement, addr: string, o: Opts): Term {
-  const bg = String(o.theme.background ?? "");
+  const bg = String(resolveTermTheme(o.theme).background ?? "");
   const poolKey = `${addr}:${o.wide ? 1 : 0}:${o.fontSize}:${bg}`;
   let p = pool.get(poolKey);
   if (p) {

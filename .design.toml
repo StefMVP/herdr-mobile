@@ -1,0 +1,5 @@
+profile = "dev-utility"
+
+[ui]
+viewports = ["mobile"]
+routes = ["/inbox", "/t/t1"]

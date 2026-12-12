@@ -121,7 +121,7 @@ export function mountReportsView(main: HTMLElement, scroller: HTMLElement, qPara
 
 export function mountGroupView(main: HTMLElement, key: string, deps: ReportsDeps) {
   const { esc } = deps;
-  document.querySelector(".bar")!.insertAdjacentHTML("beforeend", `<button class="round" id="pin" aria-label="Pin" style="font-size:20px"></button>`);
+  (document.querySelector(".bar-acts") ?? document.querySelector(".bar"))!.insertAdjacentHTML("beforeend", `<button class="round sm" id="pin" aria-label="Pin" style="font-size:18px"></button>`);
   const pb = document.querySelector("#pin") as HTMLElement;
   const show = () => (pb.textContent = pins().has(key) ? "★" : "☆");
   show();

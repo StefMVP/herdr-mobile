@@ -87,14 +87,17 @@ describe("resolveSettings", () => {
     expect(resolveSettings(null, "off")).toEqual({
       settings: { ...DEFAULT_SETTINGS, notifications: "off" },
       hasExplicitNotifications: false,
+      hasExplicitTerminalView: false,
     });
     expect(resolveSettings("{not-json", "off")).toEqual({
       settings: { ...DEFAULT_SETTINGS, notifications: "off" },
       hasExplicitNotifications: false,
+      hasExplicitTerminalView: false,
     });
-    expect(resolveSettings(JSON.stringify({ theme: "light" }), "badge")).toEqual({
-      settings: { ...DEFAULT_SETTINGS, theme: "light", notifications: "badge" },
+    expect(resolveSettings(JSON.stringify({ theme: "light" }), "badge", "tty")).toEqual({
+      settings: { ...DEFAULT_SETTINGS, theme: "light", notifications: "badge", terminalView: "tty" },
       hasExplicitNotifications: false,
+      hasExplicitTerminalView: false,
     });
   });
 
@@ -102,21 +105,25 @@ describe("resolveSettings", () => {
     expect(resolveSettings(JSON.stringify({ banners: false }), "all")).toEqual({
       settings: { ...DEFAULT_SETTINGS, notifications: "off" },
       hasExplicitNotifications: true,
+      hasExplicitTerminalView: false,
     });
     expect(resolveSettings(JSON.stringify({ banners: true }), "off")).toEqual({
       settings: { ...DEFAULT_SETTINGS, notifications: "all" },
       hasExplicitNotifications: true,
+      hasExplicitTerminalView: false,
     });
   });
 
-  test("explicit local notifications override wins over server default and legacy banners", () => {
-    expect(resolveSettings(JSON.stringify({ notifications: "badge", banners: false }), "off")).toEqual({
-      settings: { ...DEFAULT_SETTINGS, notifications: "badge" },
+  test("explicit local notifications and terminalView overrides win over server defaults", () => {
+    expect(resolveSettings(JSON.stringify({ notifications: "badge", banners: false, terminalView: "tty" }), "off", "clean")).toEqual({
+      settings: { ...DEFAULT_SETTINGS, notifications: "badge", terminalView: "tty" },
       hasExplicitNotifications: true,
+      hasExplicitTerminalView: true,
     });
-    expect(resolveSettings(JSON.stringify({ notifications: "all" }), "off")).toEqual({
-      settings: { ...DEFAULT_SETTINGS, notifications: "all" },
+    expect(resolveSettings(JSON.stringify({ notifications: "all", terminalView: "clean" }), "off", "tty")).toEqual({
+      settings: { ...DEFAULT_SETTINGS, notifications: "all", terminalView: "clean" },
       hasExplicitNotifications: true,
+      hasExplicitTerminalView: true,
     });
   });
 });

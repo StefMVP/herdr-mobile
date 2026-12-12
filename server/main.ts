@@ -7,7 +7,11 @@ import { slimState } from "./state.ts";
 import { activityScreens, screenTarget } from "./activity.ts";
 import { SCREEN_INTERVAL } from "../shared/activity.js";
 import { encodeMuxFrame, decodeMuxFrame } from "../shared/mux.ts";
-import { parseDefaultNotifications } from "../shared/notifications.ts";
+import {
+  parseDefaultNotifications,
+  parseDefaultTerminalView,
+  parseInboxReportsLimit,
+} from "../shared/notifications.ts";
 import { BgStreamBuffer } from "./bg-buffer.ts";
 import { createBotProvider } from "./bots.ts";
 import { createAgentCatalogProvider } from "./agent-catalog.ts";
@@ -30,6 +34,14 @@ const HERDR_BOT = process.env.HM_HERDR_BOT ?? "herdr-bot";
 const { mode: DEFAULT_NOTIFICATIONS, warning: defaultNotificationsWarning } = parseDefaultNotifications(process.env);
 if (defaultNotificationsWarning) {
   console.warn(JSON.stringify({ event: "config.default_notifications_invalid", reason: defaultNotificationsWarning }));
+}
+const { mode: DEFAULT_TERMINAL_VIEW, warning: defaultTerminalViewWarning } = parseDefaultTerminalView(process.env);
+if (defaultTerminalViewWarning) {
+  console.warn(JSON.stringify({ event: "config.default_terminal_view_invalid", reason: defaultTerminalViewWarning }));
+}
+const { limit: INBOX_REPORTS_LIMIT, warning: inboxReportsLimitWarning } = parseInboxReportsLimit(process.env);
+if (inboxReportsLimitWarning) {
+  console.warn(JSON.stringify({ event: "config.inbox_reports_limit_invalid", reason: inboxReportsLimitWarning }));
 }
 const FEATURES = {
   app: !!Bun.which(process.env.HM_APP ?? "herdr-app"),
@@ -413,7 +425,11 @@ function mePayload(login: string, device: string) {
     home: HOME_FILES ? HOME.path : null,
     links: LINK_PREFIXES,
     features: FEATURES,
-    defaults: { notifications: DEFAULT_NOTIFICATIONS },
+    defaults: {
+      notifications: DEFAULT_NOTIFICATIONS,
+      terminalView: DEFAULT_TERMINAL_VIEW,
+      inboxReportsLimit: INBOX_REPORTS_LIMIT,
+    },
     agents: agentCatalog.agents(),
   };
 }

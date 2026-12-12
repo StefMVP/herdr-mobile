@@ -107,7 +107,16 @@ body{font:15px/1.5 -apple-system,system-ui,sans-serif;margin:0;padding:20px;colo
 <h2>Changes</h2><ul><li>Product images load from the CDN at the size shown.</li><li>The payment form loads after the cart paints.</li></ul>`;
 
 const json = (v: unknown) => new Response(JSON.stringify(v), { headers: { "content-type": "application/json" } });
-const demoMe = { login: "demo@example.com", device: "phone", core: "devbox", up: true, home: null, links: [], features: { app: true, dictate: true, botRead: true, intake: true }, defaults: { notifications: "all" as const } };
+const demoMe = {
+  login: "demo@example.com",
+  device: "phone",
+  core: "devbox",
+  up: true,
+  home: null,
+  links: [],
+  features: { app: true, dictate: true, botRead: true, intake: true },
+  defaults: { notifications: "all" as const, terminalView: "clean" as const, inboxReportsLimit: 5 },
+};
 for (const term of terminals) {
   const p = peek[String(term.a)];
   if (p) (term as Record<string, unknown>).peek = p;
@@ -125,7 +134,31 @@ Bun.serve<{ timer?: Timer }>({
       recent: [{ path: "/home/user/code/storefront", name: "storefront" }, { path: "/home/user/code/ios-app", name: "ios-app" }],
       projects: [{ path: "/home/user/code/billing-api", name: "billing-api" }, { path: "/home/user/code/docs-site", name: "docs-site" }],
     });
-    if (p === "/api/read") return json({ text: TRANSCRIPT.replace(/\x1b\[[0-9;]*m/g, "") });
+    if (p === "/api/read") {
+      const tid = new URL(req.url).searchParams.get("t") ?? "t1";
+      const term = terminals.find((x) => x.a === tid);
+      if (term?.app === "codex") {
+        return json({
+          text: [
+            "› Fix cart tax rounding and verify checkout tests",
+            "",
+            "• Edited src/cart/totals.ts (+4 -2)",
+            "    18 -  return Math.round(subtotal * rate);",
+            "    18 +  return Math.round(subtotal * rate * 100) / 100;",
+            "    ▸ Ran 2 commands",
+            "",
+            "• Totals now include per-line tax and all 14 checkout tests pass.",
+            "",
+            "• Working (1m 12s • esc to interrupt)",
+            "⚠ weekly limit: 23% left · resets at 10:37 PM on 18 Dec · /status",
+            "› Ask Codex to do anything",
+            "  GPT-6.3-Astra medium · ~/code/storefront",
+            "  ← for agents · ? for shortcuts",
+          ].join("\n"),
+        });
+      }
+      return json({ text: TRANSCRIPT.replace(/\x1b\[[0-9;]*m/g, "") });
+    }
     if (p === "/api/put") return json({ path: "/tmp/demo-photo.jpg" });
     if (p === "/api/dictate") return (await req.arrayBuffer(), await Bun.sleep(600), json({ text: DICTATED }));
     if (p === "/api/intake" && req.method === "POST") {
