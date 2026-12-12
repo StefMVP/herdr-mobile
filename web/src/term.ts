@@ -101,6 +101,7 @@ function createPooled(poolKey: string, addr: string, wrap: HTMLElement, o: Opts)
   term.open(host);
   const input = host.querySelector("textarea") as HTMLTextAreaElement | null;
   input?.setAttribute("inputmode", "none");
+  let rect = { left: 0, top: 0, width: 1, height: 1 };
 
   const p: Pooled = {
     key: poolKey,
@@ -135,6 +136,8 @@ function createPooled(poolKey: string, addr: string, wrap: HTMLElement, o: Opts)
       const screen = host.querySelector(".xterm-screen") as HTMLElement | null;
       const h = screen?.clientHeight || host.clientHeight;
       if (h > 0 && term.rows > 0) p.cellH = h / term.rows;
+      const r = (screen ?? host).getBoundingClientRect();
+      if (r.width > 0 && r.height > 0) rect = { left: r.left, top: r.top, width: r.width, height: r.height };
     },
     resizeToFit: () => {
       const resizePreservingScroll = (cols: number, rows: number) => {
@@ -203,7 +206,6 @@ function createPooled(poolKey: string, addr: string, wrap: HTMLElement, o: Opts)
 
   // Zero-reflow touch + wheel scroll with frame-coalesced SGR batching and momentum inertia.
   let ty = 0, tx = 0, acc = 0, lock: "" | "v" | "h" = "";
-  let rect = { left: 0, top: 0, width: 1, height: 1 };
   let vy = 0, lastT = 0, lastX = 0, lastY = 0, inertiaRaf = 0;
   let scrollRaf = 0, pendingLines = 0, pendingX = 0, pendingY = 0, wheelCarryPx = 0;
 
@@ -250,7 +252,7 @@ function createPooled(poolKey: string, addr: string, wrap: HTMLElement, o: Opts)
     e.preventDefault();
     e.stopPropagation();
     stopInertia();
-    updateRect();
+    if (rect.width <= 1) updateRect();
     const { lines, nextCarryPx } = accumulateWheelLines(wheelCarryPx, e.deltaY, e.deltaMode, p.cellH, term.rows);
     wheelCarryPx = nextCarryPx;
     if (lines) scroll(lines, e.clientX, e.clientY);
