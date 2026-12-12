@@ -1,22 +1,24 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/readme/banner-dark.webp">
-  <img src="docs/readme/banner-light.webp" width="100%" alt="herdr-mobile inbox on a phone with the storefront space marked, and its live terminal with a dictated reply">
+  <img src="docs/readme/banner-light.webp" width="100%" alt="herdr-mobile inbox on a phone showing spaces, bots, and latest reports, and Clean Reader with a dictated reply">
 </picture>
 
 # herdr-mobile
 
-Your Herdr coding agents, in your pocket. Watch live terminals, answer by voice and read reports from anywhere, private to your Tailscale network.
+Your Herdr coding agents, in your pocket. Read clean output, toggle the live terminal, reply by voice or photo, and open reports over Tailscale.
 
-<img align="right" width="250" src="docs/readme/demo.webp" alt="Open a space, dictate a reply to an agent, then read its report">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/readme/demo-dark.webp">
+  <img align="right" width="250" src="docs/readme/demo-light.webp" alt="Open a space in Clean Reader, dictate a reply, then open a rendered HTML report">
+</picture>
 
 ## Why
 
-- **Your agents keep working when you leave the desk.** See every space at a glance. A green number counts the agents still at work.
-- **Start work with one tap.** Tap the mic, say the task, and Voice Dispatch sends it to the right space. When it is not sure, it asks first.
-- **Talk instead of type.** Tap **Dictate**, speak, and send a reply to any agent.
-- **The real terminal.** Not a summary: the live terminal, with a key bar for esc, ctrl, tab, arrows and ^C.
-- **Reports, ready to read.** HTML, Markdown, PDF and images from folders you choose, newest first.
-- **Opens at once.** The app shows the last known state, then goes live over one connection.
+- **One clean Inbox for spaces, bots, and reports.** Green badges count working agents in each space, bots show unread summaries and age, and your newest reports sit right below a bottom-anchored dock (**Inbox**, **Reports**, **Speak**).
+- **Clean Reader by default, Raw TTY one tap away.** Structured output parses `<hc>` inter-agent cards, wrapped bullet lists, and deep scrollback (`Load earlier`), with a top-right **TTY** toggle into the full `xterm.js` terminal and key bar.
+- **Voice, text, photos, and clipboard paste.** Tap **Speak** on the dock to route a new task to the right space, or tap the mic inside any thread to dictate, attach photos, or paste screenshots straight from the clipboard.
+- **Built for iPhone safe areas and quiet focus.** Fixed headers clear the status bar, notifications default off (`HM_DEFAULT_NOTIFICATIONS=off`), and live updates never eat taps.
+- **Reports, ready to read.** HTML, Markdown, PDF, and images from local folders or [Folio](https://github.com/StefMVP/folio), newest first.
 - **Only you get in.** No cloud and no account. Only your Tailscale devices.
 
 It is a web app that you add to your home screen. You do not need an app store.
@@ -26,19 +28,19 @@ It is a web app that you add to your home screen. You do not need an app store.
 <table>
   <tr>
     <td align="center" width="25%">
-      <picture><source media="(prefers-color-scheme: dark)" srcset="docs/readme/inbox-dark.webp"><img src="docs/readme/inbox-light.webp" alt="Inbox with one row for each space"></picture>
-      <br><b>Inbox</b><br><sub>Every space by state</sub>
+      <picture><source media="(prefers-color-scheme: dark)" srcset="docs/readme/inbox-dark.webp"><img src="docs/readme/inbox-light.webp" alt="Unified inbox showing spaces, bots, latest reports, and bottom dock"></picture>
+      <br><b>Inbox</b><br><sub>Spaces, bots, and reports</sub>
     </td>
     <td align="center" width="25%">
-      <picture><source media="(prefers-color-scheme: dark)" srcset="docs/readme/space-dark.webp"><img src="docs/readme/space-light.webp" alt="A space with its lead and three agents"></picture>
-      <br><b>Spaces</b><br><sub>Lead first, then agents</sub>
+      <picture><source media="(prefers-color-scheme: dark)" srcset="docs/readme/reader-dark.webp"><img src="docs/readme/reader-light.webp" alt="Clean Reader view with structured hc worker card, bullet list, and Esc Reply Mic footer"></picture>
+      <br><b>Clean Reader</b><br><sub>Readable output, 1-tap TTY</sub>
     </td>
     <td align="center" width="25%">
-      <picture><source media="(prefers-color-scheme: dark)" srcset="docs/readme/voice-dark.webp"><img src="docs/readme/voice-light.webp" alt="A dictated reply over a live terminal"></picture>
-      <br><b>Voice</b><br><sub>Speak, check, send</sub>
+      <picture><source media="(prefers-color-scheme: dark)" srcset="docs/readme/voice-dark.webp"><img src="docs/readme/voice-light.webp" alt="Unified voice and photo compose sheet over a live thread"></picture>
+      <br><b>Voice &amp; Compose</b><br><sub>Dictate, attach, or paste</sub>
     </td>
     <td align="center" width="25%">
-      <picture><source media="(prefers-color-scheme: dark)" srcset="docs/readme/report-dark.webp"><img src="docs/readme/report-light.webp" alt="An HTML report with a speed chart"></picture>
+      <picture><source media="(prefers-color-scheme: dark)" srcset="docs/readme/report-dark.webp"><img src="docs/readme/report-light.webp" alt="Rendered HTML report with speed bars under a fixed top header"></picture>
       <br><b>Reports</b><br><sub>Agent reports, rendered</sub>
     </td>
   </tr>
@@ -46,7 +48,7 @@ It is a web app that you add to your home screen. You do not need an app store.
 
 ## Works with your desktop
 
-The phone and your computer show the same agents. herdr-mobile reads the live state from `herdr-core` on your computer, so spaces, terminals, and read and pinned marks are the same in the [Herdr desktop app](https://github.com/herdrdev/herdr-app) and on your phone. Start a task at your desk, reply from the couch, and continue at your desk.
+The phone and your computer show the same agents. herdr-mobile reads live state from `herdr-core` on your computer, so spaces, terminals, and read marks stay in sync with the [Herdr desktop app](https://github.com/herdrdev/herdr-app). Start a task at your desk, reply from your phone, and continue at your desk.
 
 ## Quick start
 
@@ -67,7 +69,7 @@ Open `https://<machine>.<tailnet>.ts.net:9443` on your phone, then **Share › A
 
 - The [Herdr desktop app](https://github.com/herdrdev/herdr-app) (`herdr-app`) adds **new space** and **close**. Without it, these controls do not show.
 - [Hex](https://github.com/anomalyco/hex) with Labs › Transcribe files on, and `ffmpeg`, add dictation. Without them, the mic does not show.
-- Reports are built in and need no other server. The app lists the files in the folders of `HM_REPORT_ROOTS` (default `~/reports`). Optionally set `HM_FOLIO_URL` (for example `http://127.0.0.1:7795`) to read reports from a local [Folio](https://github.com/StefMVP/folio) HTTP API, falling back to `HM_REPORT_ROOTS` if unreachable.
+- Reports are built in and need no other server. The app lists files under `HM_REPORT_ROOTS` (default `~/reports`). Optionally set `HM_FOLIO_URL` (for example `http://127.0.0.1:7795`) to read reports from a local [Folio](https://github.com/StefMVP/folio) HTTP API, falling back to `HM_REPORT_ROOTS` if unreachable.
 
 </details>
 
@@ -77,7 +79,7 @@ Open `https://<machine>.<tailnet>.ts.net:9443` on your phone, then **Share › A
 bun install && bun run build && bun scripts/demo.ts   # sample data on http://127.0.0.1:7799
 ```
 
-Open it at phone size in your browser's device mode. `HM_DEMO_TICK=50` also sends the state every 50 ms, like busy agents.
+Open it at phone size in your browser's device mode. `HM_DEMO_TICK=50` also sends state updates every 50 ms, like busy agents.
 
 ## Compared with other tools
 
@@ -98,19 +100,21 @@ Not for Herdr:
 | [Happy Coder](https://github.com/slopus/happy) | Claude Code, Codex and more | App Store, Google Play | Happy relay server |
 | [T3 Code](https://github.com/pingdotgg/t3code) | Claude Code, Codex, OpenCode and more | App Store, Google Play, web | LAN, Tailscale or T3 Connect |
 
-Use herdr-mobile when you use Herdr and want voice replies, reports and no app store. Use a store app when you need push alerts. Use a tool from the second table when you do not use Herdr.
+Use herdr-mobile when you use Herdr and want Clean Reader, voice replies, reports, and no app store. Use a store app when you need push alerts. Use a tool from the second table when you do not use Herdr.
 
 ## Configure
 
-Put the settings in `~/.config/herdr-mobile/env`. The server does not start without the first two.
+Put settings in `~/.config/herdr-mobile/env`. The server does not start without the first two.
 
 ```sh
-HM_ALLOWED_LOGINS=you@example.com          # required: Tailscale logins
-HM_ALLOWED_DEVICES=desk,my-phone           # required: Tailscale device names
-HM_REPORT_ROOTS=~/reports:~/code/*/reports # report folders; "*" matches one folder level (default ~/reports)
-HM_FOLIO_URL=http://127.0.0.1:7795         # optional: delegate reports to Folio HTTP API (falls back to HM_REPORT_ROOTS)
-HM_PROJECT_DIRS=~/code                     # project folder roots for New space search (default ~)
-HM_HOME_FILES=1                            # open home-folder file paths that agents print (default off)
+HM_ALLOWED_LOGINS=you@example.com              # required: Tailscale logins
+HM_ALLOWED_DEVICES=desk,my-phone               # required: Tailscale device names
+HM_DEFAULT_NOTIFICATIONS=off                   # optional: off | all (default off)
+HM_DEFAULT_TERMINAL_VIEW=clean                 # optional: clean | tty (default clean)
+HM_REPORT_ROOTS=~/reports:~/code/*/reports     # report folders; "*" matches one folder level
+HM_FOLIO_URL=http://127.0.0.1:7795             # optional: Folio HTTP API (falls back to HM_REPORT_ROOTS)
+HM_PROJECT_DIRS=~/code                         # project folder roots for New space search (default ~)
+HM_HOME_FILES=1                                # open home-folder file paths that agents print (default off)
 HM_LINK_PREFIXES=http://localhost:8766/files/  # optional: URL prefixes that also point at home files
 HM_PORT=7791
 ```
@@ -118,14 +122,11 @@ HM_PORT=7791
 <details>
 <summary><b>How each screen works</b></summary>
 
-- **Inbox.** Agents that report status, in this order: pinned, needs you, done, working, idle. **Leads** (the default) shows one row for each space. **All agents** shows every agent. The lead of a space has `herdr.role=lead` or `herdr.role=coordinator`; without either label, the lead is the first pane of the first tab. Swipe right to mark read or unread, swipe left to send Esc, hold for more actions.
-- **Bots.** Bot spaces (made by `herdr-bot`) are not in the inbox or the spaces list. The **Bots** tab shows each bot with its newest summary; a tap opens its lead and marks it read. The app reads `~/.local/share/herdr-bots/state.json` (`HM_BOTS_STATE`).
-- **Spaces.** The lead first, then the other terminals. Each row shows the newest text from the agent, the git branch, and a spinner or the time of the last change.
-- **Terminal.** The live terminal (xterm.js) with a key bar. **Write** sends text and photos as one paste. The mic in **Write** dictates text.
-- **Reports.** HTML, Markdown, PDF and image files under the report folders, newest first. Search, or show the last 2 hours, 24 hours or all. Pull down to scan again.
-- **New and close.** Make a space (a folder and an agent), close a terminal, or close a space. Closing the last terminal of a space closes the space.
-
-Seen and pinned state use the `herdr.seen` and `herdr.pinned` labels, so the desktop app and this app agree.
+- **Inbox.** Shows spaces ordered by live activity, followed by bots (read from `~/.local/share/herdr-bots/state.json` or `HM_BOTS_STATE`) and your most recent reports. Tap any space to open its lead terminal. Swipe right to toggle read state; swipe left to send Esc.
+- **Clean Reader &amp; Raw TTY.** Agent sessions open in Clean Reader with structured `<hc>` worker cards, wrapped Markdown lists, progressive scrollback (`Load earlier` up to 5,000 lines), and an **Esc / Reply / Mic** footer. Tap **TTY** in the header to switch to the full `xterm.js` terminal with key bar.
+- **Voice Dispatch &amp; Compose.** Tap **Speak** on the bottom dock to start or route a task by voice, text, photo, or clipboard paste. Tap the mic inside a thread to reply with the same toolbar. Tap outside any sheet to dismiss.
+- **Reports.** HTML, Markdown, PDF, and image files under your configured roots or Folio API, newest first. Filter by search or time window.
+- **New space &amp; Settings.** Create a space from recent or project folders (`+`), switch theme, default view (`Clean` or `TTY`), text size, or notification mode in Settings.
 
 </details>
 
@@ -141,8 +142,8 @@ Seen and pinned state use the `herdr.seen` and `herdr.pinned` labels, so the des
 ## Develop
 
 ```sh
-bun run check                                   # types, lints and unit tests
-scripts/deploy.sh                               # after a merge: build, restart, check the served build
+bun run check                                       # types, lints and unit tests
+scripts/deploy.sh                                   # after a merge: build, restart, check the served build
 bun test/e2e/stagehand.ts <url> <terminal> /tmp/hm-e2e
 bun scripts/demo.ts & bun scripts/readme-media.ts   # README images from the demo (needs ImageMagick, ffmpeg)
 ```
