@@ -1,0 +1,13 @@
+diff --git i/shared/reader-history.ts w/shared/reader-history.ts
+index b36aa5a..5d5d9b3 100644
+--- i/shared/reader-history.ts
++++ w/shared/reader-history.ts
+@@ -105,7 +105,7 @@ export function settleHistoryLoad(
+       stepIndex: state.prevStepIndex,
+       lines: state.prevLines,
+       reachedStart: false,
+-      availability: { kind: "cooldown", until: now + FAILED_STITCH_COOLDOWN_MS },
++      availability: { kind: "available" },
+     };
+   }
+ 

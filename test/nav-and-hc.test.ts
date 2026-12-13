@@ -85,24 +85,31 @@ describe("NavState and TouchRedrawPhase", () => {
 });
 
 describe("HistoryDepthState", () => {
-  test("steps through 600 -> 1500 -> 3000 -> 5000 and stops when history stops growing", () => {
+  test("starts at screen-only lines=0, steps lazily 300 -> 900 -> 2000 -> 5000, and applies cooldown/exhaustion cleanly", () => {
     let h = createHistoryDepthState();
     expect(h.lines).toBe(READER_HISTORY_STEPS[0]);
-    expect(canLoadEarlierHistory(h)).toBe(true);
+    expect(h.lines).toBe(0);
+    expect(canLoadEarlierHistory(h, 1000)).toBe(true);
 
-    h = requestEarlierHistory(h, 4000);
-    expect(h).toEqual({ kind: "loading_older", stepIndex: 1, lines: 1500, prevRawLen: 4000 });
-    expect(canLoadEarlierHistory(h)).toBe(false);
+    h = requestEarlierHistory(h, 4000, 1000);
+    expect(h).toEqual({ kind: "loading_older", stepIndex: 1, lines: 300, prevStepIndex: 0, prevLines: 0, prevRawLen: 4000 });
+    expect(canLoadEarlierHistory(h, 1000)).toBe(false);
 
-    h = settleHistoryLoad(h, 9000);
-    expect(h).toEqual({ kind: "ready", stepIndex: 1, lines: 1500, reachedStart: false });
-    expect(canLoadEarlierHistory(h)).toBe(true);
+    h = settleHistoryLoad(h, 9000, { how: "stitched", complete: true, now: 1200 });
+    expect(h).toEqual({
+      kind: "ready",
+      stepIndex: 1,
+      lines: 300,
+      reachedStart: false,
+      availability: { kind: "available" },
+    });
+    expect(canLoadEarlierHistory(h, 1200)).toBe(true);
 
-    // If requesting more lines returns no additional bytes, we hit the start of scrollback.
-    h = requestEarlierHistory(h, 9000);
-    h = settleHistoryLoad(h, 9000);
+    // If requesting more lines returns complete=true with no additional bytes, we hit the start of scrollback.
+    h = requestEarlierHistory(h, 9000, 1300);
+    h = settleHistoryLoad(h, 9000, { how: "stitched", complete: true, now: 1400 });
     expect(h.kind === "ready" && h.reachedStart).toBe(true);
-    expect(canLoadEarlierHistory(h)).toBe(false);
+    expect(canLoadEarlierHistory(h, 1400)).toBe(false);
   });
 });
 

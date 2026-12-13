@@ -118,6 +118,8 @@ export function stripAnsi(raw: string): string {
 
 const RULE_ONLY = /^[\s─━═╌╍┄┅┈┉\-_=~•·┌┐└┘├┤┬┴┼╭╮╰╯┃│▀▄█░▒▓]+$/;
 const CLAUDE_BANNER = /^[▐▝▜█▛▀\s]+(?:Claude Code|Opus|Sonnet|Haiku|~\/|\/)/;
+const AGY_BANNER = /^(?:▄▀▀▄|▀▀▀▀▀▀|▀▀▀▀▀▀▀▀|▄▀▀\s+▀▀▄)\s+(?:Antigravity CLI|Gemini\s|Claude\s|~\/|\/|\S+@\S+)/;
+const AGY_COMPOSER_HINT = /^>\s+(?:Accept-edits|Plan|Auto|Safe)\s+mode:/i;
 const NUMBERED_DIFF = /^\s*\d+\s+[+-]/;
 const NUMBERED_LINE = /^\s*\d+\s+\S/;
 const PLUS_DIFF = /^\s*(?:\d+\s+)?\+(?:\s|\S|$)/;
@@ -217,9 +219,11 @@ function isUniversalChrome(line: string, app: AgentAdapterId): boolean {
   if (/^⏵⏵\s*bypass permissions/i.test(t) || /shift\+tab to cycle/i.test(t)) return true;
   if (/^\(esc to interrupt\)$/i.test(t) || /^esc to cancel\b/i.test(t)) return true;
   if (t === "❯" || t === ">" || t === "›") return true;
-  if (CLAUDE_BANNER.test(t)) return true;
+  if (CLAUDE_BANNER.test(t) || AGY_BANNER.test(t) || AGY_COMPOSER_HINT.test(t)) return true;
+  if (/^Resume with -c \(or command below\):$/i.test(t) || /^agy\s+--conversation=/i.test(t)) return true;
+  if (/^New activity\s*·\s*(?:↓\s*Back to bottom|enter\/esc latest)/i.test(t)) return true;
   if (
-    /^⚠\s*weekly limit/i.test(t) ||
+    /^⚠\s*(?:Heads up,.*weekly limit|weekly limit)/i.test(t) ||
     /^⚠\s*\d+\s+warning/i.test(t) ||
     /^[›>❯]\s*(?:Ask Codex to do anything|Press up to edit queued messages)$/i.test(t) ||
     /^Press up to edit queued messages/i.test(t) ||
@@ -232,7 +236,7 @@ function isUniversalChrome(line: string, app: AgentAdapterId): boolean {
   ) {
     return true;
   }
-  if (app === "antigravity" && /accept-edits\s*·/i.test(t)) return true;
+  if (app === "antigravity" && (/accept-edits\s*·/i.test(t) || /❯\s*(?:antigravity|agy)\s*$/i.test(t))) return true;
   if (app === "opencode" && (/ctrl\+p\s+commands/i.test(t) || /tab\s+switch agent/i.test(t) || /^opencode\s+v?\d/i.test(t))) {
     return true;
   }
@@ -355,9 +359,18 @@ function parseFleetSignal(lines: readonly string[], startIdx: number): { item: E
   if (!FLEET_SIGNAL_OPEN.test(first)) return null;
   let combined = first;
   let j = startIdx;
-  while (!/\}\s*$/.test(combined) && j + 1 < lines.length && j - startIdx < 8) {
-    const nxt = lines[j + 1]!.trim();
-    if (!nxt || /^(?:▸|•|›|>|❯|─)/.test(nxt)) break;
+  // Scan up to 80 lines for multi-line fleet-signal JSON (e.g. failed job tracebacks) so they never spill into prose.
+  while (!/\}\s*$/.test(combined) && j + 1 < lines.length && j - startIdx < 80) {
+    const nxtRaw = lines[j + 1]!;
+    const nxt = nxtRaw.trim();
+    if (!nxt) {
+      // Only break on a blank line if the next non-blank line looks like a new top-level turn/action.
+      const after = lines[j + 2]?.trim() ?? "";
+      if (!after || /^(?:▸|•|●|›|>|❯|─|✻|※)/.test(after)) break;
+      j++;
+      continue;
+    }
+    if (/^(?:▸|•|●|›|>|❯|─|✻|※)/.test(nxt) && !/^\s{2,}/.test(nxtRaw)) break;
     combined = `${combined} ${nxt}`;
     j++;
   }
@@ -632,8 +645,9 @@ function parseBulletLine(line: string, allowFilledDot: boolean): ListItem | null
   const m = line.match(UNORDERED_BULLET);
   if (!m) return null;
   const marker = line.trim()[0]!;
-  if (!allowFilledDot && (marker === "•" || marker === "●")) return null;
   const spaces = m[1]!.length;
+  // In Codex, column-0 `• ` is a top-level assistant paragraph, while indented `  • ` IS a bullet list item.
+  if (!allowFilledDot && (marker === "•" || marker === "●") && spaces < 2) return null;
   const depth: 0 | 1 | 2 = spaces >= 4 ? 2 : spaces >= 2 ? 1 : 0;
   return { text: compactDisplayText(m[2]!.trim()), depth, ordered: false, marker: "•" };
 }
@@ -699,9 +713,31 @@ function parseUnified(adapter: AgentAdapterId, raw: string): ParsedTranscript {
 
   let liveProgress: LiveProgress | null = null;
   let agyBgTasks = 0;
+  let claudeBgTasks = 0;
   const queued: QueuedEntry[] = [];
   let inFence = false;
   let skipCodexFooter = false;
+
+  // Locate Claude Code's bottom composer box (`────` / `❯ ...` / `────`) so unsubmitted drafts or queued <hc>
+  // sitting inside the composer do not bounce into the transcript body as fake submitted turns.
+  let claudeComposerStart = -1;
+  let claudeComposerEnd = -1;
+  if (adapter === "claude-code") {
+    const scanFrom = Math.max(0, lines.length - 16);
+    for (let k = lines.length - 1; k >= scanFrom; k--) {
+      if (isRuleLine(lines[k]!) && lines[k]!.trim().length >= 8) {
+        if (claudeComposerEnd === -1) {
+          claudeComposerEnd = k;
+        } else {
+          const between = lines.slice(k + 1, claudeComposerEnd).map((x) => x.trim()).filter(Boolean);
+          if (between.length > 0 && /^❯(?:\s|$)/.test(between[0]!)) {
+            claudeComposerStart = k;
+          }
+          break;
+        }
+      }
+    }
+  }
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i]!;
@@ -740,14 +776,89 @@ function parseUnified(adapter: AgentAdapterId, raw: string): ParsedTranscript {
       }
     }
     if (adapter === "claude-code") {
+      // Composer box at bottom of Claude Code screen: extract queued <hc> or skip empty prompt box.
+      if (claudeComposerStart >= 0 && i >= claudeComposerStart && i <= claudeComposerEnd) {
+        if (/^❯\s*<hc\b/i.test(t)) {
+          const hcBox = consumeHcMessage(lines.slice(0, claudeComposerEnd), i);
+          if (hcBox) {
+            const who = [hcBox.message.fromId, hcBox.message.fromName].filter(Boolean).join(" ");
+            queued.push({
+              source: "worker",
+              text: `${who}: ${hcBox.message.body}`,
+              shortcut: "enter",
+            });
+            i = claudeComposerEnd;
+            continue;
+          }
+        }
+        continue;
+      }
+      // `※ recap: ... (disable recaps in /config)` ephemeral summary chrome
+      if (/^※\s*recap:/i.test(t)) {
+        let j = i;
+        while (j + 1 < lines.length && j - i < 8) {
+          const nxtRaw = lines[j + 1]!;
+          const nxt = nxtRaw.trim();
+          if (!nxt || /^(?:●|✻|❯|─|Update available|⏵)/.test(nxt)) break;
+          if (/^\s{2,}\S/.test(nxtRaw) || /\(disable recaps/i.test(nxt)) {
+            j++;
+            if (/\(disable recaps/i.test(nxt)) break;
+            continue;
+          }
+          break;
+        }
+        i = j;
+        continue;
+      }
+      // `● main` / `◯ fork ...` Claude Code background fork footer
+      if (/^●\s+main\s*$/.test(t) && i + 1 < lines.length && /^[◯○◐●]\s+fork\b/.test(lines[i + 1]!.trim())) {
+        let j = i;
+        while (j + 1 < lines.length && /^[◯○◐●]\s+\S/.test(lines[j + 1]!.trim())) {
+          claudeBgTasks++;
+          j++;
+        }
+        i = j;
+        continue;
+      }
+      // Standalone transient live status line (`Running 1 shell command…`, `Running 2 bash commands…`)
+      const claudeRunning = t.match(/^Running\s+\d+\s+(?:shell|bash|background)?\s*(?:command|tool|agent)s?…$/i);
+      if (claudeRunning) {
+        if (!liveProgress) {
+          liveProgress = {
+            phase: "working",
+            label: compactDisplayText(t),
+            elapsed: null,
+            bgCount: claudeBgTasks,
+            tokens: null,
+            steps: [],
+          };
+        }
+        continue;
+      }
       const claudeLive = parseClaudeLive(t);
       if (claudeLive) {
         liveProgress = claudeLive;
         continue;
       }
-      const claudeDone = t.match(/^[✻*]\s+[\p{L}]+ed\s+for\s+([^·—]+)(?:[·—]\s*done\s+.+)?$/iu);
+      const claudeDone = t.match(/^[✻*]\s+[\p{L}]+ed\s+for\s+([^·—]+)(?:[·—]\s*.+)?$/iu);
       if (claudeDone) {
+        const shellsStill = t.match(/(\d+)\s+shells?\s+still\s+running/i);
+        if (shellsStill) claudeBgTasks = Math.max(claudeBgTasks, Number(shellsStill[1]));
         pendingBurst.push({ kind: "thought", glyph: "○", label: `Worked ${claudeDone[1]!.trim()}` });
+        flushBurst();
+        continue;
+      }
+    }
+    if (adapter === "codex") {
+      // Codex turn duration / context compaction metadata -> calm dim thought item
+      const codexWorked = t.match(/^(?:▸\s*)?Worked\s+for\s+([^•·]+?)(?:\s*[•·]\s*\d+:\d+\s*[AP]M)?$/i);
+      if (codexWorked) {
+        pendingBurst.push({ kind: "thought", glyph: "○", label: `Worked ${codexWorked[1]!.trim()}` });
+        flushBurst();
+        continue;
+      }
+      if (/^Context\s+compacted\b/i.test(t)) {
+        pendingBurst.push({ kind: "thought", glyph: "○", label: compactDisplayText(t) });
         flushBurst();
         continue;
       }
@@ -769,6 +880,10 @@ function parseUnified(adapter: AgentAdapterId, raw: string): ParsedTranscript {
       if (adapter === "antigravity") {
         const taskCount = t.match(/(\d+)\s+task\(s\)/i);
         if (taskCount) agyBgTasks = Math.max(agyBgTasks, Number(taskCount[1]));
+      }
+      if (adapter === "claude-code") {
+        const shellCount = t.match(/(\d+)\s+shells?\b/i);
+        if (shellCount) claudeBgTasks = Math.max(claudeBgTasks, Number(shellCount[1]));
       }
       if (adapter === "codex" && /weekly limit|Ask Codex|for agents|GPT-/i.test(t)) {
         skipCodexFooter = true;
@@ -937,6 +1052,45 @@ function parseUnified(adapter: AgentAdapterId, raw: string): ParsedTranscript {
       continue;
     }
 
+    // 10b. Claude Code generic tool call (`● <Description>\n  ⎿  $ <cmd> / Running… / output`)
+    // Keeps in-flight and completed Claude tool calls as compact 1-line burst items instead of leaking
+    // wrapped commands into prose and bouncing when Claude collapses them into `Ran N shell commands`.
+    if (adapter === "claude-code" && /^●\s+\S/.test(t) && i + 1 < lines.length && /^\s*[⎿└]\s+/.test(lines[i + 1]!)) {
+      const desc = compactDisplayText(t.replace(/^●\s+/, "").trim());
+      const subDetails: string[] = [];
+      let isInFlight = false;
+      while (i + 1 < lines.length) {
+        const nxtRaw = lines[i + 1]!;
+        const nt = nxtRaw.trim();
+        if (!nt) break;
+        if (/^[⎿└]\s+/.test(nt)) {
+          const cleanSub = compactDisplayText(nt.replace(/^[⎿└]\s+/, ""));
+          if (/^Running(?:…|\.\.\.)?$/i.test(cleanSub)) isInFlight = true;
+          else subDetails.push(cleanSub);
+          i++;
+          continue;
+        }
+        // Absorb wrapped continuation lines of a `⎿` tool command/output (indented >= 4 spaces).
+        if (/^\s{4,}\S/.test(nxtRaw) && !/^[●•○▸►✻✽·✢✳✶※❯>›─┌│└]/.test(nt)) {
+          if (subDetails.length) subDetails[subDetails.length - 1] += ` ${compactDisplayText(nt)}`;
+          else subDetails.push(compactDisplayText(nt));
+          i++;
+          continue;
+        }
+        break;
+      }
+      if (isInFlight) {
+        pendingBurst.push({ kind: "running", label: `Running ${desc.length > 82 ? `${desc.slice(0, 81)}…` : desc}` });
+      } else {
+        const detail = subDetails.length ? subDetails.join("\n") : undefined;
+        const hasKnownVerb = /^(?:Ran|Running|Explored|Edited|Editing|Read|Reading|Updated|Wrote|Writing|Searched|Searching|Checked|Checking|Bash|Glob|Grep|Task|WebFetch|Fetch)\b/i.test(desc);
+        const rawLabel = hasKnownVerb ? desc : `Ran ${desc}`;
+        const label = rawLabel.length > 92 ? `${rawLabel.slice(0, 91)}…` : rawLabel;
+        pendingBurst.push(classifyActionLine(`● ${label}`, detail));
+      }
+      continue;
+    }
+
     // 11. User prompts (`› `, `❯ `, `> `)
     const promptPrefix = adapter === "codex" ? /^›\s+(.+)$/ : adapter === "antigravity" ? /^>\s+(.+)$/ : /^[❯>]\s+(.+)$/;
     const pm = t.match(promptPrefix);
@@ -981,9 +1135,15 @@ function parseUnified(adapter: AgentAdapterId, raw: string): ParsedTranscript {
     if (isAction) {
       const subDetails: string[] = [];
       while (i + 1 < lines.length) {
-        const nt = lines[i + 1]!.trim();
+        const nxtRaw = lines[i + 1]!;
+        const nt = nxtRaw.trim();
         if (/^[⎿└]\s+/.test(nt)) {
           subDetails.push(compactDisplayText(nt.replace(/^[⎿└]\s+/, "")));
+          i++;
+          continue;
+        }
+        if (subDetails.length > 0 && /^\s{4,}\S/.test(nxtRaw) && !/^[●•○▸►✻✽·✢✳✶※❯>›─┌│└]/.test(nt)) {
+          subDetails[subDetails.length - 1] += ` ${compactDisplayText(nt)}`;
           i++;
           continue;
         }
@@ -1057,10 +1217,11 @@ function parseUnified(adapter: AgentAdapterId, raw: string): ParsedTranscript {
 
   flushBurst();
 
-  if (agyBgTasks > 0) {
+  const bgTasks = Math.max(agyBgTasks, claudeBgTasks);
+  if (bgTasks > 0) {
     if (liveProgress) {
-      liveProgress = { ...liveProgress, bgCount: Math.max(liveProgress.bgCount, agyBgTasks) };
-    } else {
+      liveProgress = { ...liveProgress, bgCount: Math.max(liveProgress.bgCount, bgTasks) };
+    } else if (agyBgTasks > 0) {
       liveProgress = {
         phase: "working",
         label: "Running",

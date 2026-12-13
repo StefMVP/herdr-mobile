@@ -4,8 +4,9 @@ import type { TerminalViewMode } from "./notifications.ts";
 export type AgentAdapterId = "codex" | "claude-code" | "antigravity" | "opencode";
 
 export type ResolvedTerminalView =
-  | { kind: "clean"; adapter: AgentAdapterId }
-  | { kind: "tty"; reason: "user_setting" | "session_override" | "non_agent" };
+  | { readonly kind: "resolving" }
+  | { readonly kind: "clean"; readonly adapter: AgentAdapterId }
+  | { readonly kind: "tty"; readonly reason: "user_setting" | "session_override" | "non_agent" };
 
 export function detectAgentAdapter(app: string | null): AgentAdapterId | null {
   if (!app || !app.trim()) return null;
@@ -16,12 +17,19 @@ export function detectAgentAdapter(app: string | null): AgentAdapterId | null {
   return null;
 }
 
-/** Resolve whether a terminal opens in Clean Reader or Raw TTY. Plain shells always resolve to TTY. */
+/**
+ * Resolve whether a terminal opens in Clean Reader, Raw TTY, or waits while state hydrates.
+ * Plain shells always resolve to TTY once terminal metadata is known.
+ */
 export function resolveTerminalView(
   app: string | null,
   setting: TerminalViewMode,
   override: TerminalViewMode | null,
+  terminalKnown = true,
 ): ResolvedTerminalView {
+  if (!terminalKnown && override === null) {
+    return { kind: "resolving" };
+  }
   const adapter = detectAgentAdapter(app);
   if (!adapter) {
     return { kind: "tty", reason: "non_agent" };

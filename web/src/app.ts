@@ -1170,6 +1170,18 @@ function viewTerm(r: Route) {
   let mountGen = 0;
   let closed = false;
   let lastSeen = -1;
+  let prefetchedRead: { addr: string; promise: Promise<Response> } | null = null;
+  const startPrefetch = (addr: string) => {
+    if (!prefetchedRead || prefetchedRead.addr !== addr) {
+      prefetchedRead = {
+        addr,
+        promise: fetch(`/api/read?t=${encodeURIComponent(addr)}&lines=0`, { cache: "no-store" }),
+      };
+    }
+    return prefetchedRead.promise;
+  };
+  const metaOf = (t: T | undefined) =>
+    t ? { st: t.st, phase: t.phase ?? null, turn: t.turn, changed: t.changed, active: t.active, peek: t.peek } : null;
 
   const panesOf = (t: T) => {
     const { tab } = placeOf(S, t);
@@ -1195,7 +1207,17 @@ function viewTerm(r: Route) {
     if (closed) return;
     const t = findTerm(key);
     const curSettings = settings();
-    const resolved = resolveTerminalView(t?.app ?? null, curSettings.terminalView, sessionOverride);
+    const resolved = resolveTerminalView(t?.app ?? null, curSettings.terminalView, sessionOverride, Boolean(t) || S.up);
+
+    if (resolved.kind === "resolving") {
+      vmodeBtn.hidden = true;
+      kbEl.hidden = true;
+      if (curSettings.terminalView === "clean") {
+        startPrefetch(key);
+        void import("./reader.ts");
+      }
+      return;
+    }
 
     if (resolved.kind === "clean") {
       vmodeBtn.hidden = false;
@@ -1211,7 +1233,7 @@ function viewTerm(r: Route) {
 
     const nextKey = resolved.kind === "clean" ? `clean:${resolved.adapter}` : "tty";
     if (nextKey === activeViewKey) {
-      reader?.notifyStateChange();
+      reader?.notifyStateChange(metaOf(t));
       return;
     }
     activeViewKey = nextKey;
@@ -1225,10 +1247,13 @@ function viewTerm(r: Route) {
       kbEl.hidden = true;
       tbEl.classList.remove("wide");
       tbEl.innerHTML = `<div class="tnote" id="note">Loading…</div>`;
+      const addr = t?.a ?? key;
+      const pendingRead = startPrefetch(addr);
+      prefetchedRead = null;
       void import("./reader.ts").then(({ openReader }) => {
         if (closed || gen !== mountGen) return;
         const cur = findTerm(key);
-        reader = openReader(tbEl, cur?.a ?? key, {
+        reader = openReader(tbEl, cur?.a ?? addr, {
           adapter: resolved.adapter,
           links: linkPattern(ME),
           esc,
@@ -1238,6 +1263,8 @@ function viewTerm(r: Route) {
           onCompose: openQuickCompose,
           canDictate: ME.features.dictate,
           icons: { mic: I.mic },
+          initialMeta: metaOf(cur ?? t),
+          prefetchedRead: pendingRead,
         });
       });
       return;

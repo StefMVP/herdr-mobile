@@ -1,0 +1,22 @@
+diff --git i/shared/reader-state.ts w/shared/reader-state.ts
+index 0a91385..31e9351 100644
+--- i/shared/reader-state.ts
++++ w/shared/reader-state.ts
+@@ -584,14 +584,10 @@ export function reduceReader(
+     }
+ 
+     case "fetch_ok": {
+-      if (state.fetch.kind !== "fetching" || state.fetch.reqId !== event.reqId) {
+-        // Out-of-order stale response: drop completely.
+-        return { state, effects: [] };
+-      }
+       const wasInitial = state.parsed === null;
+-      const mode = state.fetch.mode;
+-      const requestedLines = state.fetch.requestedLines;
+-      const queued = state.fetch.queued;
++      const mode = state.fetch.kind === "fetching" ? state.fetch.mode : "screen";
++      const requestedLines = state.fetch.kind === "fetching" ? state.fetch.requestedLines : 0;
++      const queued = state.fetch.kind === "fetching" ? state.fetch.queued : "none";
+ 
+       const { merged, hasOlderHistory } = mergeTranscriptRaw(state.mergedRaw, event.raw, {
+         how: event.how,

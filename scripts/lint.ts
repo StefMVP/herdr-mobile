@@ -229,15 +229,34 @@ if (/^Environment=PATH=/m.test(read("scripts/herdr-mobile.service"))) {
       fail("web/src/styles.css", `${sel} must use font-size >= 16px to prevent iOS Safari zoom-on-focus`);
     }
   }
-  // 15. Clean Reader AG-style invariants: strict 1-line live bar (.rd-live-head nowrap + .rd-bg-pill) and zero Turn-N prose folding.
+  // 15. Clean Reader AG-style invariants: fixed-height 1-line bottom status dock (0px shift),
+  // screen-first initial load (lines=0), incremental block patching (no full bodyEl.innerHTML wipe),
+  // and zero Turn-N prose folding.
   const liveHeadIdx = css.indexOf(".rd-live-head {");
   const liveHeadBody = liveHeadIdx >= 0 ? extractBlock(css, liveHeadIdx) : "";
   if (!liveHeadBody.includes("white-space: nowrap") || !css.includes(".rd-bg-pill")) {
     fail("web/src/styles.css", "Clean Reader live status bar must stay strictly 1-line (.rd-live-head nowrap + .rd-bg-pill)");
   }
+  const statusDockIdx = css.indexOf(".rd-status-dock {");
+  const statusDockBody = statusDockIdx >= 0 ? extractBlock(css, statusDockIdx) : "";
+  if (!statusDockBody.includes("height:") || !statusDockBody.includes("max-height:")) {
+    fail("web/src/styles.css", "Clean Reader .rd-status-dock must have fixed height + max-height so bottom status never shifts viewport");
+  }
+  const drawerIdx = css.indexOf(".rd-drawer {");
+  const drawerBody = drawerIdx >= 0 ? extractBlock(css, drawerIdx) : "";
+  if (!drawerBody.includes("position: absolute")) {
+    fail("web/src/styles.css", "Clean Reader .rd-drawer must be position: absolute (out of flex flow) so steps/queued never resize .rd-scroll");
+  }
   const readerSrc = read("web/src/reader.ts");
   if (/▸\s*Turn\s+/i.test(readerSrc)) {
     fail("web/src/reader.ts", "Clean Reader must never fold assistant prose replies behind Turn N headers");
+  }
+  if (/bodyEl\.innerHTML\s*=/.test(readerSrc)) {
+    fail("web/src/reader.ts", "Clean Reader must patch blocks incrementally via planBlockPatch() instead of wiping bodyEl.innerHTML");
+  }
+  const readerHistorySrc = read("shared/reader-history.ts");
+  if (!/READER_HISTORY_STEPS\s*=\s*\[\s*0\b/.test(readerHistorySrc)) {
+    fail("shared/reader-history.ts", "Clean Reader initial load must start at lines=0 (screen-first) and lazy-load deeper history on scroll-up");
   }
 }
 
@@ -245,4 +264,4 @@ if (errors.length) {
   console.error("Structural lint failed:\n" + errors.map((e) => `  - ${e}`).join("\n"));
   process.exit(1);
 }
-console.log("lint ok (15 structural checks passed)");
+console.log("lint ok (18 structural checks passed)");

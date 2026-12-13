@@ -1,0 +1,33 @@
+diff --git i/shared/reader-state.ts w/shared/reader-state.ts
+index 0a91385..e2ef79d 100644
+--- i/shared/reader-state.ts
++++ w/shared/reader-state.ts
+@@ -398,28 +398,6 @@ export function deriveBottomStatus(
+     }
+   }
+ 
+-  // 3. Anti-flicker hysteresis: if terminal is still working OR within brief repaint grace window,
+-  // hold the calm single-line working state instead of flashing to Ready and back.
+-  if (activity === "working" || activity === "waiting") {
+-    if (prev.kind === "working") {
+-      return { ...prev, queued, holdUntil: now + READER_TIMINGS.liveHoldMs };
+-    }
+-    if (prev.kind === "waiting") {
+-      return { ...prev, queued, holdUntil: now + READER_TIMINGS.liveHoldMs };
+-    }
+-    return activity === "waiting"
+-      ? { kind: "waiting", label: "Waiting", elapsed: null, bgCount: 0, queued, holdUntil: now + READER_TIMINGS.liveHoldMs }
+-      : { kind: "working", label: "Working", elapsed: null, bgCount: 0, tokens: null, steps: [], queued, holdUntil: now + READER_TIMINGS.liveHoldMs };
+-  }
+-
+-  if (
+-    activity === "unknown" &&
+-    (prev.kind === "working" || prev.kind === "waiting") &&
+-    now < prev.holdUntil
+-  ) {
+-    return { ...prev, queued };
+-  }
+-
+   if (activity === "blocked") {
+     return {
+       kind: "attention",

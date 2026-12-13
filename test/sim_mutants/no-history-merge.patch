@@ -1,0 +1,103 @@
+diff --git i/shared/reader-state.ts w/shared/reader-state.ts
+index 0a91385..1e8a67e 100644
+--- i/shared/reader-state.ts
++++ w/shared/reader-state.ts
+@@ -236,98 +236,6 @@ export function mergeTranscriptRaw(
+     }
+   }
+ 
+-  const prevLines = prevRaw.split("\n");
+-  const nextLines = incomingClean.split("\n");
+-
+-  // If incoming is already longer than prev and covers the whole buffer (e.g. normal-screen terminal growing),
+-  // check if prev's early lines are already present in incoming.
+-  const prevNorm = prevLines.map(normalizeAnchorLine);
+-  const nextNorm = nextLines.map(normalizeAnchorLine);
+-
+-  // Collect stable non-chrome candidate indices from the top half of incoming screen.
+-  const nextCandidates: number[] = [];
+-  for (let j = 0; j < nextLines.length; j++) {
+-    const n = nextNorm[j]!;
+-    if (n.length >= 6 && !isLiveFooterOrChromeLine(n)) {
+-      nextCandidates.push(j);
+-      if (nextCandidates.length >= 30) break;
+-    }
+-  }
+-
+-  // Try matching a 3-line, 2-line, then 1-line (len >= 18) anchor from the earliest stable lines in incoming
+-  // against the LAST matching occurrence in prevLines (preferring the tail of history).
+-  for (const runLen of [3, 2, 1] as const) {
+-    const minChars = runLen === 1 ? 18 : 6;
+-    for (let c = 0; c <= nextCandidates.length - runLen; c++) {
+-      const startNext = nextCandidates[c]!;
+-      const sig: string[] = [];
+-      let valid = true;
+-      for (let k = 0; k < runLen; k++) {
+-        const s = nextNorm[nextCandidates[c + k]!]!;
+-        if (s.length < minChars) {
+-          valid = false;
+-          break;
+-        }
+-        sig.push(s);
+-      }
+-      if (!valid) continue;
+-
+-      // Scan prevLines backwards to find the newest occurrence of this anchor sequence.
+-      for (let i = prevLines.length - 1; i >= 0; i--) {
+-        if (prevNorm[i] !== sig[0]) continue;
+-        let ok = true;
+-        if (runLen > 1) {
+-          let pCursor = i;
+-          for (let k = 1; k < runLen; k++) {
+-            let found = false;
+-            const limit = Math.min(prevLines.length - 1, pCursor + 6);
+-            for (let p = pCursor + 1; p <= limit; p++) {
+-              if (prevNorm[p] === sig[k]) {
+-                pCursor = p;
+-                found = true;
+-                break;
+-              }
+-            }
+-            if (!found) {
+-              ok = false;
+-              break;
+-            }
+-          }
+-        }
+-        if (ok) {
+-          // Stitch: keep everything in prev strictly BEFORE index `i`, then incoming from `startNext` onward!
+-          const prefix = prevLines.slice(0, i);
+-          const suffix = nextLines.slice(startNext);
+-          const combined = prefix.length ? [...prefix, ...suffix] : suffix;
+-          const bounded =
+-            combined.length > READER_TIMINGS.maxMergedLines
+-              ? combined.slice(combined.length - READER_TIMINGS.maxMergedLines)
+-              : combined;
+-          return {
+-            merged: bounded.join("\n"),
+-            hasOlderHistory: prefix.length > 0,
+-          };
+-        }
+-      }
+-    }
+-  }
+-
+-  // Fallback: no direct line overlap (e.g. fast output jumped > 1 full screen while working).
+-  // If we already hold significantly more lines than a single screen, preserve older history prefix
+-  // instead of collapsing 200 blocks down to 18 blocks!
+-  if (prevLines.length > nextLines.length + 12) {
+-    const keepPrefixEnd = Math.max(0, prevLines.length - Math.min(nextLines.length, 60));
+-    const combined = [...prevLines.slice(0, keepPrefixEnd), ...nextLines];
+-    const bounded =
+-      combined.length > READER_TIMINGS.maxMergedLines
+-        ? combined.slice(combined.length - READER_TIMINGS.maxMergedLines)
+-        : combined;
+-    return {
+-      merged: bounded.join("\n"),
+-      hasOlderHistory: keepPrefixEnd > 0,
+-    };
+-  }
+-
+   return { merged: incomingClean, hasOlderHistory: false };
+ }
+ 

@@ -141,9 +141,10 @@ Bun.serve<{ timer?: Timer }>({
     });
     if (p === "/api/read") {
       const tid = new URL(req.url).searchParams.get("t") ?? "t1";
-      const linesReq = Number(new URL(req.url).searchParams.get("lines") ?? "600");
+      const linesParam = new URL(req.url).searchParams.get("lines");
+      const linesReq = linesParam !== null && linesParam !== "" ? Number(linesParam) : 0;
       const term = terminals.find((x) => x.a === tid);
-      const olderPrefix = linesReq > 600
+      const olderPrefix = linesReq > 0
         ? [
             "> Earlier architecture check before checkout tests",
             "● Read 2 files, ran 1 shell command",
@@ -152,8 +153,11 @@ Bun.serve<{ timer?: Timer }>({
             "",
           ].join("\n")
         : "";
+      const how = linesReq > 0 ? "stitched" : "screen";
       if (term?.app === "codex") {
         return json({
+          how,
+          complete: true,
           text: olderPrefix + [
             "› Fix cart tax rounding and verify checkout tests",
             "",
@@ -177,7 +181,7 @@ Bun.serve<{ timer?: Timer }>({
           ].join("\n"),
         });
       }
-      return json({ text: olderPrefix + TRANSCRIPT.replace(/\x1b\[[0-9;]*m/g, "") });
+      return json({ how, complete: true, text: olderPrefix + TRANSCRIPT.replace(/\x1b\[[0-9;]*m/g, "") });
     }
     if (p === "/api/put") return json({ path: "/tmp/demo-photo.jpg" });
     if (p === "/api/dictate") return (await req.arrayBuffer(), await Bun.sleep(600), json({ text: DICTATED }));

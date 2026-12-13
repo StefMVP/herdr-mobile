@@ -342,6 +342,112 @@ describe("ClaudeTranscriptAdapter (AG-style)", () => {
       expect(edit.added).toBe(8);
     }
   });
+  test("shields live Claude tool descriptions + wrapped ⎿ commands, recaps, composer-box queued <hc>, and Running N commands lines", () => {
+    const sample = [
+      "● Assign freed Sparks to s5, s9, s4",
+      '  ⎿  $ hc send t7d7 "Lead: the Sparks are free. Retry your gated push now." 2>&1 | tail -1;',
+      '     hc send t7dc "Lead: spark4 is yours alone for the paired CPU-only NativeAOT builds."',
+      "Running 1 shell command…",
+      "· Enchanting… (5s · ↓ 451 tokens)",
+      "※ recap: Finishing tonight's catalog compaction and deploy; the rebuild is running.",
+      "  Next, swap in the new catalog and start Central. (disable recaps in /config)",
+      "────────────────────────────────────────────────────────────────",
+      '❯ <hc from="t7d7 s5-worker">Acknowledged. Waiting for pre-push check.</hc>',
+      "────────────────────────────────────────────────────────────────",
+      "  ⏵⏵ bypass permissions on · 2 shells · ↓ to manage",
+      "  ● main",
+      "  ◯ fork  Waiting for seed deploy in t7aa",
+    ].join("\n");
+    const parsed = ClaudeTranscriptAdapter.parse(sample);
+    // Wrapped tool command, recap, composer box, and fork footer must NOT leak into prose.
+    expect(parsed.blocks.filter((b) => b.kind === "text")).toHaveLength(0);
+    const burstItems = parsed.blocks.flatMap((b) => (b.kind === "burst" ? b.items : []));
+    const tool = burstItems.find((it) => it.kind === "cmd" && it.label.includes("Assign freed Sparks"));
+    expect(tool?.kind).toBe("cmd");
+    if (tool?.kind === "cmd") {
+      expect(tool.detail).toContain("hc send t7d7");
+      expect(tool.detail).toContain("hc send t7dc");
+    }
+    expect(parsed.liveProgress?.label).toBe("Enchanting");
+    // 2 shells + 1 fork = 3 background tasks
+    expect(parsed.liveProgress?.bgCount).toBe(3);
+    expect(parsed.queued).toHaveLength(1);
+    expect(parsed.queued[0]?.source).toBe("worker");
+    expect(parsed.queued[0]?.text).toContain("Acknowledged");
+  });
+});
+
+describe("Codex & Antigravity real-terminal chrome hygiene", () => {
+  test("shields 20+ line Codex [fleet-signal] tracebacks, keeps indented Codex bullets as lists, and strips New activity footer", () => {
+    const sample = [
+      '› [fleet-signal] {"kind":"event-wake","event_id":"w-9","summary":"watch w-9 (job:s3-probe-legacy) ->',
+      "  failed: .FF.FE",
+      "  ======================================================================",
+      "  ERROR: test_build_rebuilds_when_the_client_changes",
+      "  Traceback (most recent call last):",
+      '    File "/home/example/tests/test_lx_sim.py", line 598, in test_build',
+      "      cached = lx_sim.build(None, fetch=False)",
+      '    File "/home/example/scripts/lx_sim.py", line 1863, in build',
+      "      raise SimError(cached)",
+      "  ----------------------------------------------------------------------",
+      "  FAIL: test_native_export_and_cache",
+      "  AssertionError: 1 != 0 : SIM_BUILD_FAIL lx_strand_probe unavailable",
+      '  Ran 5 tests in 0.391s FAILED"}',
+      "",
+      "• Pushed c67888b on feat/s2b-bundle-profile.",
+      "  • Required terminal or full metadata profiles.",
+      "  • Enforced matching profiles.",
+      "• Understood. I’ll stay idle until you message me.",
+      "  Worked for 3s • 8:46 PM",
+      "  ⚠ Heads up, you have less than 10% of your weekly limit left. Run /status for a breakdown.",
+      "  New activity · ↓ Back to bottom · esc",
+      "› Ask Codex to do anything",
+      "  New activity · enter/esc latest · ? shortcuts",
+    ].join("\n");
+    const parsed = CodexTranscriptAdapter.parse(sample);
+    const flat = flattenBlocks(parsed.blocks);
+    expect(flat).not.toContain("SIM_BUILD_FAIL");
+    expect(flat).not.toContain("New activity");
+    expect(flat).not.toContain("weekly limit");
+    expect(flat).not.toContain("Traceback");
+    const sig = parsed.blocks
+      .flatMap((b) => (b.kind === "burst" ? b.items : []))
+      .find((it) => it.kind === "signal");
+    expect(sig?.kind === "signal" && sig.tone === "red").toBe(true);
+    const list = parsed.blocks.find((b) => b.kind === "list");
+    expect(list?.kind).toBe("list");
+    if (list?.kind === "list") {
+      expect(list.items).toHaveLength(2);
+    }
+  });
+
+  test("strips Antigravity startup ASCII banner, Accept-edits composer placeholder, and resume footer", () => {
+    const sample = [
+      "demo-app main ❯ antigravity",
+      "      ▄▀▀▄        Antigravity CLI 1.5.30",
+      "     ▀▀▀▀▀▀       dev@example.com (Google AI Ultra)",
+      "    ▀▀▀▀▀▀▀▀      Gemini 4 Neon (XHigh)",
+      "   ▄▀▀    ▀▀▄     ~/Work/demo",
+      "  ▄▀▀      ▀▀▄",
+      "────────────────────────────────────────────────────────────",
+      "> Check live stability",
+      "All gates pass cleanly.",
+      "────────────────────────────────────────────────────────────",
+      "> Accept-edits mode: file edits auto-approved (shift+tab to cycle)",
+      "────────────────────────────────────────────────────────────",
+      "Resume with -c (or command below):",
+      "agy --conversation=2a72cb68-a9c2-4d75-a3aa-f08100be1325",
+      "? for shortcuts          accept-edits · Gemini 4 Neon · xhigh",
+    ].join("\n");
+    const parsed = AgyTranscriptAdapter.parse(sample);
+    const flat = flattenBlocks(parsed.blocks);
+    expect(flat).not.toContain("Antigravity CLI");
+    expect(flat).not.toContain("Accept-edits mode");
+    expect(flat).not.toContain("agy --conversation");
+    expect(flat).not.toContain("demo-app main");
+    expect(parsed.blocks.filter((b) => b.kind === "prompt")).toHaveLength(1);
+    expect(parsed.blocks.some((b) => b.kind === "text" && b.text === "All gates pass cleanly.")).toBe(true);
+  });
 });
 
 describe("AgyTranscriptAdapter (AG-style)", () => {
@@ -439,8 +545,9 @@ describe("lastSaid Inbox triage", () => {
 });
 
 describe("resolveTerminalView & env parsers", () => {
-  test("always resolves plain shells to tty and uses setting/override for agents", () => {
-    expect(resolveTerminalView(null, "clean", null)).toEqual({ kind: "tty", reason: "non_agent" });
+  test("returns resolving before state hydrates, resolves plain shells to tty, and uses setting/override for agents", () => {
+    expect(resolveTerminalView(null, "clean", null, false)).toEqual({ kind: "resolving" });
+    expect(resolveTerminalView(null, "clean", null, true)).toEqual({ kind: "tty", reason: "non_agent" });
     expect(resolveTerminalView("bash", "clean", "clean")).toEqual({ kind: "tty", reason: "non_agent" });
     expect(resolveTerminalView("codex", "clean", null)).toEqual({ kind: "clean", adapter: "codex" });
     expect(resolveTerminalView("codex", "clean", "tty")).toEqual({ kind: "tty", reason: "session_override" });

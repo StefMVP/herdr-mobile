@@ -358,6 +358,7 @@ svg { display: block; }
 .rd-more:active { background: var(--press); }
 .rd-more:disabled { opacity: .6; }
 .rd-body { display: flex; flex-direction: column; gap: 9px; min-width: 0; max-width: 100%; }
+.rd-block { min-width: 0; max-width: 100%; }
 .rd-empty { color: var(--faint); font-size: 14px; text-align: center; padding: 28px 12px; }
 .rd-prompt { width: 100%; min-width: 0; padding: 8px 0 7px; border-top: 1px solid var(--line); color: var(--accent); font: 500 14px/1.46 var(--mono); text-align: left; overflow-wrap: anywhere; word-break: break-word; }
 .rd-prompt.open { white-space: pre-wrap; }
@@ -424,19 +425,29 @@ svg { display: block; }
 .rd-reply-foot { display: flex; justify-content: flex-end; margin-top: -5px; }
 .rd-copy { display: inline-flex; align-items: center; gap: 4px; height: 26px; padding: 0 7px; border-radius: 6px; color: var(--faint); font-size: 12px; }
 .rd-copy:active { background: var(--press); color: var(--fg); }
-.rd-jump { position: absolute; right: 14px; bottom: calc(max(6px, var(--bot) - 12px) + 76px); width: 36px; height: 36px; border-radius: 18px; background: var(--card2); border: 1px solid var(--line); color: var(--fg); display: grid; place-items: center; box-shadow: 0 4px 14px rgba(0,0,0,.28); z-index: 4; }
+.rd-jump { position: absolute; right: 14px; bottom: calc(max(6px, var(--bot) - 12px) + 98px); width: 36px; height: 36px; border-radius: 18px; background: var(--card2); border: 1px solid var(--line); color: var(--fg); display: grid; place-items: center; box-shadow: 0 4px 14px rgba(0,0,0,.28); z-index: 4; }
 .rd-jump[hidden] { display: none; }
-.rd-live { display: flex; flex-direction: column; gap: 3px; padding: 7px 14px; border-top: 1px solid var(--line); background: var(--card); font: 13.5px/1.38 var(--mono); font-variant-numeric: tabular-nums; flex: none; }
-.rd-live[hidden] { display: none; }
-.rd-live-head { display: flex; align-items: center; gap: 7px; min-width: 0; white-space: nowrap; overflow: hidden; color: var(--fg); }
-.rd-spin { width: 8px; height: 8px; border-radius: 50%; background: var(--accent); flex: none; animation: rec 1.2s ease-in-out infinite; }
+/* Antigravity-style fixed single-line bottom status dock: constant 34px height, 0px layout shift. */
+.rd-status-dock { position: relative; flex: none; height: 34px; min-height: 34px; max-height: 34px; z-index: 5; }
+.rd-live { height: 34px; min-height: 34px; max-height: 34px; display: flex; align-items: center; padding: 0 14px; border-top: 1px solid var(--line); background: var(--card); font: 13px/1 var(--mono); font-variant-numeric: tabular-nums; overflow: hidden; }
+.rd-live-head { display: flex; align-items: center; gap: 7px; width: 100%; min-width: 0; height: 22px; white-space: nowrap; overflow: hidden; color: var(--fg); }
+.rd-spin { width: 8px; height: 8px; border-radius: 50%; background: var(--accent); flex: none; }
+.rd-spin.working { background: var(--accent); animation: rec 1.2s ease-in-out infinite; }
+.rd-spin.waiting { background: var(--accent); opacity: .72; animation: rec 1.8s ease-in-out infinite; }
+.rd-spin.attention { background: var(--needs); }
+.rd-spin.idle { background: var(--faint); opacity: .65; }
+.rd-spin.dim { background: var(--faint); opacity: .55; }
 .rd-bg-pill { flex: none; display: inline-flex; align-items: center; justify-content: center; min-width: 20px; height: 18px; padding: 0 6px; border-radius: 9px; background: color-mix(in srgb, var(--accent) 20%, transparent); border: 1px solid color-mix(in srgb, var(--accent) 48%, transparent); color: var(--accent); font: 700 11.5px/1 var(--mono); }
+.rd-bg-pill[hidden], .rd-live-act[hidden], .rd-drawer[hidden] { display: none; }
 .rd-live-text { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.rd-steps { padding-left: 12px; border-left: 1px solid var(--line); margin-left: 3px; display: flex; flex-direction: column; gap: 2px; font-size: 12.5px; }
+.rd-live-act { flex: none; height: 22px; padding: 0 8px; border-radius: 7px; background: var(--card2); border: 1px solid var(--line); color: var(--accent); font: 600 11.5px/1 var(--mono); }
+.rd-live-act:active { background: var(--press); }
+/* Out-of-flow floating overlay for optional step checklist / queued items (never resizes .rd-scroll). */
+.rd-drawer { position: absolute; left: 0; right: 0; bottom: 100%; max-height: 220px; overflow-y: auto; display: flex; flex-direction: column; gap: 6px; padding: 8px 14px; border-top: 1px solid var(--line); background: var(--card); box-shadow: 0 -8px 22px rgba(0,0,0,.22); font: 12.5px/1.4 var(--mono); z-index: 6; }
+.rd-steps { padding-left: 10px; border-left: 1px solid var(--line); display: flex; flex-direction: column; gap: 3px; font-size: 12.5px; }
 .rd-step.ok, .rd-step.wait { color: var(--mut); }
 .rd-step.now { color: var(--needs); }
-.rd-queued { display: flex; flex-direction: column; gap: 3px; padding: 6px 14px; border-top: 1px solid var(--line); background: var(--card2); font: 12.5px/1.4 var(--mono); flex: none; }
-.rd-queued[hidden] { display: none; }
+.rd-qlist { display: flex; flex-direction: column; gap: 4px; }
 .rd-qrow { display: flex; align-items: center; gap: 6px; min-width: 0; }
 .rd-qi { color: var(--accent); flex: none; }
 .rd-qt { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--fg); }

@@ -1,0 +1,25 @@
+version = 1
+
+state_paths = [
+  "shared/reader-state.ts",
+  "shared/reader-history.ts",
+]
+
+[[target]]
+id = "reader-state"
+cmd = ["bun", "test/sim_reader.ts", "--seed", "{seed}"]
+sources = [
+  "shared/reader-state.ts",
+  "shared/reader-history.ts",
+  "shared/transcript.ts",
+  "shared/hc-message.ts",
+  "test/sim_reader.ts",
+]
+seeds = 8
+timeout = 30
+mutants = [
+  "test/sim_mutants/no-history-merge.patch",
+  "test/sim_mutants/no-spinner-hold.patch",
+  "test/sim_mutants/no-reqid-guard.patch",
+  "test/sim_mutants/no-stitch-cooldown.patch",
+]

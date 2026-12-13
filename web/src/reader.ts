@@ -1,25 +1,39 @@
 // Lazy-loaded Level 2 AG-Style Combined Clean Reader:
-// Open chronological prose with inline entity tinting, semantic dot-coded tool bursts with middle-rollup,
-// DiffShield expandable edits, <hc> cards, collapsible tall prompts, 1-line [N] live status + steps,
-// quiet queued lines, floating jump-to-bottom pill, and deep scrollback.
+// Fast screen-first open (lines=0, 0.2ms server), automatic lazy scroll-up history with 0px anchor drift,
+// incremental DOM block patching (zero full-tree wipes), history-preserving tail merge,
+// and an Antigravity-style fixed single-line bottom status strip (0px height shift).
 import {
-  parseTranscript,
   splitActionVerb,
   tokenizeProseEntities,
   type ActionItem,
   type AgentAdapterId,
-  type LiveProgress,
   type ParsedTranscript,
-  type QueuedEntry,
   type TranscriptBlock,
 } from "../../shared/transcript.ts";
+import { canLoadEarlierHistory } from "../../shared/reader-history.ts";
 import {
-  canLoadEarlierHistory,
-  createHistoryDepthState,
-  requestEarlierHistory,
-  settleHistoryLoad,
-  type HistoryDepthState,
-} from "../../shared/reader-history.ts";
+  READER_TIMINGS,
+  blockExpansionKey,
+  createReaderState,
+  parseReadHow,
+  planBlockPatch,
+  reduceReader,
+  statusHasDrawerContent,
+  type BottomStatusState,
+  type ReaderEffect,
+  type ReaderEvent,
+  type ReaderMachineState,
+  type TerminalActivityHint,
+} from "../../shared/reader-state.ts";
+
+export type ReaderTerminalMeta = {
+  readonly st: string | null;
+  readonly phase?: string | null;
+  readonly turn: number;
+  readonly changed: number;
+  readonly active?: number;
+  readonly peek?: string;
+};
 
 export type ReaderOpts = {
   adapter: AgentAdapterId;
@@ -31,20 +45,71 @@ export type ReaderOpts = {
   onCompose: () => void;
   canDictate: boolean;
   icons: { mic: string };
+  initialMeta?: ReaderTerminalMeta | null;
+  prefetchedRead?: Promise<Response> | null;
 };
 
 export type ReaderHandle = {
-  notifyStateChange(): void;
+  notifyStateChange(meta?: ReaderTerminalMeta | null): void;
   dispose(): void;
 };
 
-type FetchPhase =
-  | { kind: "idle" }
-  | { kind: "fetching"; queued: boolean }
-  | { kind: "disposed" };
+type CachedReaderEntry = {
+  readonly mergedRaw: string;
+  readonly parsed: ParsedTranscript;
+  readonly screenEtag: string | null;
+  readonly hasOlderHistory: boolean;
+};
+
+const READER_CACHE_MAX = 4;
+const readerCache = new Map<string, CachedReaderEntry>();
+
+export function clearReaderCache() {
+  readerCache.clear();
+}
+
+function getCachedReader(key: string): CachedReaderEntry | undefined {
+  const hit = readerCache.get(key);
+  if (!hit) return undefined;
+  readerCache.delete(key);
+  readerCache.set(key, hit);
+  return hit;
+}
+
+function setCachedReader(key: string, entry: CachedReaderEntry) {
+  readerCache.delete(key);
+  readerCache.set(key, entry);
+  while (readerCache.size > READER_CACHE_MAX) {
+    const oldest = readerCache.keys().next().value;
+    if (oldest !== undefined) readerCache.delete(oldest);
+    else break;
+  }
+}
 
 const COPY_ICON = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>`;
 const DOWN_ICON = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>`;
+
+function fnv1a(str: string): string {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return (h >>> 0).toString(36);
+}
+
+function mapActivityHint(meta: ReaderTerminalMeta | null | undefined): TerminalActivityHint {
+  if (!meta) return "unknown";
+  const p = meta.phase ?? meta.st;
+  if (p === "working" || p === "waiting" || p === "blocked" || p === "done" || p === "idle") return p;
+  if ((meta.active ?? 0) > 0) return "working";
+  return "unknown";
+}
+
+function metaFingerprint(meta: ReaderTerminalMeta | null | undefined): string {
+  if (!meta) return "";
+  return `${meta.st ?? ""}|${meta.phase ?? ""}|${meta.turn}|${meta.changed}|${meta.active ?? 0}|${meta.peek ?? ""}`;
+}
 
 function renderProse(text: string, esc: (s: unknown) => string): string {
   return tokenizeProseEntities(text)
@@ -134,7 +199,6 @@ function renderActionItem(
       const hasDetail = Boolean(it.detail);
       const open = hasDetail && expandedKeys.has(key);
       const meta = it.meta ? `<span class="rd-ameta${it.tone === "red" ? " bad" : ""}">${esc(it.meta)}</span>` : "";
-      // AG semantics: completed cmd gets green dot + amber verb; failed cmd gets red dot + amber verb
       const dotCls = it.tone === "red" ? "red" : "green";
       const row = `<span class="rd-adot ${dotCls}">●</span>${renderActionLabel(it.label, "verb", esc)}${meta}`;
       if (!hasDetail) return `<div class="rd-act cmd">${row}</div>`;
@@ -166,25 +230,51 @@ function blockCopyText(block: TranscriptBlock): string | null {
   return null;
 }
 
-function renderBlock(
+function appendCopyButtonIfReplyEnd(
+  html: string,
+  idx: number,
+  blocks: readonly TranscriptBlock[],
+  copyBuffers: Map<string, string>,
+  esc: (s: unknown) => string,
+): string {
+  const next = blocks[idx + 1];
+  if (next && (next.kind === "text" || next.kind === "list" || next.kind === "table" || next.kind === "code")) {
+    return html;
+  }
+  const collected: string[] = [];
+  for (let j = idx; j >= 0; j--) {
+    const b = blocks[j]!;
+    const txt = blockCopyText(b);
+    if (txt) collected.unshift(txt);
+    else if (b.kind === "code") collected.unshift(b.lines.join("\n"));
+    else break;
+  }
+  const full = collected.join("\n\n").trim();
+  if (full.length < 24) return html;
+  const copyKey = `c:${fnv1a(full)}:${full.length}`;
+  copyBuffers.set(copyKey, full);
+  return `${html}<div class="rd-reply-foot"><button type="button" class="rd-copy" data-copy="${esc(copyKey)}" aria-label="Copy reply">${COPY_ICON}<span>Copy</span></button></div>`;
+}
+
+function renderBlockContent(
   block: TranscriptBlock,
   idx: number,
   blocks: readonly TranscriptBlock[],
   expandedKeys: ReadonlySet<string>,
-  copyBuffers: Map<number, string>,
+  copyBuffers: Map<string, string>,
   esc: (s: unknown) => string,
 ): string {
+  const stableBase = blockExpansionKey(block, blocks.length - 1 - idx);
   switch (block.kind) {
     case "prompt": {
-      const key = `p:${idx}`;
-      const open = !block.collapsible || expandedKeys.has(key);
+      const open = !block.collapsible || expandedKeys.has(stableBase);
       if (!block.collapsible) {
         return `<div class="rd-prompt"><span class="rd-pchev">&gt;</span> ${renderProse(block.text.replace(/\n+/g, " "), esc)}</div>`;
       }
       if (!open) {
-        return `<button type="button" class="rd-prompt rd-toggle" data-toggle="${esc(key)}" aria-expanded="false"><span class="rd-pchev">&gt;</span> ${esc(block.preview)} <span class="rd-pmore">▸ +${block.extraLines} lines</span></button>`;
+        return `<button type="button" class="rd-prompt rd-toggle" data-toggle="${esc(stableBase)}" aria-expanded="false"><span class="rd-pchev">&gt;</span> ${esc(block.preview)} <span class="rd-pmore">▸ +${block.extraLines} lines</span></button>`;
       }
-      return `<button type="button" class="rd-prompt open rd-toggle" data-toggle="${esc(key)}" aria-expanded="true"><span class="rd-pchev">&gt;</span> ${esc(block.text)} <span class="rd-pmore">▾ collapse</span></button>`;
+      return `<button type="button" class="rd-prompt open rd-toggle" data-toggle="${esc(stableBase)}" aria-expanded="true"><span class="rd-pchev">&gt;</span> ${esc(block.text)} <span class="rd-pmore">▾ collapse</span></button>`;
     }
 
     case "hc": {
@@ -206,7 +296,7 @@ function renderBlock(
 
     case "burst": {
       const rows = block.items
-        .map((it, itemIdx) => renderActionItem(it, `${block.id}:${itemIdx}`, expandedKeys, esc))
+        .map((it, itemIdx) => renderActionItem(it, `${stableBase}:${itemIdx}:${fnv1a(it.label)}`, expandedKeys, esc))
         .join("");
       return `<div class="rd-burst">${rows}</div>`;
     }
@@ -218,7 +308,7 @@ function renderBlock(
       const html = `<ul class="rd-list">${block.items
         .map((it) => `<li class="d${it.depth}${it.ordered ? " ord" : ""}">${it.ordered ? `<span class="rd-lnum">${esc(it.marker)}</span> ` : ""}${renderProse(it.text, esc)}</li>`)
         .join("")}</ul>`;
-      return appendCopyButtonIfReplyEnd(html, idx, blocks, copyBuffers);
+      return appendCopyButtonIfReplyEnd(html, idx, blocks, copyBuffers, esc);
     }
 
     case "table": {
@@ -233,7 +323,7 @@ function renderBlock(
 
     case "text": {
       const html = `<p class="rd-text">${renderProse(block.text, esc)}</p>`;
-      return appendCopyButtonIfReplyEnd(html, idx, blocks, copyBuffers);
+      return appendCopyButtonIfReplyEnd(html, idx, blocks, copyBuffers, esc);
     }
 
     default: {
@@ -243,60 +333,84 @@ function renderBlock(
   }
 }
 
-function appendCopyButtonIfReplyEnd(
-  html: string,
-  idx: number,
-  blocks: readonly TranscriptBlock[],
-  copyBuffers: Map<number, string>,
-): string {
-  const next = blocks[idx + 1];
-  if (next && (next.kind === "text" || next.kind === "list" || next.kind === "table" || next.kind === "code")) {
-    return html;
-  }
-  const collected: string[] = [];
-  for (let j = idx; j >= 0; j--) {
-    const b = blocks[j]!;
-    const txt = blockCopyText(b);
-    if (txt) collected.unshift(txt);
-    else if (b.kind === "code") collected.unshift(b.lines.join("\n"));
-    else break;
-  }
-  const full = collected.join("\n\n").trim();
-  if (full.length < 24) return html;
-  copyBuffers.set(idx, full);
-  return `${html}<div class="rd-reply-foot"><button type="button" class="rd-copy" data-copy="${idx}" aria-label="Copy reply">${COPY_ICON}<span>Copy</span></button></div>`;
+function makeBlockElement(html: string): HTMLElement {
+  const el = document.createElement("div");
+  el.className = "rd-block";
+  el.innerHTML = html;
+  return el;
 }
 
-function renderLiveHtml(live: LiveProgress | null, esc: (s: unknown) => string): string {
-  if (!live) return "";
-  const badge =
-    live.bgCount > 0
-      ? `<span class="rd-bg-pill" aria-label="${live.bgCount} background task${live.bgCount === 1 ? "" : "s"}">${live.bgCount}</span>`
-      : "";
-  const parts = [live.label];
-  if (live.elapsed) parts.push(live.elapsed);
-  if (live.tokens) parts.push(live.tokens);
-  const stepsHtml = live.steps.length
-    ? `<div class="rd-steps">${live.steps
+function formatSingleLineStatus(status: BottomStatusState): {
+  readonly dotClass: string;
+  readonly bgCount: number;
+  readonly text: string;
+  readonly actionLabel: string | null;
+} {
+  switch (status.kind) {
+    case "loading":
+      return { dotClass: "rd-spin dim", bgCount: 0, text: "Loading…", actionLabel: null };
+    case "working": {
+      const parts = [status.label];
+      if (status.elapsed) parts.push(status.elapsed);
+      if (status.tokens) parts.push(status.tokens);
+      const act =
+        status.steps.length > 0
+          ? `${status.steps.filter((s) => s.kind === "ok").length}/${status.steps.length} ▴`
+          : status.queued.length > 0
+            ? `${status.queued.length} queued ▴`
+            : null;
+      return { dotClass: "rd-spin working", bgCount: status.bgCount, text: parts.join(" · "), actionLabel: act };
+    }
+    case "waiting": {
+      const parts = [status.label];
+      if (status.elapsed) parts.push(status.elapsed);
+      const act = status.queued.length > 0 ? `${status.queued.length} queued ▴` : null;
+      return { dotClass: "rd-spin waiting", bgCount: status.bgCount, text: parts.join(" · "), actionLabel: act };
+    }
+    case "attention": {
+      const act = status.queued.length > 0 ? `${status.queued.length} queued ▴` : null;
+      return { dotClass: "rd-spin attention", bgCount: status.bgCount, text: status.label, actionLabel: act };
+    }
+    case "idle": {
+      const act = status.queued.length > 0 ? `${status.queued.length} queued ▴` : null;
+      return { dotClass: "rd-spin idle", bgCount: status.bgCount, text: status.label, actionLabel: act };
+    }
+    default: {
+      const _exhaustive: never = status;
+      return _exhaustive;
+    }
+  }
+}
+
+function renderDrawerHtml(status: BottomStatusState, esc: (s: unknown) => string): string {
+  if (status.kind === "loading") return "";
+  const parts: string[] = [];
+  if (status.kind === "working" && status.steps.length > 0) {
+    parts.push(
+      `<div class="rd-steps">${status.steps
         .map((s) => `<div class="rd-step ${s.kind}">${s.kind === "ok" ? "✓" : s.kind === "now" ? "●" : "○"} ${esc(s.text)}</div>`)
-        .join("")}</div>`
-    : "";
-  return `<div class="rd-live-head"><span class="rd-spin" aria-hidden="true"></span>${badge}<span class="rd-live-text">${esc(parts.join(" · "))}</span></div>${stepsHtml}`;
-}
-
-function renderQueuedHtml(queued: readonly QueuedEntry[], esc: (s: unknown) => string): string {
-  if (!queued.length) return "";
-  return queued
-    .slice(0, 3)
-    .map(
-      (q) =>
-        `<div class="rd-qrow"><span class="rd-qi">▸</span><span class="rd-qt">${esc(q.text)}</span>${q.shortcut ? `<button type="button" class="rd-qsend" data-send-now="${esc(q.shortcut)}">Send now</button>` : ""}</div>`,
-    )
-    .join("");
+        .join("")}</div>`,
+    );
+  }
+  if (status.queued.length > 0) {
+    parts.push(
+      `<div class="rd-qlist">${status.queued
+        .slice(0, 3)
+        .map(
+          (q) =>
+            `<div class="rd-qrow"><span class="rd-qi">▸</span><span class="rd-qt">${esc(q.text)}</span>${q.shortcut ? `<button type="button" class="rd-qsend" data-send-now="${esc(q.shortcut)}">Send now</button>` : ""}</div>`,
+        )
+        .join("")}</div>`,
+    );
+  }
+  return parts.join("");
 }
 
 export function openReader(host: HTMLElement, addr: string, opts: ReaderOpts): ReaderHandle {
   const { adapter, esc, post, toast, openLink, onCompose, canDictate, icons } = opts;
+  const cacheKey = `${adapter}:${addr}`;
+  const cached = getCachedReader(cacheKey);
+  let prefetchedRead = opts.prefetchedRead ?? null;
 
   host.innerHTML = `<div class="reader">
     <div class="rd-scroll" id="rd-scroll" role="log" aria-live="polite">
@@ -304,8 +418,17 @@ export function openReader(host: HTMLElement, addr: string, opts: ReaderOpts): R
       <div class="rd-body" id="rd-body"><div class="rd-empty">Loading…</div></div>
     </div>
     <button type="button" class="rd-jump" id="rd-jump" aria-label="Jump to bottom" hidden>${DOWN_ICON}</button>
-    <div class="rd-live" id="rd-live" hidden></div>
-    <div class="rd-queued" id="rd-queued" hidden></div>
+    <div class="rd-status-dock" id="rd-status-dock">
+      <div class="rd-drawer" id="rd-drawer" hidden></div>
+      <div class="rd-live" id="rd-live" role="status" aria-live="polite">
+        <div class="rd-live-head">
+          <span class="rd-spin dim" id="rd-spin" aria-hidden="true"></span>
+          <span class="rd-bg-pill" id="rd-bg" hidden></span>
+          <span class="rd-live-text" id="rd-live-text">Loading…</span>
+          <button type="button" class="rd-live-act" id="rd-live-act" hidden></button>
+        </div>
+      </div>
+    </div>
     <div class="rd-bar">
       <button class="rd-esc" id="rd-esc" type="button">Esc</button>
       <input class="rd-in" id="rd-in" type="text" placeholder="Reply…" enterkeyhint="send" autocomplete="off">
@@ -319,27 +442,37 @@ export function openReader(host: HTMLElement, addr: string, opts: ReaderOpts): R
   const moreBtn = host.querySelector("#rd-more") as HTMLButtonElement;
   const bodyEl = host.querySelector("#rd-body") as HTMLElement;
   const jumpBtn = host.querySelector("#rd-jump") as HTMLButtonElement;
-  const liveEl = host.querySelector("#rd-live") as HTMLElement;
-  const queuedEl = host.querySelector("#rd-queued") as HTMLElement;
+  const drawerEl = host.querySelector("#rd-drawer") as HTMLElement;
+  const spinEl = host.querySelector("#rd-spin") as HTMLElement;
+  const bgEl = host.querySelector("#rd-bg") as HTMLElement;
+  const liveTextEl = host.querySelector("#rd-live-text") as HTMLElement;
+  const liveActBtn = host.querySelector("#rd-live-act") as HTMLButtonElement;
   const escBtn = host.querySelector("#rd-esc") as HTMLButtonElement;
   const inputEl = host.querySelector("#rd-in") as HTMLInputElement;
   const sendBtn = host.querySelector("#rd-send") as HTMLButtonElement;
   const micBtn = host.querySelector("#rd-mic") as HTMLButtonElement | null;
 
-  const state: { phase: FetchPhase; history: HistoryDepthState } = {
-    phase: { kind: "idle" },
-    history: createHistoryDepthState(),
-  };
-  const currentPhase = (): FetchPhase => state.phase;
+  let machine: ReaderMachineState = createReaderState(adapter, cached);
+  const isDisposed = () => machine.fetch.kind === "disposed";
+  if (opts.initialMeta) {
+    machine = reduceReader(
+      machine,
+      { kind: "terminal_activity", activity: mapActivityHint(opts.initialMeta), contentChanged: false },
+      Date.now(),
+    ).state;
+  }
+
   const expandedKeys = new Set<string>();
-  const copyBuffers = new Map<number, string>();
-  let lastParsed: ParsedTranscript | null = null;
+  const copyBuffers = new Map<string, string>();
+  let renderedBlockHtmls: string[] = [];
   let debounceTimer = 0;
-  let lastHtml = "";
-  let lastLiveHtml = "";
-  let lastQueuedHtml = "";
-  let lastRawLen = 0;
-  let firstPaint = true;
+  let lastMetaFp = metaFingerprint(opts.initialMeta);
+  let lastDrawerHtml = "";
+  let lastProgrammaticTop: number | null = null;
+  const setScrollTopProgrammatic = (top: number) => {
+    scrollEl.scrollTop = top;
+    lastProgrammaticTop = scrollEl.scrollTop;
+  };
 
   const syncJumpBtn = () => {
     const dist = scrollEl.scrollHeight - scrollEl.scrollTop - scrollEl.clientHeight;
@@ -347,17 +480,17 @@ export function openReader(host: HTMLElement, addr: string, opts: ReaderOpts): R
   };
 
   const syncMoreBtn = () => {
-    const h = state.history;
+    const h = machine.history;
     if (h.kind === "loading_older") {
       moreWrap.hidden = false;
       moreBtn.disabled = true;
       moreBtn.textContent = "Loading earlier…";
       return;
     }
-    const canLoad = canLoadEarlierHistory(h) && lastRawLen > 0;
+    const canLoad = canLoadEarlierHistory(h, Date.now()) && (machine.mergedRaw?.length ?? 0) > 0;
     moreWrap.hidden = !canLoad;
     moreBtn.disabled = false;
-    moreBtn.textContent = `Load earlier (${h.lines} lines loaded)`;
+    moreBtn.textContent = h.lines > 0 ? `Load earlier (${h.lines} lines loaded)` : "Load earlier";
   };
 
   const syncSendBtn = () => {
@@ -366,92 +499,200 @@ export function openReader(host: HTMLElement, addr: string, opts: ReaderOpts): R
     if (micBtn) micBtn.hidden = hasText;
   };
 
-  const paintParsed = (parsed: ParsedTranscript, wasLoadingOlder: boolean, preserveScroll: boolean) => {
+  const paintStatusStrip = () => {
+    const view = formatSingleLineStatus(machine.status);
+    if (spinEl.className !== view.dotClass) spinEl.className = view.dotClass;
+    if (view.bgCount > 0) {
+      bgEl.hidden = false;
+      const txt = String(view.bgCount);
+      if (bgEl.textContent !== txt) bgEl.textContent = txt;
+      bgEl.setAttribute("aria-label", `${view.bgCount} background task${view.bgCount === 1 ? "" : "s"}`);
+    } else {
+      bgEl.hidden = true;
+    }
+    if (liveTextEl.textContent !== view.text) liveTextEl.textContent = view.text;
+    if (view.actionLabel && statusHasDrawerContent(machine.status)) {
+      liveActBtn.hidden = false;
+      const label = machine.drawer.kind === "open" ? view.actionLabel.replace("▴", "▾") : view.actionLabel;
+      if (liveActBtn.textContent !== label) liveActBtn.textContent = label;
+      liveActBtn.setAttribute("aria-expanded", String(machine.drawer.kind === "open"));
+    } else {
+      liveActBtn.hidden = true;
+    }
+
+    const showDrawer = machine.drawer.kind === "open" && statusHasDrawerContent(machine.status);
+    drawerEl.hidden = !showDrawer;
+    if (showDrawer) {
+      const nextDrawer = renderDrawerHtml(machine.status, esc);
+      if (nextDrawer !== lastDrawerHtml) {
+        lastDrawerHtml = nextDrawer;
+        drawerEl.innerHTML = nextDrawer;
+      }
+    }
+  };
+
+  const findVisibleAnchor = (): { el: HTMLElement; top: number } | null => {
+    const scrollTopEdge = scrollEl.getBoundingClientRect().top;
+    const children = bodyEl.children;
+    for (let i = 0; i < children.length; i++) {
+      const child = children[i] as HTMLElement;
+      const rect = child.getBoundingClientRect();
+      if (rect.bottom >= scrollTopEdge + 1) {
+        return { el: child, top: rect.top };
+      }
+    }
+    const first = bodyEl.firstElementChild as HTMLElement | null;
+    return first ? { el: first, top: first.getBoundingClientRect().top } : null;
+  };
+
+  const paintTranscript = (reason: "initial" | "live" | "older" | "toggle") => {
+    const parsed = machine.parsed;
+    if (!parsed) {
+      paintStatusStrip();
+      syncMoreBtn();
+      return;
+    }
+
     copyBuffers.clear();
-    const html = parsed.blocks.length
-      ? parsed.blocks.map((b, i) => renderBlock(b, i, parsed.blocks, expandedKeys, copyBuffers, esc)).join("")
-      : `<div class="rd-empty">Waiting for output…</div>`;
-    if (html !== lastHtml) {
+    const nextHtmls = parsed.blocks.length
+      ? parsed.blocks.map((b, i) => renderBlockContent(b, i, parsed.blocks, expandedKeys, copyBuffers, esc))
+      : [`<div class="rd-empty">Waiting for output…</div>`];
+
+    const plan = planBlockPatch(renderedBlockHtmls, nextHtmls);
+    if (plan.kind !== "noop") {
       const prevHeight = scrollEl.scrollHeight;
       const prevTop = scrollEl.scrollTop;
-      const pinned = !wasLoadingOlder && !preserveScroll && (firstPaint || scrollEl.scrollHeight - scrollEl.scrollTop - scrollEl.clientHeight < 56);
-      bodyEl.innerHTML = html;
-      lastHtml = html;
-      firstPaint = false;
-      if (wasLoadingOlder) {
-        const delta = scrollEl.scrollHeight - prevHeight;
-        scrollEl.scrollTop = Math.max(0, prevTop + delta);
-      } else if (preserveScroll) {
-        scrollEl.scrollTop = prevTop;
-      } else if (pinned) {
-        scrollEl.scrollTop = scrollEl.scrollHeight;
+      const anchor = reason === "older" || machine.scroll.kind === "reading_history" ? findVisibleAnchor() : null;
+      const shouldPinBottom =
+        reason === "initial" ||
+        (reason === "live" && machine.scroll.kind === "pinned_bottom");
+
+      if (renderedBlockHtmls.length === 0) {
+        const frag = document.createDocumentFragment();
+        for (const h of nextHtmls) frag.appendChild(makeBlockElement(h));
+        bodyEl.replaceChildren(frag);
+      } else if (plan.kind === "prepend") {
+        const frag = document.createDocumentFragment();
+        for (let i = 0; i < plan.count; i++) frag.appendChild(makeBlockElement(nextHtmls[i]!));
+        bodyEl.prepend(frag);
+      } else {
+        // Patch only the changed/appended tail blocks; keep all earlier DOM nodes intact.
+        while (bodyEl.children.length > plan.prefixMatched) {
+          bodyEl.lastElementChild?.remove();
+        }
+        const frag = document.createDocumentFragment();
+        for (let i = plan.prefixMatched; i < nextHtmls.length; i++) {
+          frag.appendChild(makeBlockElement(nextHtmls[i]!));
+        }
+        bodyEl.append(frag);
+      }
+      renderedBlockHtmls = nextHtmls;
+
+      if (reason === "older") {
+        if (anchor && anchor.el.isConnected) {
+          const delta = anchor.el.getBoundingClientRect().top - anchor.top;
+          if (delta !== 0) setScrollTopProgrammatic(Math.max(0, prevTop + delta));
+        } else {
+          const delta = scrollEl.scrollHeight - prevHeight;
+          setScrollTopProgrammatic(Math.max(0, prevTop + delta));
+        }
+      } else if (reason === "toggle") {
+        setScrollTopProgrammatic(prevTop);
+      } else if (shouldPinBottom) {
+        setScrollTopProgrammatic(scrollEl.scrollHeight);
+      } else if (anchor && anchor.el.isConnected) {
+        const delta = anchor.el.getBoundingClientRect().top - anchor.top;
+        if (Math.abs(delta) > 0.5) setScrollTopProgrammatic(Math.max(0, prevTop + delta));
       }
       syncJumpBtn();
     }
 
-    const nextLiveHtml = renderLiveHtml(parsed.liveProgress, esc);
-    if (nextLiveHtml !== lastLiveHtml) {
-      lastLiveHtml = nextLiveHtml;
-      liveEl.hidden = !nextLiveHtml;
-      liveEl.innerHTML = nextLiveHtml;
-    }
-
-    const nextQueuedHtml = renderQueuedHtml(parsed.queued, esc);
-    if (nextQueuedHtml !== lastQueuedHtml) {
-      lastQueuedHtml = nextQueuedHtml;
-      queuedEl.hidden = !nextQueuedHtml;
-      queuedEl.innerHTML = nextQueuedHtml;
-    }
+    paintStatusStrip();
+    syncMoreBtn();
   };
 
-  async function refresh() {
-    const cur = currentPhase();
-    if (cur.kind === "disposed") return;
-    if (document.visibilityState === "hidden") return;
-    if (cur.kind === "fetching") {
-      state.phase = { kind: "fetching", queued: true };
-      return;
-    }
-    state.phase = { kind: "fetching", queued: false };
-    const requestedLines = state.history.lines;
-    const wasLoadingOlder = state.history.kind === "loading_older";
+  async function executeFetch(reqId: number, lines: number, etag: string | null) {
     try {
-      const r = await fetch(`/api/read?t=${encodeURIComponent(addr)}&lines=${requestedLines}`, { cache: "no-store" });
-      if (currentPhase().kind === "disposed") return;
-      if (!r.ok) return;
-      const j = (await r.json()) as { text?: string; screen?: string };
-      if (currentPhase().kind === "disposed") return;
+      let response: Response;
+      if (lines === 0 && prefetchedRead) {
+        const p = prefetchedRead;
+        prefetchedRead = null;
+        response = await p;
+      } else {
+        const headers: Record<string, string> = {};
+        if (etag) headers["if-none-match"] = etag;
+        response = await fetch(`/api/read?t=${encodeURIComponent(addr)}&lines=${lines}`, {
+          cache: "no-store",
+          headers,
+        });
+      }
+      if (isDisposed()) return;
+      if (response.status === 304) {
+        dispatch({ kind: "fetch_not_modified", reqId, etag: response.headers.get("etag") ?? etag });
+        return;
+      }
+      if (!response.ok) {
+        dispatch({ kind: "fetch_error", reqId });
+        return;
+      }
+      const nextEtag = response.headers.get("etag");
+      const j = (await response.json()) as { text?: string; screen?: string; how?: unknown; complete?: unknown };
+      if (isDisposed()) return;
       const raw = typeof j.text === "string" ? j.text : typeof j.screen === "string" ? j.screen : "";
-      lastRawLen = raw.length;
-      if (wasLoadingOlder) {
-        state.history = settleHistoryLoad(state.history, raw.length);
-      }
-      const parsed = parseTranscript(adapter, raw);
-      lastParsed = parsed;
-      paintParsed(parsed, wasLoadingOlder, false);
-      syncMoreBtn();
+      dispatch({
+        kind: "fetch_ok",
+        reqId,
+        raw,
+        how: parseReadHow(j.how),
+        complete: j.complete === true,
+        etag: nextEtag,
+      });
     } catch {
-      if (wasLoadingOlder) {
-        state.history = settleHistoryLoad(state.history, lastRawLen);
-        syncMoreBtn();
-      }
-    } finally {
-      const end = currentPhase();
-      if (end.kind !== "disposed") {
-        const shouldRetry = end.kind === "fetching" && end.queued;
-        state.phase = { kind: "idle" };
-        if (shouldRetry) scheduleRefresh(120);
+      if (!isDisposed()) {
+        dispatch({ kind: "fetch_error", reqId });
       }
     }
   }
 
-  function scheduleRefresh(delayMs = 180) {
-    if (state.phase.kind === "disposed" || document.visibilityState === "hidden") return;
-    if (debounceTimer) return;
-    debounceTimer = window.setTimeout(() => {
-      debounceTimer = 0;
-      void refresh();
-    }, delayMs);
+  function runEffect(eff: ReaderEffect) {
+    switch (eff.kind) {
+      case "fetch":
+        void executeFetch(eff.reqId, eff.lines, eff.etag);
+        return;
+      case "schedule_refresh":
+        if (debounceTimer || machine.fetch.kind === "disposed") return;
+        debounceTimer = window.setTimeout(() => {
+          debounceTimer = 0;
+          dispatch({ kind: "refresh_requested" });
+        }, eff.delayMs);
+        return;
+      case "paint":
+        if (eff.reason === "status_only") {
+          paintStatusStrip();
+          syncMoreBtn();
+        } else {
+          paintTranscript(eff.reason);
+        }
+        return;
+      default: {
+        const _exhaustive: never = eff;
+        return _exhaustive;
+      }
+    }
+  }
+
+  function dispatch(event: ReaderEvent) {
+    const res = reduceReader(machine, event, Date.now());
+    machine = res.state;
+    if (machine.mergedRaw !== null && machine.parsed !== null) {
+      setCachedReader(cacheKey, {
+        mergedRaw: machine.mergedRaw,
+        parsed: machine.parsed,
+        screenEtag: machine.screenEtag,
+        hasOlderHistory: machine.hasOlderHistory,
+      });
+    }
+    for (const eff of res.effects) runEffect(eff);
   }
 
   async function submitReply() {
@@ -463,7 +704,7 @@ export function openReader(host: HTMLElement, addr: string, opts: ReaderOpts): R
       await post("send", { terminal: addr, text });
       inputEl.value = "";
       syncSendBtn();
-      scheduleRefresh(80);
+      dispatch({ kind: "refresh_requested" });
     } catch (err) {
       toast((err as Error).message);
     } finally {
@@ -473,19 +714,37 @@ export function openReader(host: HTMLElement, addr: string, opts: ReaderOpts): R
   }
 
   moreBtn.onclick = () => {
-    if (!canLoadEarlierHistory(state.history)) return;
-    state.history = requestEarlierHistory(state.history, lastRawLen);
-    syncMoreBtn();
-    void refresh();
+    dispatch({ kind: "load_older_requested" });
   };
 
   jumpBtn.onclick = () => {
+    dispatch({ kind: "jump_to_bottom" });
     scrollEl.scrollTo({ top: scrollEl.scrollHeight, behavior: "smooth" });
   };
 
-  scrollEl.addEventListener("scroll", syncJumpBtn, { passive: true });
+  liveActBtn.onclick = () => {
+    dispatch({ kind: "toggle_drawer" });
+  };
+
+  scrollEl.addEventListener(
+    "scroll",
+    () => {
+      syncJumpBtn();
+      const isEcho = lastProgrammaticTop !== null && Math.abs(scrollEl.scrollTop - lastProgrammaticTop) <= 1;
+      lastProgrammaticTop = null;
+      dispatch({
+        kind: "scroll",
+        scrollTop: scrollEl.scrollTop,
+        scrollHeight: scrollEl.scrollHeight,
+        clientHeight: scrollEl.clientHeight,
+        userInitiated: !isEcho,
+      });
+    },
+    { passive: true },
+  );
 
   scrollEl.addEventListener("click", (e) => {
+    if (machine.drawer.kind === "open") dispatch({ kind: "close_drawer" });
     const target = e.target as HTMLElement;
     const linkEl = target.closest("[data-link]") as HTMLElement | null;
     if (linkEl) {
@@ -493,16 +752,16 @@ export function openReader(host: HTMLElement, addr: string, opts: ReaderOpts): R
       return;
     }
     const toggleEl = target.closest("[data-toggle]") as HTMLElement | null;
-    if (toggleEl && lastParsed) {
+    if (toggleEl && machine.parsed) {
       const k = toggleEl.dataset.toggle!;
       if (expandedKeys.has(k)) expandedKeys.delete(k);
       else expandedKeys.add(k);
-      paintParsed(lastParsed, false, true);
+      paintTranscript("toggle");
       return;
     }
     const copyEl = target.closest("[data-copy]") as HTMLElement | null;
     if (copyEl) {
-      const txt = copyBuffers.get(Number(copyEl.dataset.copy));
+      const txt = copyBuffers.get(copyEl.dataset.copy!);
       if (txt) {
         void navigator.clipboard?.writeText(txt).then(
           () => toast("Copied"),
@@ -516,25 +775,35 @@ export function openReader(host: HTMLElement, addr: string, opts: ReaderOpts): R
       const key = approveEl.dataset.approve!;
       const keys = key === "esc" ? ["esc"] : [key, "enter"];
       void post("keys", { terminal: addr, keys }).then(
-        () => { toast(key === "esc" ? "Esc sent" : "Approved"); scheduleRefresh(120); },
+        () => {
+          toast(key === "esc" ? "Esc sent" : "Approved");
+          dispatch({ kind: "refresh_requested" });
+        },
         (err) => toast((err as Error).message),
       );
     }
   });
 
-  queuedEl.addEventListener("click", (e) => {
+  drawerEl.addEventListener("click", (e) => {
     const btn = (e.target as HTMLElement).closest("[data-send-now]") as HTMLElement | null;
     if (!btn) return;
     const shortcut = btn.dataset.sendNow!;
     void post("keys", { terminal: addr, keys: [shortcut] }).then(
-      () => { toast("Sent now"); scheduleRefresh(120); },
+      () => {
+        toast("Sent now");
+        dispatch({ kind: "close_drawer" });
+        dispatch({ kind: "refresh_requested" });
+      },
       (err) => toast((err as Error).message),
     );
   });
 
   escBtn.onclick = () => {
     void post("keys", { terminal: addr, keys: ["esc"] }).then(
-      () => { toast("Esc sent"); scheduleRefresh(120); },
+      () => {
+        toast("Esc sent");
+        dispatch({ kind: "refresh_requested" });
+      },
       (err) => toast((err as Error).message),
     );
   };
@@ -546,25 +815,68 @@ export function openReader(host: HTMLElement, addr: string, opts: ReaderOpts): R
       void submitReply();
     }
   });
-  sendBtn.onclick = () => { void submitReply(); };
+  sendBtn.onclick = () => {
+    void submitReply();
+  };
   if (micBtn) micBtn.onclick = () => onCompose();
 
   const onVis = () => {
-    if (document.visibilityState === "visible") scheduleRefresh(60);
+    dispatch({
+      kind: "visibility",
+      visibility: document.visibilityState === "visible" ? "visible" : "hidden",
+    });
   };
   document.addEventListener("visibilitychange", onVis);
 
+  const pollTimer = window.setInterval(() => {
+    dispatch({ kind: "tick" });
+  }, READER_TIMINGS.workingPollMs);
+
+  // Keep pinned_bottom views flush when iOS safe-area, URL bar, or soft keyboard resizes .rd-scroll.
+  const resizeObserver =
+    typeof ResizeObserver !== "undefined"
+      ? new ResizeObserver(() => {
+          if (isDisposed()) return;
+          if (machine.scroll.kind === "pinned_bottom") {
+            setScrollTopProgrammatic(scrollEl.scrollHeight);
+          }
+          syncJumpBtn();
+        })
+      : null;
+  resizeObserver?.observe(scrollEl);
+
   syncSendBtn();
-  syncMoreBtn();
-  void refresh();
+  if (cached) {
+    paintTranscript("initial");
+  } else {
+    paintStatusStrip();
+    syncMoreBtn();
+  }
+  dispatch({ kind: "mount" });
 
   return {
-    notifyStateChange() {
-      scheduleRefresh(180);
+    notifyStateChange(meta) {
+      if (meta !== undefined) {
+        const fp = metaFingerprint(meta);
+        const contentChanged = fp !== lastMetaFp;
+        lastMetaFp = fp;
+        dispatch({
+          kind: "terminal_activity",
+          activity: mapActivityHint(meta),
+          contentChanged,
+        });
+        return;
+      }
+      dispatch({ kind: "refresh_requested" });
     },
     dispose() {
-      state.phase = { kind: "disposed" };
-      if (debounceTimer) { clearTimeout(debounceTimer); debounceTimer = 0; }
+      dispatch({ kind: "dispose" });
+      if (debounceTimer) {
+        clearTimeout(debounceTimer);
+        debounceTimer = 0;
+      }
+      clearInterval(pollTimer);
+      resizeObserver?.disconnect();
       document.removeEventListener("visibilitychange", onVis);
       host.innerHTML = "";
     },

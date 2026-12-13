@@ -13,6 +13,7 @@ import {
   parseInboxReportsLimit,
 } from "../shared/notifications.ts";
 import { BgStreamBuffer } from "./bg-buffer.ts";
+import { TerminalReadCoordinator, type CoreReadPayload } from "./read-cache.ts";
 import { createBotProvider } from "./bots.ts";
 import { createAgentCatalogProvider } from "./agent-catalog.ts";
 import { lastSaid } from "./peek.ts";
@@ -59,6 +60,7 @@ if (!cfg.logins.size || !cfg.devices.size) {
   process.exit(1);
 }
 const core = new Core(process.env.HM_HC ?? "hc");
+const readCoord = new TerminalReadCoordinator();
 const reports = createReportProvider({
   onFallback: (error) => {
     const msg = error instanceof Error ? error.message : String(error);
@@ -509,8 +511,22 @@ const server = Bun.serve<MuxWsData>({
     }
     if (p === "/api/read") {
       const t = url.searchParams.get("t") ?? "";
-      try { return json(req, await core.call("terminal.read", { terminal: t, lines: clamp(Number(url.searchParams.get("lines")), 0, 5000, 400) })); }
-      catch (e) { return json(req, { error: (e as Error).message }, 502); }
+      const rawLines = url.searchParams.get("lines");
+      const lines = rawLines !== null && rawLines !== "" ? clamp(Number(rawLines), 0, 5000, 0) : 400;
+      try {
+        const outcome = await readCoord.read(
+          t,
+          lines,
+          req.headers.get("if-none-match"),
+          (term, reqLines) => core.call("terminal.read", { terminal: term, lines: reqLines }) as Promise<CoreReadPayload>,
+        );
+        if (outcome.kind === "not_modified") {
+          return finish(new Response(null, { status: 304, headers: { etag: outcome.etag, "cache-control": "no-store" } }));
+        }
+        return finish(send(req, JSON.stringify(outcome.payload), "application/json", { "cache-control": "no-store", etag: outcome.etag }));
+      } catch (e) {
+        return finish(json(req, { error: (e as Error).message }, 502));
+      }
     }
     if (p === "/api/folders") {
       const open = (core.doc?.spaces ?? []).flatMap((s: { machine?: string; folder?: string }) => !s.machine && s.folder ? [s.folder] : []);
