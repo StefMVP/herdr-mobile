@@ -12,6 +12,31 @@ import {
 } from "../../shared/transcript.ts";
 import { canLoadEarlierHistory } from "../../shared/reader-history.ts";
 import {
+  READER_KEY_ROWS,
+  activeArmedModifier,
+  addReaderPhoto,
+  beginReaderSubmit,
+  buildReaderSubmitPayload,
+  canSubmitReaderInput,
+  combineModifierWithKey,
+  computeTextareaHeight,
+  createKeysPanelState,
+  decideBeforeInputKeyAction,
+  decideTextareaKeyAction,
+  extractAppendedChordChar,
+  failReaderPhoto,
+  normalizePhotoName,
+  readerActionMode,
+  reduceKeysPanel,
+  removeReaderPhoto,
+  resolveReaderPhoto,
+  type KeysPanelState,
+  type ReaderPhotoItem,
+  type ReaderSendPhase,
+} from "../../shared/reader-input.ts";
+import { extractClipboardImages, shrink } from "./shrink.ts";
+import { computeSheetViewport } from "./ui-state.ts";
+import {
   READER_TIMINGS,
   blockExpansionKey,
   createReaderState,
@@ -44,13 +69,14 @@ export type ReaderOpts = {
   openLink: (url: string) => void;
   onCompose: () => void;
   canDictate: boolean;
-  icons: { mic: string };
+  icons: { mic: string; photo: string; kbd: string; spin: string };
   initialMeta?: ReaderTerminalMeta | null;
   prefetchedRead?: Promise<Response> | null;
 };
 
 export type ReaderHandle = {
   notifyStateChange(meta?: ReaderTerminalMeta | null): void;
+  syncDraft(): void;
   dispose(): void;
 };
 
@@ -406,9 +432,30 @@ function renderDrawerHtml(status: BottomStatusState, esc: (s: unknown) => string
   return parts.join("");
 }
 
+function renderKeyRowsHtml(esc: (s: unknown) => string): string {
+  return READER_KEY_ROWS.map((row) => {
+    const btns = row
+      .map((def) => {
+        switch (def.kind) {
+          case "key":
+            return `<button type="button" class="rd-key" data-k="${esc(def.key)}"${def.ariaLabel ? ` aria-label="${esc(def.ariaLabel)}"` : ""}>${esc(def.label)}</button>`;
+          case "mod":
+            return `<button type="button" class="rd-key rd-mod" data-m="${esc(def.mod)}" aria-pressed="false">${esc(def.label)}</button>`;
+          default: {
+            const _exhaustive: never = def;
+            return _exhaustive;
+          }
+        }
+      })
+      .join("");
+    return `<div class="rd-krow">${btns}</div>`;
+  }).join("");
+}
+
 export function openReader(host: HTMLElement, addr: string, opts: ReaderOpts): ReaderHandle {
   const { adapter, esc, post, toast, openLink, onCompose, canDictate, icons } = opts;
   const cacheKey = `${adapter}:${addr}`;
+  const draftKey = `draft:${addr}`;
   const cached = getCachedReader(cacheKey);
   let prefetchedRead = opts.prefetchedRead ?? null;
 
@@ -417,8 +464,9 @@ export function openReader(host: HTMLElement, addr: string, opts: ReaderOpts): R
       <div class="rd-more-wrap" id="rd-more-wrap" hidden><button type="button" class="rd-more" id="rd-more">Load earlier</button></div>
       <div class="rd-body" id="rd-body"><div class="rd-empty">Loading…</div></div>
     </div>
-    <button type="button" class="rd-jump" id="rd-jump" aria-label="Jump to bottom" hidden>${DOWN_ICON}</button>
     <div class="rd-status-dock" id="rd-status-dock">
+      <div class="rd-key-toast" id="rd-key-toast" hidden></div>
+      <button type="button" class="rd-jump" id="rd-jump" aria-label="Jump to bottom" hidden>${DOWN_ICON}</button>
       <div class="rd-drawer" id="rd-drawer" hidden></div>
       <div class="rd-live" id="rd-live" role="status" aria-live="polite">
         <div class="rd-live-head">
@@ -429,9 +477,18 @@ export function openReader(host: HTMLElement, addr: string, opts: ReaderOpts): R
         </div>
       </div>
     </div>
+    <div class="rd-keys-tray" id="rd-keys-tray" hidden>
+      <div class="rd-keys-hint" id="rd-keys-hint" hidden>
+        <button type="button" class="rd-mod-prompt" id="rd-mod-prompt"></button>
+        <button type="button" class="rd-mod-cancel" id="rd-mod-cancel" aria-label="Cancel modifier">×</button>
+      </div>
+      ${renderKeyRowsHtml(esc)}
+    </div>
+    <div class="thumbs rd-thumbs" id="rd-thumbs"></div>
     <div class="rd-bar">
-      <button class="rd-esc" id="rd-esc" type="button">Esc</button>
-      <input class="rd-in" id="rd-in" type="text" placeholder="Reply…" enterkeyhint="send" autocomplete="off">
+      <label class="rd-tool" id="rd-photo-btn" aria-label="Add photo">${icons.photo}<input id="rd-file" type="file" accept="image/*" multiple hidden></label>
+      <button class="rd-tool" id="rd-keys-btn" type="button" aria-label="Terminal keys" aria-expanded="false">${icons.kbd}</button>
+      <textarea class="rd-in" id="rd-in" rows="1" placeholder="Reply…" autocomplete="off"></textarea>
       <button class="rd-send" id="rd-send" type="button" hidden>Send</button>
       ${canDictate ? `<button class="rd-mic" id="rd-mic" type="button" aria-label="Speak">${icons.mic}</button>` : ""}
     </div>
@@ -442,13 +499,22 @@ export function openReader(host: HTMLElement, addr: string, opts: ReaderOpts): R
   const moreBtn = host.querySelector("#rd-more") as HTMLButtonElement;
   const bodyEl = host.querySelector("#rd-body") as HTMLElement;
   const jumpBtn = host.querySelector("#rd-jump") as HTMLButtonElement;
+  const keyToastEl = host.querySelector("#rd-key-toast") as HTMLElement;
   const drawerEl = host.querySelector("#rd-drawer") as HTMLElement;
   const spinEl = host.querySelector("#rd-spin") as HTMLElement;
   const bgEl = host.querySelector("#rd-bg") as HTMLElement;
   const liveTextEl = host.querySelector("#rd-live-text") as HTMLElement;
   const liveActBtn = host.querySelector("#rd-live-act") as HTMLButtonElement;
-  const escBtn = host.querySelector("#rd-esc") as HTMLButtonElement;
-  const inputEl = host.querySelector("#rd-in") as HTMLInputElement;
+  const keysTrayEl = host.querySelector("#rd-keys-tray") as HTMLElement;
+  const keysHintEl = host.querySelector("#rd-keys-hint") as HTMLElement;
+  const modPromptBtn = host.querySelector("#rd-mod-prompt") as HTMLButtonElement;
+  const modCancelBtn = host.querySelector("#rd-mod-cancel") as HTMLButtonElement;
+  const modButtons = Array.from(keysTrayEl.querySelectorAll<HTMLButtonElement>("[data-m]"));
+  const photoBtnEl = host.querySelector("#rd-photo-btn") as HTMLElement;
+  const keysBtn = host.querySelector("#rd-keys-btn") as HTMLButtonElement;
+  const fileInputEl = host.querySelector("#rd-file") as HTMLInputElement;
+  const thumbsEl = host.querySelector("#rd-thumbs") as HTMLElement;
+  const inputEl = host.querySelector("#rd-in") as HTMLTextAreaElement;
   const sendBtn = host.querySelector("#rd-send") as HTMLButtonElement;
   const micBtn = host.querySelector("#rd-mic") as HTMLButtonElement | null;
 
@@ -493,10 +559,183 @@ export function openReader(host: HTMLElement, addr: string, opts: ReaderOpts): R
     moreBtn.textContent = h.lines > 0 ? `Load earlier (${h.lines} lines loaded)` : "Load earlier";
   };
 
+  let photos: readonly ReaderPhotoItem[] = [];
+  const uploadPromises = new Map<number, Promise<string>>();
+  let nextPhotoId = 1;
+  let sendPhase: ReaderSendPhase = { kind: "editing" };
+  let keysState: KeysPanelState = createKeysPanelState();
+  let keyRefreshTimer = 0;
+  let keyToastTimer = 0;
+  let keyQueue: Promise<void> = Promise.resolve();
+  let lastInputValue = localStorage.getItem(draftKey) ?? "";
+  let chordConsumedInKeydown = false;
+  inputEl.value = lastInputValue;
+
+  const showKeyToast = (text: string) => {
+    keyToastEl.textContent = text;
+    keyToastEl.hidden = false;
+    if (keyToastTimer) clearTimeout(keyToastTimer);
+    keyToastTimer = window.setTimeout(() => {
+      keyToastTimer = 0;
+      keyToastEl.hidden = true;
+    }, 1100);
+  };
+
+  const scheduleKeyRefresh = () => {
+    if (keyRefreshTimer) clearTimeout(keyRefreshTimer);
+    keyRefreshTimer = window.setTimeout(() => {
+      keyRefreshTimer = 0;
+      if (!isDisposed()) dispatch({ kind: "refresh_requested" });
+    }, 400);
+  };
+
+  const syncTextareaSize = () => {
+    if (!inputEl.value) {
+      inputEl.style.height = "44px";
+      inputEl.style.overflowY = "hidden";
+      return;
+    }
+    inputEl.style.height = "auto";
+    // Include 2px vertical border for border-box height parity with scrollHeight.
+    const { heightPx, scrollable } = computeTextareaHeight(inputEl.scrollHeight + 2);
+    inputEl.style.height = `${heightPx}px`;
+    inputEl.style.overflowY = scrollable ? "auto" : "hidden";
+  };
+
   const syncSendBtn = () => {
-    const hasText = inputEl.value.trim().length > 0;
-    sendBtn.hidden = !hasText;
-    if (micBtn) micBtn.hidden = hasText;
+    const busy = sendPhase.kind !== "editing";
+    fileInputEl.disabled = busy;
+    photoBtnEl.classList.toggle("disabled", busy);
+    const mode = readerActionMode(sendPhase, inputEl.value, photos.length, canDictate);
+    switch (mode.kind) {
+      case "mic":
+        sendBtn.hidden = true;
+        sendBtn.disabled = true;
+        if (micBtn) micBtn.hidden = false;
+        return;
+      case "send":
+        sendBtn.hidden = false;
+        sendBtn.textContent = mode.label;
+        sendBtn.disabled = mode.disabled;
+        if (micBtn) micBtn.hidden = true;
+        return;
+      default: {
+        const _exhaustive: never = mode;
+        return _exhaustive;
+      }
+    }
+  };
+
+  const drawThumbs = () => {
+    thumbsEl.innerHTML = photos
+      .map((p) => {
+        const cls = p.state.kind === "uploading" ? "up" : p.state.kind === "error" ? "err" : "";
+        const title = p.state.kind === "error" ? ` title="${esc(p.state.message)}"` : "";
+        return `<div class="thumb ${cls}" data-pid="${p.id}"${title}>
+          <img src="${p.previewUrl}" alt="${esc(p.name)}">${p.state.kind === "uploading" ? `<span class="tspin">${icons.spin}</span>` : ""}
+          <button class="x" type="button" data-rm="${p.id}" aria-label="Remove photo">×</button></div>`;
+      })
+      .join("");
+    syncSendBtn();
+  };
+
+  const attachImages = (picked: File[]) => {
+    if (!picked.length || isDisposed() || sendPhase.kind !== "editing") return;
+    for (const f of picked) {
+      const id = nextPhotoId++;
+      const name = normalizePhotoName(f.name, Date.now());
+      const previewUrl = URL.createObjectURL(f);
+      photos = addReaderPhoto(photos, id, name, previewUrl);
+      const p = shrink(f)
+        .then((data) => post("put", { terminal: addr, name, data }) as Promise<{ path?: string }>)
+        .then(
+          (r) => {
+            const path = String(r?.path ?? "");
+            if (!path) throw new Error("Upload returned no path");
+            uploadPromises.delete(id);
+            if (!isDisposed() && photos.some((item) => item.id === id)) {
+              photos = resolveReaderPhoto(photos, id, path);
+              drawThumbs();
+            }
+            return path;
+          },
+          (err) => {
+            uploadPromises.delete(id);
+            const msg = (err as Error).message || "Upload failed";
+            if (!isDisposed() && photos.some((item) => item.id === id)) {
+              photos = failReaderPhoto(photos, id, msg);
+              drawThumbs();
+              toast(`Photo upload failed: ${msg}`);
+            }
+            throw err;
+          },
+        );
+      uploadPromises.set(id, p);
+      // Prevent unhandled rejection when an upload fails while the user is still editing.
+      p.catch(() => {});
+    }
+    drawThumbs();
+  };
+
+  const paintKeysPanel = () => {
+    switch (keysState.kind) {
+      case "closed":
+        keysTrayEl.hidden = true;
+        keysBtn.classList.remove("on");
+        keysBtn.setAttribute("aria-expanded", "false");
+        keysHintEl.hidden = true;
+        inputEl.placeholder = "Reply…";
+        inputEl.classList.remove("mod-armed");
+        modButtons.forEach((b) => {
+          b.classList.remove("on");
+          b.setAttribute("aria-pressed", "false");
+        });
+        return;
+      case "open": {
+        keysTrayEl.hidden = false;
+        keysBtn.classList.add("on");
+        keysBtn.setAttribute("aria-expanded", "true");
+        const armed = keysState.armedMod;
+        modButtons.forEach((b) => {
+          const on = b.dataset.m === armed;
+          b.classList.toggle("on", on);
+          b.setAttribute("aria-pressed", String(on));
+        });
+        if (armed !== "none") {
+          const modLabel = armed === "alt" ? "Alt" : "Ctrl";
+          keysHintEl.hidden = false;
+          modPromptBtn.textContent = `${modLabel} + next key (tap below or type…)`;
+          inputEl.placeholder = `${modLabel} + next key…`;
+          inputEl.classList.add("mod-armed");
+        } else {
+          keysHintEl.hidden = true;
+          inputEl.placeholder = "Reply…";
+          inputEl.classList.remove("mod-armed");
+        }
+        return;
+      }
+      default: {
+        const _exhaustive: never = keysState;
+        return _exhaustive;
+      }
+    }
+  };
+
+  const sendTerminalKey = (keyName: string) => {
+    keysState = reduceKeysPanel(keysState, { kind: "key_dispatched", keyName });
+    paintKeysPanel();
+    keyQueue = keyQueue.then(async () => {
+      if (isDisposed()) return;
+      try {
+        await post("keys", { terminal: addr, keys: [keyName] });
+        if (isDisposed()) return;
+        showKeyToast(`Sent ${keyName}`);
+        dispatch({ kind: "refresh_requested" });
+        scheduleKeyRefresh();
+      } catch (err) {
+        if (!isDisposed()) toast((err as Error).message);
+      }
+    });
   };
 
   const paintStatusStrip = () => {
@@ -696,20 +935,68 @@ export function openReader(host: HTMLElement, addr: string, opts: ReaderOpts): R
   }
 
   async function submitReply() {
-    const text = inputEl.value.trim();
-    if (!text) return;
+    if (!canSubmitReaderInput(sendPhase, inputEl.value, photos.length)) return;
+    sendPhase = beginReaderSubmit(sendPhase, photos);
+    syncSendBtn();
     inputEl.disabled = true;
-    sendBtn.disabled = true;
     try {
-      await post("send", { terminal: addr, text });
-      inputEl.value = "";
+      const snapshot = [...photos];
+      const paths = snapshot.length
+        ? await Promise.all(
+            snapshot.map((item) => {
+              switch (item.state.kind) {
+                case "ready":
+                  return Promise.resolve(item.state.path);
+                case "uploading": {
+                  const pending = uploadPromises.get(item.id);
+                  return pending ?? Promise.reject(new Error("Photo upload interrupted"));
+                }
+                case "error":
+                  return Promise.reject(new Error(item.state.message));
+                default: {
+                  const _exhaustive: never = item.state;
+                  return _exhaustive;
+                }
+              }
+            }),
+          )
+        : [];
+      if (isDisposed()) return;
+      sendPhase = { kind: "sending" };
       syncSendBtn();
+      const rawTextAtSend = inputEl.value;
+      const payload = buildReaderSubmitPayload(rawTextAtSend, paths);
+      if (payload) {
+        await post("send", { terminal: addr, text: payload });
+      }
+      if (isDisposed()) {
+        if (localStorage.getItem(draftKey) === rawTextAtSend) {
+          localStorage.removeItem(draftKey);
+        }
+        return;
+      }
+      if (activeArmedModifier(keysState) !== "none") {
+        keysState = reduceKeysPanel(keysState, { kind: "clear_modifier" });
+        paintKeysPanel();
+      }
+      for (const p of photos) URL.revokeObjectURL(p.previewUrl);
+      photos = [];
+      uploadPromises.clear();
+      inputEl.value = "";
+      lastInputValue = "";
+      localStorage.removeItem(draftKey);
+      syncTextareaSize();
+      drawThumbs();
       dispatch({ kind: "refresh_requested" });
+      scheduleKeyRefresh();
     } catch (err) {
-      toast((err as Error).message);
+      if (!isDisposed()) toast(`Could not send: ${(err as Error).message}`);
     } finally {
-      inputEl.disabled = false;
-      sendBtn.disabled = false;
+      if (!isDisposed()) {
+        sendPhase = { kind: "editing" };
+        inputEl.disabled = false;
+        syncSendBtn();
+      }
     }
   }
 
@@ -798,23 +1085,144 @@ export function openReader(host: HTMLElement, addr: string, opts: ReaderOpts): R
     );
   });
 
-  escBtn.onclick = () => {
-    void post("keys", { terminal: addr, keys: ["esc"] }).then(
-      () => {
-        toast("Esc sent");
-        dispatch({ kind: "refresh_requested" });
-      },
-      (err) => toast((err as Error).message),
-    );
+  keysBtn.addEventListener("mousedown", (e) => e.preventDefault());
+  keysBtn.onclick = () => {
+    keysState = reduceKeysPanel(keysState, { kind: "toggle_panel" });
+    paintKeysPanel();
   };
 
-  inputEl.addEventListener("input", syncSendBtn);
-  inputEl.addEventListener("keydown", (e) => {
-    if (e.key === "Enter") {
-      e.preventDefault();
-      void submitReply();
+  keysTrayEl.addEventListener("mousedown", (e) => {
+    if ((e.target as Element).closest("button")) e.preventDefault();
+  });
+
+  modPromptBtn.onclick = () => {
+    inputEl.focus();
+  };
+
+  modCancelBtn.onclick = () => {
+    keysState = reduceKeysPanel(keysState, { kind: "clear_modifier" });
+    paintKeysPanel();
+  };
+
+  keysTrayEl.addEventListener("click", (e) => {
+    const btn = (e.target as HTMLElement).closest("button") as HTMLButtonElement | null;
+    if (!btn) return;
+    if (btn.dataset.m === "ctrl" || btn.dataset.m === "alt") {
+      keysState = reduceKeysPanel(keysState, { kind: "toggle_modifier", mod: btn.dataset.m });
+      paintKeysPanel();
+      return;
+    }
+    if (btn.dataset.k) {
+      const keyName = combineModifierWithKey(activeArmedModifier(keysState), btn.dataset.k);
+      sendTerminalKey(keyName);
     }
   });
+
+  fileInputEl.addEventListener("change", () => {
+    const picked = Array.from(fileInputEl.files ?? []);
+    fileInputEl.value = "";
+    attachImages(picked);
+  });
+
+  thumbsEl.addEventListener("click", (e) => {
+    if (sendPhase.kind !== "editing") return;
+    const rm = ((e.target as HTMLElement).closest("[data-rm]") as HTMLElement | null)?.dataset.rm;
+    if (!rm) return;
+    const id = Number(rm);
+    const res = removeReaderPhoto(photos, id);
+    if (!res.removed) return;
+    URL.revokeObjectURL(res.removed.previewUrl);
+    uploadPromises.delete(id);
+    photos = res.photos;
+    drawThumbs();
+  });
+
+  inputEl.addEventListener("paste", (e) => {
+    if (sendPhase.kind !== "editing") return;
+    const imgs = extractClipboardImages(e.clipboardData);
+    if (!imgs.length) return;
+    e.preventDefault();
+    attachImages(imgs);
+  });
+
+  inputEl.addEventListener("keydown", (e) => {
+    chordConsumedInKeydown = false;
+    const act = decideTextareaKeyAction({
+      key: e.key,
+      ctrlKey: e.ctrlKey,
+      metaKey: e.metaKey,
+      shiftKey: e.shiftKey,
+      altKey: e.altKey,
+      armedMod: activeArmedModifier(keysState),
+    });
+    switch (act.kind) {
+      case "send_key":
+        e.preventDefault();
+        chordConsumedInKeydown = true;
+        queueMicrotask(() => {
+          chordConsumedInKeydown = false;
+        });
+        sendTerminalKey(act.keyName);
+        return;
+      case "submit":
+        e.preventDefault();
+        void submitReply();
+        return;
+      case "pass":
+        return;
+      default: {
+        const _exhaustive: never = act;
+        return _exhaustive;
+      }
+    }
+  });
+
+  inputEl.addEventListener("keyup", () => {
+    chordConsumedInKeydown = false;
+  });
+
+  inputEl.addEventListener("beforeinput", (e) => {
+    if (chordConsumedInKeydown) {
+      chordConsumedInKeydown = false;
+      e.preventDefault();
+      return;
+    }
+    const act = decideBeforeInputKeyAction({
+      armedMod: activeArmedModifier(keysState),
+      inputType: e.inputType,
+      data: e.data,
+      cancelable: e.cancelable,
+    });
+    if (act.kind === "send_key") {
+      e.preventDefault();
+      sendTerminalKey(act.keyName);
+    }
+  });
+
+  inputEl.addEventListener("input", () => {
+    const armed = activeArmedModifier(keysState);
+    if (armed !== "none") {
+      const extracted = extractAppendedChordChar(
+        lastInputValue,
+        inputEl.value,
+        inputEl.selectionStart ?? inputEl.value.length,
+      );
+      if (extracted) {
+        inputEl.value = extracted.reverted;
+        inputEl.setSelectionRange(extracted.caret, extracted.caret);
+        sendTerminalKey(combineModifierWithKey(armed, extracted.keyName));
+        syncTextareaSize();
+        syncSendBtn();
+        return;
+      }
+    }
+    lastInputValue = inputEl.value;
+    if (lastInputValue) localStorage.setItem(draftKey, lastInputValue);
+    else localStorage.removeItem(draftKey);
+    syncTextareaSize();
+    syncSendBtn();
+  });
+
   sendBtn.onclick = () => {
     void submitReply();
   };
@@ -832,6 +1240,37 @@ export function openReader(host: HTMLElement, addr: string, opts: ReaderOpts): R
     dispatch({ kind: "tick" });
   }, READER_TIMINGS.workingPollMs);
 
+  // Pin .term to window.visualViewport when the mobile software keyboard opens on #rd-in.
+  const vv = window.visualViewport;
+  const termEl = host.closest(".term") as HTMLElement | null;
+  const syncReaderViewport = () => {
+    if (!termEl || document.querySelector(".scrim")) return;
+    if (!vv) {
+      termEl.style.height = "";
+      termEl.style.transform = "";
+      return;
+    }
+    const vp = computeSheetViewport({
+      layoutHeight: window.innerHeight,
+      visualHeight: vv.height,
+      offsetTop: vv.offsetTop,
+      inputFocused: document.activeElement === inputEl,
+      windowScrollY: window.scrollY,
+    });
+    if (vp.keyboard === "open") {
+      if (window.scrollY || window.scrollX) window.scrollTo(0, 0);
+      termEl.style.height = `${vp.height}px`;
+      termEl.style.transform = vp.top ? `translate3d(0, ${vp.top}px, 0)` : "";
+    } else {
+      termEl.style.height = "";
+      termEl.style.transform = "";
+    }
+  };
+  vv?.addEventListener("resize", syncReaderViewport);
+  vv?.addEventListener("scroll", syncReaderViewport);
+  inputEl.addEventListener("focus", syncReaderViewport);
+  inputEl.addEventListener("blur", syncReaderViewport);
+
   // Keep pinned_bottom views flush when iOS safe-area, URL bar, or soft keyboard resizes .rd-scroll.
   const resizeObserver =
     typeof ResizeObserver !== "undefined"
@@ -845,7 +1284,9 @@ export function openReader(host: HTMLElement, addr: string, opts: ReaderOpts): R
       : null;
   resizeObserver?.observe(scrollEl);
 
+  syncTextareaSize();
   syncSendBtn();
+  paintKeysPanel();
   if (cached) {
     paintTranscript("initial");
   } else {
@@ -869,14 +1310,41 @@ export function openReader(host: HTMLElement, addr: string, opts: ReaderOpts): R
       }
       dispatch({ kind: "refresh_requested" });
     },
+    syncDraft() {
+      if (isDisposed() || sendPhase.kind !== "editing") return;
+      const next = localStorage.getItem(draftKey) ?? "";
+      if (inputEl.value !== next) {
+        inputEl.value = next;
+        lastInputValue = next;
+        syncTextareaSize();
+        syncSendBtn();
+      }
+    },
     dispose() {
       dispatch({ kind: "dispose" });
       if (debounceTimer) {
         clearTimeout(debounceTimer);
         debounceTimer = 0;
       }
+      if (keyRefreshTimer) {
+        clearTimeout(keyRefreshTimer);
+        keyRefreshTimer = 0;
+      }
+      if (keyToastTimer) {
+        clearTimeout(keyToastTimer);
+        keyToastTimer = 0;
+      }
+      for (const p of photos) URL.revokeObjectURL(p.previewUrl);
+      photos = [];
+      uploadPromises.clear();
       clearInterval(pollTimer);
       resizeObserver?.disconnect();
+      vv?.removeEventListener("resize", syncReaderViewport);
+      vv?.removeEventListener("scroll", syncReaderViewport);
+      if (termEl && !document.querySelector(".scrim")) {
+        termEl.style.height = "";
+        termEl.style.transform = "";
+      }
       document.removeEventListener("visibilitychange", onVis);
       host.innerHTML = "";
     },

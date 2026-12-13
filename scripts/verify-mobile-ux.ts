@@ -284,19 +284,224 @@ async function run() {
     await page.waitForSelector(".rd-hc", { timeout: 8000 } as any);
     await injectIosSafeArea(page);
 
-    // 4. Clean Reader footer sizing + Terminal menu sheet cleanup + Compose unified toolbar (no Repaste / no Cancel / photo input)
+    // 4. Clean Reader footer sizing + Multi-line input + Inline photo attach + Terminal keys bar + sheets
     const footerMetrics = await page.evaluate(() => {
       const inp = document.querySelector("#rd-in") as HTMLElement;
       const mic = document.querySelector("#rd-mic") as HTMLElement;
+      const photoBtn = document.querySelector("#rd-photo-btn") as HTMLElement;
+      const keysBtn = document.querySelector("#rd-keys-btn") as HTMLElement;
       return {
+        tag: inp.tagName,
         inH: Math.round(inp.getBoundingClientRect().height),
         inFont: parseFloat(getComputedStyle(inp).fontSize),
         micW: Math.round(mic.getBoundingClientRect().width),
         micH: Math.round(mic.getBoundingClientRect().height),
+        photoW: Math.round(photoBtn.getBoundingClientRect().width),
+        photoH: Math.round(photoBtn.getBoundingClientRect().height),
+        keysW: Math.round(keysBtn.getBoundingClientRect().width),
+        keysH: Math.round(keysBtn.getBoundingClientRect().height),
       };
     });
+    assert(footerMetrics.tag === "TEXTAREA", `Reader reply input is multi-line <textarea> (tag=${footerMetrics.tag})`);
     assert(footerMetrics.inH >= 44 && footerMetrics.inFont >= 16, `Reader reply input taller and >=16px (${footerMetrics.inH}px, ${footerMetrics.inFont}px font)`);
     assert(footerMetrics.micW >= 48 && footerMetrics.micH >= 48, `Reader mic button >=48x48 (${footerMetrics.micW}x${footerMetrics.micH})`);
+    assert(footerMetrics.photoW >= 44 && footerMetrics.photoH >= 44, `Reader photo button >=44x44 (${footerMetrics.photoW}x${footerMetrics.photoH})`);
+    assert(footerMetrics.keysW >= 44 && footerMetrics.keysH >= 44, `Reader keys toggle button >=44x44 (${footerMetrics.keysW}x${footerMetrics.keysH})`);
+
+    // 4a. Clean Reader Terminal Keys bar (trust prompts + alt+m + sticky ctrl/alt modifiers)
+    await fetch(`${BASE}/api/_demo_log/reset`, { method: "POST" });
+    await clickSelector(page, "#rd-keys-btn");
+    await Bun.sleep(100);
+    const keysBarMetrics = await page.evaluate(() => {
+      const tray = document.querySelector("#rd-keys-tray") as HTMLElement;
+      const btn = document.querySelector("#rd-keys-btn") as HTMLElement;
+      const keys = Array.from(tray.querySelectorAll<HTMLButtonElement>(".rd-key"));
+      const minH = Math.min(...keys.map((k) => Math.round(k.getBoundingClientRect().height)));
+      const allHit = keys.every((k) => {
+        const r = k.getBoundingClientRect();
+        const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+        return !!hit && (hit === k || k.contains(hit));
+      });
+      return {
+        open: !tray.hidden && btn.getAttribute("aria-expanded") === "true",
+        count: keys.length,
+        minH,
+        allHit,
+        overflowX: document.documentElement.scrollWidth > document.documentElement.clientWidth,
+      };
+    });
+    assert(keysBarMetrics.open && keysBarMetrics.count === 16, `Keys tray opens with 16 trust/chord keys (open=${keysBarMetrics.open}, count=${keysBarMetrics.count})`);
+    assert(keysBarMetrics.minH >= 40 && keysBarMetrics.allHit, `All 16 terminal keys >=40px tall and unobstructed (minH=${keysBarMetrics.minH}px)`);
+    assert(!keysBarMetrics.overflowX, "Keys tray has zero horizontal overflow at 390px");
+
+    // Click direct keys (alt+m, 1, enter, shift+tab) and sticky modifier chords (alt + typing 'x', ctrl + enter)
+    await clickSelector(page, '#rd-keys-tray button[data-k="alt+m"]');
+    await clickSelector(page, '#rd-keys-tray button[data-k="1"]');
+    await clickSelector(page, '#rd-keys-tray button[data-k="enter"]');
+    await clickSelector(page, '#rd-keys-tray button[data-k="shift+tab"]');
+    await clickSelector(page, '#rd-keys-tray button[data-m="ctrl"]');
+    await clickSelector(page, '#rd-keys-tray button[data-k="enter"]');
+    // Arm Alt, then dispatch keydown 'x' on #rd-in -> sends alt+x without typing into textarea,
+    // and verify the very next non-keydown beforeinput (iOS Paste / QuickType) is NOT swallowed!
+    await clickSelector(page, '#rd-keys-tray button[data-m="alt"]');
+    const altChordRes = await page.evaluate(async () => {
+      const hintVisible = !(document.querySelector("#rd-keys-hint") as HTMLElement).hidden;
+      const ta = document.querySelector("#rd-in") as HTMLTextAreaElement;
+      const spinRect = (document.querySelector("#rd-spin") as HTMLElement).getBoundingClientRect();
+      const headRect = (document.querySelector(".rd-live-head") as HTMLElement).getBoundingClientRect();
+      ta.focus();
+      const ev = new KeyboardEvent("keydown", { key: "x", bubbles: true, cancelable: true });
+      const notCancelled = ta.dispatchEvent(ev);
+      await Promise.resolve();
+      const followUpPasteAllowed = ta.dispatchEvent(
+        new InputEvent("beforeinput", { inputType: "insertFromPaste", data: "ok", bubbles: true, cancelable: true }),
+      );
+      const stillArmed = (document.querySelector('#rd-keys-tray button[data-m="alt"]') as HTMLElement).classList.contains("on");
+      return {
+        hintVisible,
+        prevented: !notCancelled,
+        followUpPasteAllowed,
+        valueAfter: ta.value,
+        stillArmed,
+        spinLeftPad: Math.round(spinRect.left - headRect.left),
+      };
+    });
+    // Also verify Android non-cancelable insertCompositionText + input fallback sends alt+z and leaves textarea empty!
+    await clickSelector(page, '#rd-keys-tray button[data-m="alt"]');
+    const imeChordRes = await page.evaluate(() => {
+      const ta = document.querySelector("#rd-in") as HTMLTextAreaElement;
+      ta.dispatchEvent(
+        new InputEvent("beforeinput", { inputType: "insertCompositionText", data: "z", bubbles: true, cancelable: false }),
+      );
+      ta.value = "z";
+      ta.setSelectionRange(1, 1);
+      ta.dispatchEvent(new Event("input", { bubbles: true }));
+      const stillArmed = (document.querySelector('#rd-keys-tray button[data-m="alt"]') as HTMLElement).classList.contains("on");
+      return { valueAfter: ta.value, stillArmed };
+    });
+    await Bun.sleep(150);
+    const keyLog = (await (await fetch(`${BASE}/api/_demo_log`)).json()) as Array<{ path: string; body: { keys?: string[] } }>;
+    const sentKeySeq = keyLog.filter((e) => e.path === "/api/keys").flatMap((e) => e.body.keys ?? []);
+    assert(
+      JSON.stringify(sentKeySeq) === JSON.stringify(["alt+m", "1", "enter", "shift+tab", "ctrl+enter", "alt+x", "alt+z"]),
+      `Terminal keys bar dispatched exact key sequence in FIFO order (${JSON.stringify(sentKeySeq)})`,
+    );
+    assert(
+      altChordRes.hintVisible && altChordRes.prevented && altChordRes.followUpPasteAllowed && altChordRes.valueAfter === "" && !altChordRes.stillArmed,
+      "Armed Alt intercepts keydown as alt+x, never swallows next beforeinput, leaves textarea clean, and disarms",
+    );
+    assert(
+      imeChordRes.valueAfter === "" && !imeChordRes.stillArmed,
+      "Android non-cancelable insertCompositionText falls through to input diff, sends alt+z, reverts text, and disarms",
+    );
+    assert(
+      altChordRes.spinLeftPad >= 5,
+      `Status dot has >=5px left clearance inside .rd-live-head to prevent pulse clipping (${altChordRes.spinLeftPad}px)`,
+    );
+
+    // 4b. Multi-line input + inline photo upload (file input + paste) + combined send!
+    await fetch(`${BASE}/api/_demo_log/reset`, { method: "POST" });
+    const multiAndPhoto = await page.evaluate(async () => {
+      const ta = document.querySelector("#rd-in") as HTMLTextAreaElement;
+      const singleH = Math.round(ta.getBoundingClientRect().height);
+      // Plain Enter must NOT submit (not prevented).
+      const enterEv = new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true });
+      const enterAllowed = ta.dispatchEvent(enterEv);
+      ta.value = "First line\nSecond line\nThird line";
+      ta.dispatchEvent(new Event("input", { bubbles: true }));
+      const multiH = Math.round(ta.getBoundingClientRect().height);
+
+      // Attach a real 1x1 PNG via #rd-file change event.
+      const pngBytes = Uint8Array.from(
+        atob("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII="),
+        (c) => c.charCodeAt(0),
+      );
+      const file = new File([pngBytes], "issue.png", { type: "image/png" });
+      const dt = new DataTransfer();
+      dt.items.add(file);
+      const fileInput = document.querySelector("#rd-file") as HTMLInputElement;
+      Object.defineProperty(fileInput, "files", { configurable: true, value: dt.files });
+      fileInput.dispatchEvent(new Event("change", { bubbles: true }));
+      return {
+        singleH,
+        multiH,
+        enterAllowed,
+        sendVisible: !(document.querySelector("#rd-send") as HTMLElement).hidden,
+        micHidden: Boolean((document.querySelector("#rd-mic") as HTMLElement).hidden),
+      };
+    });
+    await Bun.sleep(250);
+    const thumbState = await page.evaluate(() => {
+      const thumbs = document.querySelector("#rd-thumbs") as HTMLElement;
+      const keyToast = document.querySelector("#rd-key-toast") as HTMLElement;
+      const tr = thumbs.getBoundingClientRect();
+      const kt = keyToast.hidden ? null : keyToast.getBoundingClientRect();
+      return {
+        thumbCount: document.querySelectorAll("#rd-thumbs .thumb").length,
+        uploadingCount: document.querySelectorAll("#rd-thumbs .thumb.up").length,
+        toastOverlapsThumbs: Boolean(kt && kt.bottom > tr.top),
+        overflowX: document.documentElement.scrollWidth > document.documentElement.clientWidth,
+      };
+    });
+    if (screenshotDir) {
+      await page.screenshot({ path: join(screenshotDir, "verify-reader-keys-photo-dark.png") });
+      await page.evaluate(() => { document.documentElement.dataset.theme = "light"; });
+      await Bun.sleep(80);
+      await page.screenshot({ path: join(screenshotDir, "verify-reader-keys-photo-light.png") });
+      await page.evaluate(() => { document.documentElement.dataset.theme = "dark"; });
+    }
+    assert(multiAndPhoto.enterAllowed && multiAndPhoto.multiH > multiAndPhoto.singleH + 20, `Multi-line textarea allows Enter newline and auto-grows (${multiAndPhoto.singleH}px -> ${multiAndPhoto.multiH}px)`);
+    assert(multiAndPhoto.sendVisible && multiAndPhoto.micHidden, "Send button replaces Mic button when text/photo is present");
+    assert(thumbState.thumbCount === 1 && thumbState.uploadingCount === 0 && !thumbState.toastOverlapsThumbs && !thumbState.overflowX, `Photo uploaded and rendered thumbnail with zero overlap/overflow (thumbs=${thumbState.thumbCount})`);
+
+    await clickSelector(page, "#rd-send");
+    await Bun.sleep(200);
+    const sendLog = (await (await fetch(`${BASE}/api/_demo_log`)).json()) as Array<{ path: string; body: Record<string, unknown> }>;
+    const putEntry = sendLog.find((e) => e.path === "/api/put");
+    const sendEntry = sendLog.find((e) => e.path === "/api/send");
+    const afterSend = await page.evaluate(() => ({
+      value: (document.querySelector("#rd-in") as HTMLTextAreaElement).value,
+      height: Math.round((document.querySelector("#rd-in") as HTMLTextAreaElement).getBoundingClientRect().height),
+      thumbs: document.querySelectorAll("#rd-thumbs .thumb").length,
+      micVisible: !(document.querySelector("#rd-mic") as HTMLElement).hidden,
+      draftStored: localStorage.getItem("draft:t1"),
+    }));
+    assert(Boolean(putEntry) && Number(putEntry?.body.bytes ?? 0) > 20, `Photo upload posted image payload to /api/put (bytes=${putEntry?.body.bytes})`);
+    assert(
+      sendEntry?.body.text === "First line\nSecond line\nThird line\n/tmp/issue.png",
+      `Combined multiline + photo submit sent exact payload (${JSON.stringify(sendEntry?.body.text)})`,
+    );
+    assert(
+      afterSend.value === "" && afterSend.height <= 46 && afterSend.thumbs === 0 && afterSend.micVisible && afterSend.draftStored === null,
+      "Submit clears textarea, collapses height, clears thumbs, clears draft, and restores Mic button",
+    );
+
+    // 4c. Clipboard image paste + thumbnail remove button
+    const pasteCount = await page.evaluate(() => {
+      const ta = document.querySelector("#rd-in") as HTMLTextAreaElement;
+      const pngBytes = Uint8Array.from(
+        atob("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII="),
+        (c) => c.charCodeAt(0),
+      );
+      const dt = new DataTransfer();
+      dt.items.add(new File([pngBytes], "clip.png", { type: "image/png" }));
+      const ev = new Event("paste", { bubbles: true, cancelable: true });
+      Object.defineProperty(ev, "clipboardData", { value: dt });
+      ta.dispatchEvent(ev);
+      return document.querySelectorAll("#rd-thumbs .thumb").length;
+    });
+    await Bun.sleep(150);
+    await clickSelector(page, "#rd-thumbs .thumb .x");
+    await Bun.sleep(60);
+    const afterRemove = await page.evaluate(() => ({
+      thumbs: document.querySelectorAll("#rd-thumbs .thumb").length,
+      micVisible: !(document.querySelector("#rd-mic") as HTMLElement).hidden,
+    }));
+    assert(pasteCount === 1 && afterRemove.thumbs === 0 && afterRemove.micVisible, "Clipboard image paste attaches photo and × removes it cleanly");
+
+    // Close keys tray cleanly before sheet checks
+    await clickSelector(page, "#rd-keys-btn");
+    await Bun.sleep(80);
 
     await clickSelector(page, "#tm");
     await page.waitForSelector(".tmlist", { timeout: 5000 } as any);

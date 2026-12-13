@@ -1200,7 +1200,7 @@ function viewTerm(r: Route) {
       }
       await post("send", { terminal: addr, text });
       reader?.notifyStateChange();
-    }, "", unlockScroll);
+    }, "", () => { unlockScroll?.(); reader?.syncDraft(); });
   };
 
   const syncMode = () => {
@@ -1262,7 +1262,7 @@ function viewTerm(r: Route) {
           openLink,
           onCompose: openQuickCompose,
           canDictate: ME.features.dictate,
-          icons: { mic: I.mic },
+          icons: { mic: I.mic, photo: I.photo, kbd: I.kbd, spin: I.spin },
           initialMeta: metaOf(cur ?? t),
           prefetchedRead: pendingRead,
         });

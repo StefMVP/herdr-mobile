@@ -126,6 +126,12 @@ for (const term of terminals) {
   const p = peek[String(term.a)];
   if (p) (term as Record<string, unknown>).peek = p;
 }
+const demoActionLog: Array<{ path: string; body: unknown }> = [];
+const recordDemoAction = (path: string, body: unknown) => {
+  demoActionLog.push({ path, body });
+  if (demoActionLog.length > 64) demoActionLog.shift();
+};
+
 Bun.serve<{ timer?: Timer }>({
   hostname: "127.0.0.1", port: PORT,
   async fetch(req, server) {
@@ -183,7 +189,28 @@ Bun.serve<{ timer?: Timer }>({
       }
       return json({ how, complete: true, text: olderPrefix + TRANSCRIPT.replace(/\x1b\[[0-9;]*m/g, "") });
     }
-    if (p === "/api/put") return json({ path: "/tmp/demo-photo.jpg" });
+    if (p === "/api/_demo_log") return json(demoActionLog);
+    if (p === "/api/_demo_log/reset" && req.method === "POST") {
+      demoActionLog.length = 0;
+      return json({ ok: true });
+    }
+    if (p === "/api/put") {
+      const b = await req.json().catch(() => ({})) as Record<string, unknown>;
+      const safeName = String(b.name ?? "demo-photo.jpg").replace(/[^a-zA-Z0-9._-]/g, "_") || "demo-photo.jpg";
+      const outPath = `/tmp/${safeName}`;
+      recordDemoAction(p, { terminal: b.terminal, name: safeName, bytes: typeof b.data === "string" ? b.data.length : 0 });
+      return json({ path: outPath });
+    }
+    if (p === "/api/keys" && req.method === "POST") {
+      const b = await req.json().catch(() => ({}));
+      recordDemoAction(p, b);
+      return json({ ok: true });
+    }
+    if (p === "/api/send" && req.method === "POST") {
+      const b = await req.json().catch(() => ({}));
+      recordDemoAction(p, b);
+      return json({ ok: true });
+    }
     if (p === "/api/dictate") return (await req.arrayBuffer(), await Bun.sleep(600), json({ text: DICTATED }));
     if (p === "/api/intake" && req.method === "POST") {
       const b = await req.json().catch(() => ({})) as Record<string, unknown>;

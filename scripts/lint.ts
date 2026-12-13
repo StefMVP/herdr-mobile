@@ -258,10 +258,24 @@ if (/^Environment=PATH=/m.test(read("scripts/herdr-mobile.service"))) {
   if (!/READER_HISTORY_STEPS\s*=\s*\[\s*0\b/.test(readerHistorySrc)) {
     fail("shared/reader-history.ts", "Clean Reader initial load must start at lines=0 (screen-first) and lazy-load deeper history on scroll-up");
   }
+  // 16. Clean Reader multi-line input, inline image attachments, and terminal keys tray invariants.
+  if (!readerSrc.includes('<textarea class="rd-in" id="rd-in"')) {
+    fail("web/src/reader.ts", "Clean Reader input #rd-in must be a multi-line <textarea>, not a single-line <input>");
+  }
+  if (!readerSrc.includes('id="rd-file"') || !readerSrc.includes('id="rd-keys-tray"') || !readerSrc.includes('id="rd-keys-btn"')) {
+    fail("web/src/reader.ts", "Clean Reader must include inline photo picker (#rd-file) and toggleable terminal keys bar (#rd-keys-btn / #rd-keys-tray)");
+  }
+  const submitIdx = readerSrc.indexOf("async function submitReply()");
+  const submitBody = submitIdx >= 0 ? extractBlock(readerSrc, submitIdx) : "";
+  const postSendAt = submitBody.indexOf('await post("send"');
+  const removeDraftAt = submitBody.indexOf("localStorage.removeItem(draftKey)");
+  if (postSendAt < 0 || removeDraftAt < 0 || postSendAt > removeDraftAt) {
+    fail("web/src/reader.ts", "Clean Reader submitReply() must await post('send') before clearing localStorage draft");
+  }
 }
 
 if (errors.length) {
   console.error("Structural lint failed:\n" + errors.map((e) => `  - ${e}`).join("\n"));
   process.exit(1);
 }
-console.log("lint ok (18 structural checks passed)");
+console.log("lint ok (19 structural checks passed)");
