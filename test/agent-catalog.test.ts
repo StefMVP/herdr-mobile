@@ -235,3 +235,71 @@ if [ "$mode" = "lead" ]; then printf '%s' '${withLeadModel}'; else printf '%s' '
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("FleetAgentCatalogAdapter expands {cwd} template safely in --settings JSON and rejects missing cwd", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "hm-agent-cwd-template-"));
+  try {
+    const clientsJson = JSON.stringify([
+      {
+        id: "agy",
+        executable: "agy",
+        enabled: true,
+        installed: true,
+        is_lead_default: true,
+        lead_argv: [
+          "agy",
+          "--dangerously-skip-permissions",
+          "--settings",
+          '{"trustedWorkspaces":["{cwd}"]}',
+          "--model",
+          "gemini-4-neon-xhigh",
+        ],
+      },
+    ]);
+    const fleetBin = makeExecutableScript(
+      dir,
+      "fleet-cwd-stub",
+      `if [ "$1" = "clients" ] && [ "$2" = "--json" ]; then printf '%s' '${clientsJson}'; exit 0; fi; exit 1`,
+    );
+
+    const adapter = new FleetAgentCatalogAdapter({
+      bin: fleetBin,
+      env: {},
+      whichFn: (cmd) => (cmd === "agy" ? "/usr/bin/agy" : null),
+    });
+    await adapter.refresh();
+
+    expect(() => adapter.resolveArgv("agy")).toThrow("folder is required");
+
+    const folder = '/tmp/my "quoted" dir/repo';
+    const argv = adapter.resolveArgv("agy", { cwd: folder });
+    expect(argv.every((a) => !a.includes("{cwd}"))).toBe(true);
+    const settingsIdx = argv.indexOf("--settings");
+    expect(settingsIdx).toBeGreaterThan(0);
+    const parsed: unknown = JSON.parse(argv[settingsIdx + 1]!);
+    expect(parsed).toEqual({ trustedWorkspaces: [folder] });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("FleetAgentCatalogAdapter materializes real fleet CLI agy lead_argv without leaking {cwd}", async () => {
+  const realFleet = Bun.which("fleet");
+  if (!realFleet) return;
+  const adapter = new FleetAgentCatalogAdapter({ bin: realFleet });
+  await adapter.refresh();
+  const hasAgy = adapter.agents().some((a) => a.cmd === "agy");
+  if (!hasAgy) return;
+  const folder = "/tmp/herdr-mobile-live-contract";
+  const argv = adapter.resolveArgv("agy", { cwd: folder });
+  expect(argv.every((a) => !a.includes("{cwd}"))).toBe(true);
+  const idx = argv.indexOf("--settings");
+  if (idx >= 0) {
+    const parsed: unknown = JSON.parse(argv[idx + 1]!);
+    expect(
+      parsed && typeof parsed === "object" && !Array.isArray(parsed) && "trustedWorkspaces" in parsed
+        ? parsed.trustedWorkspaces
+        : null,
+    ).toContain(folder);
+  }
+});

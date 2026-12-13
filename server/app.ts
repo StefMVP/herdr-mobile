@@ -60,7 +60,7 @@ export async function newSpace(
   const folder = String(b.folder ?? "").replace(/^~(?=\/|$)/, home);
   if (!folder.startsWith(home + "/") && folder !== home) throw new Error("folder must be in your home");
   if (!(await stat(folder).catch(() => null))?.isDirectory()) throw new Error("folder not found");
-  const argv = catalog.resolveArgv(String(b.agent ?? ""));
+  const argv = catalog.resolveArgv(String(b.agent ?? ""), { cwd: folder });
   const name = String(b.name ?? "").trim().slice(0, 60);
   return appDo("space.new", { folder, focus: false, ...(name ? { name } : {}), ...(argv.length ? { argv } : {}) });
 }

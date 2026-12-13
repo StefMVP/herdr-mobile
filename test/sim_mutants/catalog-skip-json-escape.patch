@@ -1,0 +1,33 @@
+diff --git i/server/agent-catalog.ts w/server/agent-catalog.ts
+index f630b46..a910096 100644
+--- i/server/agent-catalog.ts
++++ w/server/agent-catalog.ts
+@@ -205,27 +205,7 @@ type SettingsExpandResult =
+   | { kind: "err"; reason: string };
+ 
+ function expandSettingsJsonArg(raw: string, cwd: string): SettingsExpandResult {
+-  let parsed: unknown;
+-  try {
+-    parsed = JSON.parse(raw);
+-  } catch (error) {
+-    const detail = error instanceof Error ? error.message : String(error);
+-    return { kind: "err", reason: `invalid --settings JSON template: ${detail}` };
+-  }
+-  if (!isRecord(parsed)) {
+-    return { kind: "err", reason: "invalid --settings JSON template: expected object" };
+-  }
+-  const expanded = substituteJsonCwd(parsed, cwd);
+-  if (!isRecord(expanded)) {
+-    return { kind: "err", reason: "invalid --settings JSON template: expected object" };
+-  }
+-  const trustedRaw = expanded.trustedWorkspaces;
+-  if (Array.isArray(trustedRaw)) {
+-    const trusted = trustedRaw.filter((v): v is string => typeof v === "string" && v.length > 0);
+-    if (!trusted.includes(cwd)) trusted.push(cwd);
+-    expanded.trustedWorkspaces = trusted;
+-  }
+-  return { kind: "ok", serialized: JSON.stringify(expanded) };
++  return { kind: "ok", serialized: raw.replaceAll(CWD_PLACEHOLDER, cwd) };
+ }
+ 
+ type TemplateMaterializeResult =

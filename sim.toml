@@ -3,6 +3,7 @@ version = 1
 state_paths = [
   "shared/reader-state.ts",
   "shared/reader-history.ts",
+  "server/agent-catalog.ts",
 ]
 
 [[target]]
@@ -22,4 +23,18 @@ mutants = [
   "test/sim_mutants/no-spinner-hold.patch",
   "test/sim_mutants/no-reqid-guard.patch",
   "test/sim_mutants/no-stitch-cooldown.patch",
+]
+
+[[target]]
+id = "agent-catalog-trust"
+cmd = ["bun", "test/sim_agent_catalog.ts", "--seed", "{seed}"]
+sources = [
+  "server/agent-catalog.ts",
+  "test/sim_agent_catalog.ts",
+]
+seeds = 8
+timeout = 30
+mutants = [
+  "test/sim_mutants/catalog-skip-cwd-expand.patch",
+  "test/sim_mutants/catalog-skip-json-escape.patch",
 ]

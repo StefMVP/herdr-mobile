@@ -12,7 +12,8 @@ export type NonEmptyArgv = readonly [string, ...string[]];
 export type ChoiceLaunch =
   | { kind: "shell" }
   | { kind: "executable"; executable: string }
-  | { kind: "fleet_argv"; executable: string; argv: NonEmptyArgv }
+  | { kind: "fleet_argv_ready"; executable: string; argv: NonEmptyArgv }
+  | { kind: "fleet_argv_template"; executable: string; template: NonEmptyArgv }
   | { kind: "fleet_model"; executable: string; model: string };
 
 export type CatalogEntry = {
@@ -23,7 +24,13 @@ export type CatalogEntry = {
 export type ChoiceResolution =
   | { kind: "shell"; argv: [] }
   | { kind: "resolved"; argv: NonEmptyArgv }
+  | { kind: "missing_cwd"; raw: string }
+  | { kind: "invalid_template"; raw: string; reason: string }
   | { kind: "unknown"; raw: string };
+
+export type ResolveArgvOptions = {
+  cwd?: string;
+};
 
 export type AgentCatalogSource = "fleet" | "path";
 
@@ -50,7 +57,7 @@ export interface AgentCatalogProvider {
   readonly phase: AgentCatalogPhase;
   agents(): readonly AgentChoice[];
   refresh(): Promise<void>;
-  resolveArgv(raw: string): string[];
+  resolveArgv(raw: string, opts?: ResolveArgvOptions): string[];
 }
 
 export type ExecResult = {
@@ -170,9 +177,109 @@ export function parseFleetClientsJson(raw: unknown): FleetClientEntry[] | null {
   return entries;
 }
 
+const CWD_PLACEHOLDER = "{cwd}";
+
+function hasCwdPlaceholder(argv: readonly string[]): boolean {
+  return argv.some((arg) => arg.includes(CWD_PLACEHOLDER));
+}
+
+function substituteJsonCwd(value: unknown, cwd: string): unknown {
+  if (typeof value === "string") {
+    return value.includes(CWD_PLACEHOLDER) ? value.replaceAll(CWD_PLACEHOLDER, cwd) : value;
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => substituteJsonCwd(item, cwd));
+  }
+  if (isRecord(value)) {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value)) {
+      out[k] = substituteJsonCwd(v, cwd);
+    }
+    return out;
+  }
+  return value;
+}
+
+type SettingsExpandResult =
+  | { kind: "ok"; serialized: string }
+  | { kind: "err"; reason: string };
+
+function expandSettingsJsonArg(raw: string, cwd: string): SettingsExpandResult {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    return { kind: "err", reason: `invalid --settings JSON template: ${detail}` };
+  }
+  if (!isRecord(parsed)) {
+    return { kind: "err", reason: "invalid --settings JSON template: expected object" };
+  }
+  const expanded = substituteJsonCwd(parsed, cwd);
+  if (!isRecord(expanded)) {
+    return { kind: "err", reason: "invalid --settings JSON template: expected object" };
+  }
+  const trustedRaw = expanded.trustedWorkspaces;
+  if (Array.isArray(trustedRaw)) {
+    const trusted = trustedRaw.filter((v): v is string => typeof v === "string" && v.length > 0);
+    if (!trusted.includes(cwd)) trusted.push(cwd);
+    expanded.trustedWorkspaces = trusted;
+  }
+  return { kind: "ok", serialized: JSON.stringify(expanded) };
+}
+
+type TemplateMaterializeResult =
+  | { kind: "ok"; argv: NonEmptyArgv }
+  | { kind: "err"; reason: string };
+
+function materializeTemplateArgs(
+  head: string,
+  rest: readonly string[],
+  cwd: string,
+): TemplateMaterializeResult {
+  const out: string[] = [];
+  for (let i = 0; i < rest.length; i += 1) {
+    const arg = rest[i]!;
+    if (arg === "--settings" && i + 1 < rest.length) {
+      const val = rest[i + 1]!;
+      if (val.includes(CWD_PLACEHOLDER)) {
+        const expanded = expandSettingsJsonArg(val, cwd);
+        if (expanded.kind === "err") return expanded;
+        out.push(arg, expanded.serialized);
+      } else {
+        out.push(arg, val);
+      }
+      i += 1;
+      continue;
+    }
+    if (arg.startsWith("--settings=")) {
+      const val = arg.slice("--settings=".length);
+      if (val.includes(CWD_PLACEHOLDER)) {
+        const expanded = expandSettingsJsonArg(val, cwd);
+        if (expanded.kind === "err") return expanded;
+        out.push(`--settings=${expanded.serialized}`);
+      } else {
+        out.push(arg);
+      }
+      continue;
+    }
+    out.push(arg.includes(CWD_PLACEHOLDER) ? arg.replaceAll(CWD_PLACEHOLDER, cwd) : arg);
+  }
+  const materializedHead = head.includes(CWD_PLACEHOLDER)
+    ? head.replaceAll(CWD_PLACEHOLDER, cwd)
+    : head;
+  if (materializedHead.includes(CWD_PLACEHOLDER) || out.some((a) => a.includes(CWD_PLACEHOLDER))) {
+    return { kind: "err", reason: "unexpanded {cwd} placeholder remains in argv" };
+  }
+  return { kind: "ok", argv: [materializedHead, ...out] };
+}
+
 function launchForFleetClient(entry: FleetClientEntry): ChoiceLaunch {
   if (entry.leadArgv) {
-    return { kind: "fleet_argv", executable: entry.executable, argv: entry.leadArgv };
+    if (hasCwdPlaceholder(entry.leadArgv)) {
+      return { kind: "fleet_argv_template", executable: entry.executable, template: entry.leadArgv };
+    }
+    return { kind: "fleet_argv_ready", executable: entry.executable, argv: entry.leadArgv };
   }
   if (entry.id === "agy" || entry.executable === "agy") {
     const model = entry.leadModel ?? entry.defaultModel;
@@ -225,6 +332,7 @@ export function resolveChoice(
   raw: string,
   entries: readonly CatalogEntry[],
   whichFn: WhichFn,
+  cwd?: string,
 ): ChoiceResolution {
   const cmd = raw.trim();
   if (cmd === "" || cmd === "shell") return { kind: "shell", argv: [] };
@@ -235,12 +343,25 @@ export function resolveChoice(
       return { kind: "shell", argv: [] };
     case "executable":
       return { kind: "resolved", argv: [whichFn(entry.launch.executable) ?? entry.launch.executable] };
-    case "fleet_argv": {
+    case "fleet_argv_ready": {
       const [head, ...rest] = entry.launch.argv;
       const resolvedHead = head.includes("/")
         ? head
         : (whichFn(head) ?? whichFn(entry.launch.executable) ?? head);
       return { kind: "resolved", argv: [resolvedHead, ...rest] };
+    }
+    case "fleet_argv_template": {
+      const dir = typeof cwd === "string" ? cwd.trim() : "";
+      if (!dir) return { kind: "missing_cwd", raw };
+      const [head, ...rest] = entry.launch.template;
+      const resolvedHead = head.includes("/")
+        ? head
+        : (whichFn(head) ?? whichFn(entry.launch.executable) ?? head);
+      const materialized = materializeTemplateArgs(resolvedHead, rest, dir);
+      if (materialized.kind === "err") {
+        return { kind: "invalid_template", raw, reason: materialized.reason };
+      }
+      return { kind: "resolved", argv: materialized.argv };
     }
     case "fleet_model": {
       const exe = whichFn(entry.launch.executable) ?? entry.launch.executable;
@@ -257,13 +378,18 @@ export function resolveChoiceArgv(
   raw: string,
   entries: readonly CatalogEntry[],
   whichFn: WhichFn,
+  cwd?: string,
 ): string[] {
-  const resolution = resolveChoice(raw, entries, whichFn);
+  const resolution = resolveChoice(raw, entries, whichFn, cwd);
   switch (resolution.kind) {
     case "shell":
       return resolution.argv;
     case "resolved":
       return [...resolution.argv];
+    case "missing_cwd":
+      throw new Error(`folder is required to launch agent "${resolution.raw}"`);
+    case "invalid_template":
+      throw new Error(`invalid agent launch template for "${resolution.raw}": ${resolution.reason}`);
     case "unknown":
       throw new Error("unknown agent");
     default: {
@@ -349,8 +475,8 @@ export class PathDiscoveryAgentCatalogAdapter implements AgentCatalogProvider {
     this.phase = { kind: "ready", source: "path", agents, entries, updatedAt: Date.now() };
   }
 
-  resolveArgv(raw: string): string[] {
-    return resolveChoiceArgv(raw, this.ensureEntries(), this.whichFn);
+  resolveArgv(raw: string, opts?: ResolveArgvOptions): string[] {
+    return resolveChoiceArgv(raw, this.ensureEntries(), this.whichFn, opts?.cwd);
   }
 }
 
@@ -424,9 +550,9 @@ export class FleetAgentCatalogAdapter implements AgentCatalogProvider {
     };
   }
 
-  resolveArgv(raw: string): string[] {
+  resolveArgv(raw: string, opts?: ResolveArgvOptions): string[] {
     const entries = this.phase.kind === "uninitialized" ? [SHELL_ENTRY] : this.phase.entries;
-    return resolveChoiceArgv(raw, entries, this.whichFn);
+    return resolveChoiceArgv(raw, entries, this.whichFn, opts?.cwd);
   }
 }
 
@@ -511,15 +637,15 @@ export class FallbackAgentCatalogProvider implements AgentCatalogProvider {
     }
   }
 
-  resolveArgv(raw: string): string[] {
+  resolveArgv(raw: string, opts?: ResolveArgvOptions): string[] {
     switch (this.phase.kind) {
       case "ready":
         return this.phase.source === this.primary.source
-          ? this.primary.resolveArgv(raw)
-          : this.fallback.resolveArgv(raw);
+          ? this.primary.resolveArgv(raw, opts)
+          : this.fallback.resolveArgv(raw, opts);
       case "degraded":
       case "uninitialized":
-        return this.fallback.resolveArgv(raw);
+        return this.fallback.resolveArgv(raw, opts);
       default: {
         const _exhaustive: never = this.phase;
         return _exhaustive;

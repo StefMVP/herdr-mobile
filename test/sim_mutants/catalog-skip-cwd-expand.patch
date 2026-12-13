@@ -1,0 +1,23 @@
+diff --git i/server/agent-catalog.ts w/server/agent-catalog.ts
+index f630b46..f2758a8 100644
+--- i/server/agent-catalog.ts
++++ w/server/agent-catalog.ts
+@@ -351,17 +351,11 @@ export function resolveChoice(
+       return { kind: "resolved", argv: [resolvedHead, ...rest] };
+     }
+     case "fleet_argv_template": {
+-      const dir = typeof cwd === "string" ? cwd.trim() : "";
+-      if (!dir) return { kind: "missing_cwd", raw };
+       const [head, ...rest] = entry.launch.template;
+       const resolvedHead = head.includes("/")
+         ? head
+         : (whichFn(head) ?? whichFn(entry.launch.executable) ?? head);
+-      const materialized = materializeTemplateArgs(resolvedHead, rest, dir);
+-      if (materialized.kind === "err") {
+-        return { kind: "invalid_template", raw, reason: materialized.reason };
+-      }
+-      return { kind: "resolved", argv: materialized.argv };
++      return { kind: "resolved", argv: [resolvedHead, ...rest] };
+     }
+     case "fleet_model": {
+       const exe = whichFn(entry.launch.executable) ?? entry.launch.executable;
