@@ -113,3 +113,125 @@ printf '[{"id":"agy","executable":"agy","enabled":true,"installed":true},{"id":"
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("FleetAgentCatalogAdapter preserves lead_argv flags and orders is_lead_default first", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "hm-agent-lead-argv-"));
+  try {
+    const clientsJson = JSON.stringify([
+      {
+        id: "claude",
+        executable: "claude",
+        enabled: true,
+        installed: true,
+        is_lead_default: false,
+        default_model: "claude-opus-5-5",
+        lead_model: null,
+        lead_argv: ["claude", "--model", "claude-opus-5-5"],
+      },
+      {
+        id: "opencode",
+        executable: "opencode",
+        enabled: true,
+        installed: true,
+        is_lead_default: false,
+        lead_argv: ["/opt/opencode/bin/opencode", "--prompt", "hi"],
+      },
+      {
+        id: "agy",
+        executable: "agy",
+        enabled: true,
+        installed: true,
+        is_lead_default: true,
+        default_model: "gemini-4-neon-medium",
+        lead_model: "gemini-4-neon-xhigh",
+        lead_argv: ["agy", "--model", "gemini-4-neon-xhigh", "--dangerously-skip-permissions"],
+      },
+    ]);
+    const fleetBin = makeExecutableScript(
+      dir,
+      "fleet-lead-stub",
+      `if [ "$1" = "clients" ] && [ "$2" = "--json" ]; then printf '%s' '${clientsJson}'; exit 0; fi; exit 1`,
+    );
+
+    const adapter = new FleetAgentCatalogAdapter({
+      bin: fleetBin,
+      env: {},
+      whichFn: (cmd) => (cmd === "agy" || cmd === "claude" || cmd === "opencode" ? `/usr/bin/${cmd}` : null),
+    });
+    await adapter.refresh();
+
+    expect(adapter.agents().map((a) => a.cmd)).toEqual(["agy", "claude", "opencode", ""]);
+    expect(adapter.resolveArgv("agy")).toEqual([
+      "/usr/bin/agy",
+      "--model",
+      "gemini-4-neon-xhigh",
+      "--dangerously-skip-permissions",
+    ]);
+    expect(adapter.resolveArgv("claude")).toEqual(["/usr/bin/claude", "--model", "claude-opus-5-5"]);
+    // Already-absolute argv[0] is preserved without clobbering.
+    expect(adapter.resolveArgv("opencode")).toEqual(["/opt/opencode/bin/opencode", "--prompt", "hi"]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("FleetAgentCatalogAdapter falls back to agy --model (lead_model ?? default_model) when lead_argv is absent", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "hm-agent-model-fallback-"));
+  try {
+    const modeFile = join(dir, "mode");
+    const withLeadModel = JSON.stringify([
+      {
+        id: "claude",
+        executable: "claude",
+        enabled: true,
+        installed: true,
+        is_lead_default: false,
+        default_model: "claude-opus-5-5",
+        lead_model: null,
+      },
+      {
+        id: "agy",
+        executable: "agy",
+        enabled: true,
+        installed: true,
+        is_lead_default: true,
+        default_model: "gemini-4-neon-medium",
+        lead_model: "gemini-4-neon-xhigh",
+      },
+    ]);
+    const withDefaultOnly = JSON.stringify([
+      {
+        id: "agy",
+        executable: "agy",
+        enabled: true,
+        installed: true,
+        is_lead_default: true,
+        default_model: "gemini-4-neon-medium",
+        lead_model: null,
+      },
+    ]);
+    writeFileSync(modeFile, "lead");
+    const fleetBin = makeExecutableScript(
+      dir,
+      "fleet-model-stub",
+      `mode=$(cat "${modeFile}")
+if [ "$mode" = "lead" ]; then printf '%s' '${withLeadModel}'; else printf '%s' '${withDefaultOnly}'; fi`,
+    );
+
+    const adapter = new FleetAgentCatalogAdapter({
+      bin: fleetBin,
+      env: {},
+      whichFn: (cmd) => (cmd === "agy" || cmd === "claude" ? `/usr/bin/${cmd}` : null),
+    });
+    await adapter.refresh();
+    expect(adapter.agents().map((a) => a.cmd)).toEqual(["agy", "claude", ""]);
+    expect(adapter.resolveArgv("agy")).toEqual(["/usr/bin/agy", "--model", "gemini-4-neon-xhigh"]);
+    expect(adapter.resolveArgv("claude")).toEqual(["/usr/bin/claude"]);
+
+    writeFileSync(modeFile, "default");
+    await adapter.refresh();
+    expect(adapter.resolveArgv("agy")).toEqual(["/usr/bin/agy", "--model", "gemini-4-neon-medium"]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

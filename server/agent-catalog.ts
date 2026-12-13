@@ -7,12 +7,43 @@ export type AgentChoice = {
   cmd: string;
 };
 
+export type NonEmptyArgv = readonly [string, ...string[]];
+
+export type ChoiceLaunch =
+  | { kind: "shell" }
+  | { kind: "executable"; executable: string }
+  | { kind: "fleet_argv"; executable: string; argv: NonEmptyArgv }
+  | { kind: "fleet_model"; executable: string; model: string };
+
+export type CatalogEntry = {
+  choice: AgentChoice;
+  launch: ChoiceLaunch;
+};
+
+export type ChoiceResolution =
+  | { kind: "shell"; argv: [] }
+  | { kind: "resolved"; argv: NonEmptyArgv }
+  | { kind: "unknown"; raw: string };
+
 export type AgentCatalogSource = "fleet" | "path";
 
 export type AgentCatalogPhase =
   | { kind: "uninitialized" }
-  | { kind: "ready"; source: AgentCatalogSource; agents: readonly AgentChoice[]; updatedAt: number }
-  | { kind: "degraded"; source: "path"; agents: readonly AgentChoice[]; updatedAt: number; reason: string };
+  | {
+      kind: "ready";
+      source: AgentCatalogSource;
+      agents: readonly AgentChoice[];
+      entries: readonly CatalogEntry[];
+      updatedAt: number;
+    }
+  | {
+      kind: "degraded";
+      source: "path";
+      agents: readonly AgentChoice[];
+      entries: readonly CatalogEntry[];
+      updatedAt: number;
+      reason: string;
+    };
 
 export interface AgentCatalogProvider {
   readonly source: AgentCatalogSource;
@@ -33,6 +64,7 @@ export type ExecFn = (argv: string[], timeoutMs: number) => Promise<ExecResult>;
 export type WhichFn = (cmd: string) => string | null;
 
 const SHELL_CHOICE: AgentChoice = { label: "Shell", cmd: "" };
+const SHELL_ENTRY: CatalogEntry = { choice: SHELL_CHOICE, launch: { kind: "shell" } };
 
 const DISPLAY_LABELS: Readonly<Record<string, string>> = {
   agy: "Antigravity",
@@ -81,13 +113,37 @@ function labelForFleetClient(id: string, executable: string, explicitLabel?: str
   return id.charAt(0).toUpperCase() + id.slice(1);
 }
 
+export type FleetClientAvailability = "available" | "disabled" | "not_installed";
+export type FleetClientRole = "lead_default" | "standard";
+
 export type FleetClientEntry = {
   id: string;
   executable: string;
-  enabled: boolean;
-  installed: boolean;
+  availability: FleetClientAvailability;
+  role: FleetClientRole;
   label?: string;
+  leadArgv?: NonEmptyArgv;
+  leadModel?: string;
+  defaultModel?: string;
 };
+
+function parseOptionalNonEmptyString(raw: unknown): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function parseNonEmptyStringArray(raw: unknown): NonEmptyArgv | undefined {
+  if (!Array.isArray(raw) || raw.length === 0) return undefined;
+  const out: string[] = [];
+  for (const el of raw) {
+    if (typeof el !== "string") return undefined;
+    out.push(el);
+  }
+  const [first, ...rest] = out;
+  if (!first || !first.trim()) return undefined;
+  return [first, ...rest];
+}
 
 export function parseFleetClientsJson(raw: unknown): FleetClientEntry[] | null {
   if (!Array.isArray(raw)) return null;
@@ -99,41 +155,122 @@ export function parseFleetClientsJson(raw: unknown): FleetClientEntry[] | null {
     if (!id || !executable || !SAFE_CMD_RE.test(executable)) continue;
     const enabled = typeof item.enabled === "boolean" ? item.enabled : true;
     const installed = typeof item.installed === "boolean" ? item.installed : true;
-    const label = typeof item.label === "string" ? item.label : undefined;
-    entries.push({ id, executable, enabled, installed, label });
+    const availability: FleetClientAvailability = !enabled
+      ? "disabled"
+      : !installed
+        ? "not_installed"
+        : "available";
+    const role: FleetClientRole = item.is_lead_default === true ? "lead_default" : "standard";
+    const label = parseOptionalNonEmptyString(item.label);
+    const leadArgv = parseNonEmptyStringArray(item.lead_argv);
+    const leadModel = parseOptionalNonEmptyString(item.lead_model);
+    const defaultModel = parseOptionalNonEmptyString(item.default_model);
+    entries.push({ id, executable, availability, role, label, leadArgv, leadModel, defaultModel });
   }
   return entries;
+}
+
+function launchForFleetClient(entry: FleetClientEntry): ChoiceLaunch {
+  if (entry.leadArgv) {
+    return { kind: "fleet_argv", executable: entry.executable, argv: entry.leadArgv };
+  }
+  if (entry.id === "agy" || entry.executable === "agy") {
+    const model = entry.leadModel ?? entry.defaultModel;
+    if (model) {
+      return { kind: "fleet_model", executable: entry.executable, model };
+    }
+  }
+  return { kind: "executable", executable: entry.executable };
+}
+
+export function buildCatalogEntriesFromFleet(
+  entries: readonly FleetClientEntry[],
+  custom: readonly AgentChoice[] = [],
+): CatalogEntry[] {
+  const seen = new Set<string>();
+  const out: CatalogEntry[] = [];
+  for (const item of custom) {
+    if (seen.has(item.cmd)) continue;
+    seen.add(item.cmd);
+    out.push({ choice: item, launch: { kind: "executable", executable: item.cmd } });
+  }
+  const available = entries.filter((entry) => entry.availability === "available");
+  const ordered = [
+    ...available.filter((entry) => entry.role === "lead_default"),
+    ...available.filter((entry) => entry.role === "standard"),
+  ];
+  for (const entry of ordered) {
+    if (seen.has(entry.executable)) continue;
+    seen.add(entry.executable);
+    out.push({
+      choice: {
+        label: labelForFleetClient(entry.id, entry.executable, entry.label),
+        cmd: entry.executable,
+      },
+      launch: launchForFleetClient(entry),
+    });
+  }
+  out.push(SHELL_ENTRY);
+  return out;
 }
 
 export function buildAgentChoicesFromFleet(
   entries: readonly FleetClientEntry[],
   custom: readonly AgentChoice[] = [],
 ): AgentChoice[] {
-  const seen = new Set<string>();
-  const out: AgentChoice[] = [];
-  for (const item of custom) {
-    if (seen.has(item.cmd)) continue;
-    seen.add(item.cmd);
-    out.push(item);
-  }
-  for (const entry of entries) {
-    if (!entry.enabled || !entry.installed) continue;
-    if (seen.has(entry.executable)) continue;
-    seen.add(entry.executable);
-    out.push({
-      label: labelForFleetClient(entry.id, entry.executable, entry.label),
-      cmd: entry.executable,
-    });
-  }
-  out.push(SHELL_CHOICE);
-  return out;
+  return buildCatalogEntriesFromFleet(entries, custom).map((entry) => entry.choice);
 }
 
-function resolveChoiceArgv(raw: string, choices: readonly AgentChoice[], whichFn: WhichFn): string[] {
+export function resolveChoice(
+  raw: string,
+  entries: readonly CatalogEntry[],
+  whichFn: WhichFn,
+): ChoiceResolution {
   const cmd = raw.trim();
-  if (cmd === "" || cmd === "shell") return [];
-  if (!choices.some((a) => a.cmd === cmd)) throw new Error("unknown agent");
-  return [whichFn(cmd) ?? cmd];
+  if (cmd === "" || cmd === "shell") return { kind: "shell", argv: [] };
+  const entry = entries.find((item) => item.choice.cmd === cmd);
+  if (!entry) return { kind: "unknown", raw };
+  switch (entry.launch.kind) {
+    case "shell":
+      return { kind: "shell", argv: [] };
+    case "executable":
+      return { kind: "resolved", argv: [whichFn(entry.launch.executable) ?? entry.launch.executable] };
+    case "fleet_argv": {
+      const [head, ...rest] = entry.launch.argv;
+      const resolvedHead = head.includes("/")
+        ? head
+        : (whichFn(head) ?? whichFn(entry.launch.executable) ?? head);
+      return { kind: "resolved", argv: [resolvedHead, ...rest] };
+    }
+    case "fleet_model": {
+      const exe = whichFn(entry.launch.executable) ?? entry.launch.executable;
+      return { kind: "resolved", argv: [exe, "--model", entry.launch.model] };
+    }
+    default: {
+      const _exhaustive: never = entry.launch;
+      return _exhaustive;
+    }
+  }
+}
+
+export function resolveChoiceArgv(
+  raw: string,
+  entries: readonly CatalogEntry[],
+  whichFn: WhichFn,
+): string[] {
+  const resolution = resolveChoice(raw, entries, whichFn);
+  switch (resolution.kind) {
+    case "shell":
+      return resolution.argv;
+    case "resolved":
+      return [...resolution.argv];
+    case "unknown":
+      throw new Error("unknown agent");
+    default: {
+      const _exhaustive: never = resolution;
+      return _exhaustive;
+    }
+  }
 }
 
 async function defaultExec(argv: string[], timeoutMs: number): Promise<ExecResult> {
@@ -171,38 +308,49 @@ export class PathDiscoveryAgentCatalogAdapter implements AgentCatalogProvider {
     this.whichFn = whichFn;
   }
 
-  private compute(): AgentChoice[] {
+  private compute(): CatalogEntry[] {
     const custom = parseCustomAgents(this.env);
     const seen = new Set<string>();
-    const out: AgentChoice[] = [];
+    const out: CatalogEntry[] = [];
     for (const item of [...custom, ...STANDALONE_CANDIDATES]) {
       if (seen.has(item.cmd)) continue;
       if (custom.some((c) => c.cmd === item.cmd) || this.whichFn(item.cmd)) {
         seen.add(item.cmd);
-        out.push(item);
+        out.push({ choice: item, launch: { kind: "executable", executable: item.cmd } });
       }
     }
-    if (!out.length) out.push(...STANDALONE_CANDIDATES.slice(0, 4));
-    out.push(SHELL_CHOICE);
+    if (!out.length) {
+      for (const item of STANDALONE_CANDIDATES.slice(0, 4)) {
+        out.push({ choice: item, launch: { kind: "executable", executable: item.cmd } });
+      }
+    }
+    out.push(SHELL_ENTRY);
     return out;
   }
 
-  agents(): readonly AgentChoice[] {
+  private ensureEntries(): readonly CatalogEntry[] {
     if (this.phase.kind === "uninitialized") {
-      const list = this.compute();
-      this.phase = { kind: "ready", source: "path", agents: list, updatedAt: Date.now() };
-      return list;
+      const entries = this.compute();
+      const agents = entries.map((entry) => entry.choice);
+      this.phase = { kind: "ready", source: "path", agents, entries, updatedAt: Date.now() };
+      return entries;
     }
-    return this.phase.agents;
+    return this.phase.entries;
+  }
+
+  agents(): readonly AgentChoice[] {
+    this.ensureEntries();
+    return this.phase.kind === "uninitialized" ? [SHELL_CHOICE] : this.phase.agents;
   }
 
   async refresh(): Promise<void> {
-    const list = this.compute();
-    this.phase = { kind: "ready", source: "path", agents: list, updatedAt: Date.now() };
+    const entries = this.compute();
+    const agents = entries.map((entry) => entry.choice);
+    this.phase = { kind: "ready", source: "path", agents, entries, updatedAt: Date.now() };
   }
 
   resolveArgv(raw: string): string[] {
-    return resolveChoiceArgv(raw, this.agents(), this.whichFn);
+    return resolveChoiceArgv(raw, this.ensureEntries(), this.whichFn);
   }
 }
 
@@ -265,12 +413,20 @@ export class FleetAgentCatalogAdapter implements AgentCatalogProvider {
       throw new Error("fleet clients --json returned an unexpected payload");
     }
     const custom = parseCustomAgents(this.env);
-    const list = buildAgentChoicesFromFleet(entries, custom);
-    this.phase = { kind: "ready", source: "fleet", agents: list, updatedAt: Date.now() };
+    const catalogEntries = buildCatalogEntriesFromFleet(entries, custom);
+    const list = catalogEntries.map((entry) => entry.choice);
+    this.phase = {
+      kind: "ready",
+      source: "fleet",
+      agents: list,
+      entries: catalogEntries,
+      updatedAt: Date.now(),
+    };
   }
 
   resolveArgv(raw: string): string[] {
-    return resolveChoiceArgv(raw, this.agents(), this.whichFn);
+    const entries = this.phase.kind === "uninitialized" ? [SHELL_ENTRY] : this.phase.entries;
+    return resolveChoiceArgv(raw, entries, this.whichFn);
   }
 }
 
@@ -326,20 +482,26 @@ export class FallbackAgentCatalogProvider implements AgentCatalogProvider {
   private async doRefresh(): Promise<void> {
     try {
       await this.primary.refresh();
+      const entries =
+        this.primary.phase.kind === "uninitialized" ? [SHELL_ENTRY] : this.primary.phase.entries;
       this.phase = {
         kind: "ready",
         source: this.primary.source,
         agents: this.primary.agents(),
+        entries,
         updatedAt: Date.now(),
       };
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error);
       const wasDegraded = this.phase.kind === "degraded";
       await this.fallback.refresh();
+      const entries =
+        this.fallback.phase.kind === "uninitialized" ? [SHELL_ENTRY] : this.fallback.phase.entries;
       this.phase = {
         kind: "degraded",
         source: "path",
         agents: this.fallback.agents(),
+        entries,
         updatedAt: Date.now(),
         reason,
       };
