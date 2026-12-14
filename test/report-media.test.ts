@@ -177,3 +177,22 @@ test("PreparedHtmlCache evicts least-recently-used entries beyond byte cap", () 
   expect(cache.get("a")).toBe("1234567890");
   expect(cache.get("c")).toBe("klmnopqrst");
 });
+
+test("extractInlineVideos extracts large raster data:image/* URIs above threshold while keeping tiny icons inline", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "hm-media-img-"));
+  try {
+    const bigPng = new Uint8Array(70_000).fill(0xab);
+    const bigPngB64 = Buffer.from(bigPng).toString("base64");
+    const html = `<img class="tiny" src="data:image/png;base64,iVBORw0KGgo="><img class="big" src="data:image/png;base64,${bigPngB64}">`;
+    const extracted = await extractInlineVideos({ html, cacheDir: dir });
+    expect(extracted.extractedCount).toBe(1);
+    expect(extracted.urls[0]).toMatch(/^\/f\/_media\/[0-9a-f]{24}\.png$/);
+    expect(extracted.html).toContain('class="tiny" src="data:image/png;base64,iVBORw0KGgo="');
+    expect(extracted.html).toContain(`class="big" src="${extracted.urls[0]}"`);
+    const resolved = await resolveCachedMedia(dir, basename(extracted.urls[0]!));
+    expect(resolved).not.toBeNull();
+    expect(readFileSync(resolved!).byteLength).toBe(bigPng.length);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

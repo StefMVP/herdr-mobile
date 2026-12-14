@@ -11,10 +11,20 @@ const VIDEO_EXT_BY_SUBTYPE: Record<string, string> = {
   ogg: ".ogv",
 };
 
-const MEDIA_FILE_RE = /^[0-9a-f]{24}\.(?:mp4|webm|mov|ogv)$/;
-const VIDEO_DATA_URI_PREFIX_RE = /data:video\/(mp4|webm|quicktime|ogg)(?:;[^;,"'<>)\s]*)*;base64,/gi;
+const IMAGE_EXT_BY_SUBTYPE: Record<string, string> = {
+  png: ".png",
+  jpeg: ".jpg",
+  jpg: ".jpg",
+  webp: ".webp",
+  gif: ".gif",
+  avif: ".avif",
+};
+
+const MEDIA_FILE_RE = /^[0-9a-f]{24}\.(?:mp4|webm|mov|ogv|png|jpg|webp|gif|avif)$/;
+const MEDIA_DATA_URI_PREFIX_RE = /data:(video|image)\/(mp4|webm|quicktime|ogg|png|jpe?g|webp|gif|avif)(?:;[^;,"'<>)\s]*)*;base64,/gi;
 
 export const DEFAULT_MEDIA_CACHE_MAX_BYTES = 2 * 1024 * 1024 * 1024; // 2 GiB
+export const DEFAULT_INLINE_IMAGE_THRESHOLD_BYTES = 64 * 1024; // 64 KiB base64 (~48 KiB raw)
 
 export type ByteRangeParse =
   | { readonly kind: "none" }
@@ -217,7 +227,8 @@ export type ExtractInlineVideosResult = {
 
 /**
  * Scan an HTML report linearly (no backtracking over base64 payloads) for inline
- * `data:video/*;base64,...` URIs, persist each decoded video atomically to `cacheDir`
+ * `data:video/*;base64,...` URIs (always) and large raster `data:image/*;base64,...` URIs
+ * (above `imageThresholdBytes`), persist each decoded file atomically to `cacheDir`
  * keyed by SHA-256 content hash, and rewrite the HTML to reference `${urlPrefix}/<hash><ext>`.
  */
 export async function extractInlineVideos({
@@ -225,17 +236,24 @@ export async function extractInlineVideos({
   cacheDir,
   urlPrefix = "/f/_media",
   maxCacheBytes = DEFAULT_MEDIA_CACHE_MAX_BYTES,
+  imageThresholdBytes = DEFAULT_INLINE_IMAGE_THRESHOLD_BYTES,
 }: {
   readonly html: string;
   readonly cacheDir: string;
   readonly urlPrefix?: string;
   readonly maxCacheBytes?: number;
+  readonly imageThresholdBytes?: number;
 }): Promise<ExtractInlineVideosResult> {
-  if (!html.includes("data:video/") && !html.includes("DATA:VIDEO/")) {
+  if (
+    !html.includes("data:video/")
+    && !html.includes("DATA:VIDEO/")
+    && !html.includes("data:image/")
+    && !html.includes("DATA:IMAGE/")
+  ) {
     return { html, extractedCount: 0, urls: [] };
   }
 
-  const re = new RegExp(VIDEO_DATA_URI_PREFIX_RE.source, "gi");
+  const re = new RegExp(MEDIA_DATA_URI_PREFIX_RE.source, "gi");
   const parts: string[] = [];
   const urls: string[] = [];
   let cursor = 0;
@@ -246,9 +264,11 @@ export async function extractInlineVideos({
     const uriStart = m.index;
     const payloadStart = re.lastIndex;
     const end = findDataUriEnd(html, uriStart, payloadStart);
-    const subtype = (m[1] ?? "").toLowerCase();
-    const ext = VIDEO_EXT_BY_SUBTYPE[subtype];
-    if (!ext || end <= payloadStart) {
+    const kind = (m[1] ?? "").toLowerCase();
+    const subtype = (m[2] ?? "").toLowerCase();
+    const ext = kind === "video" ? VIDEO_EXT_BY_SUBTYPE[subtype] : IMAGE_EXT_BY_SUBTYPE[subtype];
+    const b64Len = end - payloadStart;
+    if (!ext || b64Len <= 0 || (kind === "image" && b64Len < imageThresholdBytes)) {
       re.lastIndex = Math.max(payloadStart, end);
       continue;
     }
