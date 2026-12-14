@@ -175,6 +175,7 @@ svg { display: block; }
 .crow .cicon { flex: none; width: 50px; height: 50px; padding: 0; border-radius: 25px; }
 .crow .cicon svg { width: 22px; height: 22px; }
 .crow .cicon.on { background: color-mix(in srgb, var(--accent) 18%, var(--card2)); color: var(--accent); }
+.crow .cicon.disabled { opacity: .4; pointer-events: none; }
 .crow .csend { flex: 1; height: 50px; padding: 0 16px; border-radius: 25px; font-size: 16px; font-weight: 700; }
 .btn { display: inline-flex; align-items: center; justify-content: center; gap: 6px; height: 48px; padding: 0 18px; border-radius: 24px; background: var(--accent); color: var(--on-accent); font-weight: 600; font-size: 16px; transition: transform .08s ease; }
 .btn:active { transform: scale(.97); }
@@ -341,13 +342,9 @@ svg { display: block; }
 .wk.on { background: var(--ok); color: #0b1f12; }
 .search.hide { display: none; }
 
-/* voice-to-space intake */
-.intake-pill-status { align-self: flex-start; padding: 3px 10px; margin: 0 2px 8px; border-radius: 999px; background: color-mix(in srgb, var(--accent) 16%, var(--card2)); color: var(--accent); font-size: 12px; font-weight: 600; flex: none; }
-.intake-pill-status[hidden] { display: none; }
-.intake-err { margin-top: 8px; padding: 8px 12px; border-radius: 12px; background: var(--needs-bg); color: var(--needs); font-size: 14px; font-weight: 500; flex: none; }
-.intake-err[hidden] { display: none; }
-.intake-row .intake-act { flex: 1; height: 48px; }
-.intake-row .intake-act svg { width: 19px; height: 19px; flex: none; }
+/* unified compose inline error */
+.compose-err { margin-top: 8px; padding: 8px 12px; border-radius: 12px; background: var(--needs-bg); color: var(--needs); font-size: 14px; font-weight: 500; flex: none; }
+.compose-err[hidden] { display: none; }
 
 /* level 2 AG-style clean reader */
 .reader { position: absolute; inset: 0; display: flex; flex-direction: column; background: var(--bg); max-width: 100%; overflow: hidden; }

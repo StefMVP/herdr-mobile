@@ -425,7 +425,7 @@ async function runSuite() {
     };
 
     await runSheetFlow("compose", `${BASE}/t/t1`, "#rd-mic", "#ta", "#ckbd");
-    await runSheetFlow("intake", `${BASE}/inbox`, "#voice-intake", "#ita", "#ikbd");
+    await runSheetFlow("intake", `${BASE}/inbox`, "#voice-intake", "#ta", "#ckbd");
   } finally {
     await browser.close().catch(() => {});
     demo.kill();

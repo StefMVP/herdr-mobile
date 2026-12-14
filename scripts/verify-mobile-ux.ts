@@ -82,6 +82,7 @@ async function run() {
     viewport: { width: 390, height: 844 },
     deviceScaleFactor: 2,
     hasTouch: true,
+    args: ["--use-fake-ui-for-media-stream", "--use-fake-device-for-media-stream"],
   } as any);
   await Stagehand.create({ browser } as any);
   const page = (await browser.context.activePage()) ?? (await browser.context.newPage());
@@ -557,21 +558,105 @@ async function run() {
     await clickSelector(page, ".scrim");
     await Bun.sleep(100);
 
-    // Speak sheet check (unified toolbar: photo input, Dictate, Send, no Cancel, no Repaste)
-    await page.evaluate(() => { Object.defineProperty(window, "MediaRecorder", { configurable: true, value: undefined }); });
+    // Speak sheet (Quick Dispatch): must use unified compose toolbar, must NOT auto-submit after stopping dictation,
+    // must support multiple dictations + photo attachment, and submit only on clicking Send.
+    await fetch(`${BASE}/api/_demo_log/reset`, { method: "POST" });
     await clickSelector(page, "#voice-intake");
-    await page.waitForSelector("#ita", { timeout: 5000 } as any);
-    const speakCheck = await page.evaluate(() => {
-      const sh = document.querySelector(".sheet") as HTMLElement;
-      const txt = sh.textContent ?? "";
+    await page.waitForSelector(".sheet.compose-sheet textarea", { timeout: 5000 } as any);
+    for (let i = 0; i < 40; i++) {
+      const recording = await page.evaluate(() => document.querySelector(".sheet.compose-sheet .micbar")?.getAttribute("data-state") === "recording");
+      if (recording) break;
+      await Bun.sleep(80);
+    }
+    await Bun.sleep(350);
+    await clickSelector(page, ".sheet.compose-sheet .mstop");
+    // Wait for /api/dictate (600ms) + UI settle
+    await Bun.sleep(950);
+
+    const afterFirstDictation = await page.evaluate(() => {
+      const sh = document.querySelector(".sheet.compose-sheet") as HTMLElement | null;
+      const ta = sh?.querySelector("#ta") as HTMLTextAreaElement | null;
+      const mic = sh?.querySelector("#cmic") as HTMLElement | null;
+      const txt = sh?.textContent ?? "";
       return {
+        sheetStillOpen: Boolean(sh),
+        value: ta?.value ?? "",
         hasCancel: /\bCancel\b/i.test(txt),
         hasRepaste: /Repaste/i.test(txt),
-        hasPhotoInput: !!sh.querySelector('input[type="file"][accept="image/*"]'),
-        hasDictate: !!sh.querySelector("#imic"),
+        hasPhotoInput: Boolean(sh?.querySelector('#file[type="file"][accept="image/*"]')),
+        hasDictate: Boolean(mic),
+        hasUnifiedIds: Boolean(ta && mic && sh?.querySelector("#send") && sh?.querySelector("#ckbd")),
+        micState: mic?.getAttribute("data-state") ?? "",
       };
     });
-    assert(!speakCheck.hasCancel && !speakCheck.hasRepaste && speakCheck.hasPhotoInput && speakCheck.hasDictate, "Speak sheet matches Compose toolbar with photo support and zero Cancel/Repaste");
+    const logAfterFirst = (await (await fetch(`${BASE}/api/_demo_log`)).json()) as Array<{ path: string; body: Record<string, unknown> }>;
+    const intakesAfterFirst = logAfterFirst.filter((e) => e.path === "/api/intake");
+    assert(
+      afterFirstDictation.sheetStillOpen && afterFirstDictation.value.includes("declined card") && intakesAfterFirst.length === 0,
+      `Quick Dispatch stays open after 1st dictation without auto-submitting (open=${afterFirstDictation.sheetStillOpen}, intakes=${intakesAfterFirst.length})`,
+    );
+    assert(
+      afterFirstDictation.hasUnifiedIds && !afterFirstDictation.hasCancel && !afterFirstDictation.hasRepaste && afterFirstDictation.hasPhotoInput && afterFirstDictation.hasDictate,
+      "Quick Dispatch reuses unified Compose sheet (#ta/#cmic/#send/#ckbd/#file) with zero Cancel/Repaste",
+    );
+
+    if (afterFirstDictation.sheetStillOpen) {
+      // Wait past the 400ms post-transcribe debounce guard, then dictate a 2nd time!
+      await Bun.sleep(450);
+      await clickSelector(page, ".sheet.compose-sheet .micbar");
+      for (let i = 0; i < 40; i++) {
+        const recording = await page.evaluate(() => document.querySelector(".sheet.compose-sheet .micbar")?.getAttribute("data-state") === "recording");
+        if (recording) break;
+        await Bun.sleep(80);
+      }
+      await Bun.sleep(350);
+      await clickSelector(page, ".sheet.compose-sheet .mstop");
+      await Bun.sleep(950);
+
+      // Attach an image to Quick Dispatch before clicking Send!
+      await page.evaluate(() => {
+        const pngBytes = Uint8Array.from(
+          atob("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII="),
+          (c) => c.charCodeAt(0),
+        );
+        const file = new File([pngBytes], "dispatch.png", { type: "image/png" });
+        const dt = new DataTransfer();
+        dt.items.add(file);
+        const fileInput = document.querySelector('.sheet.compose-sheet input[type="file"][accept="image/*"]') as HTMLInputElement;
+        Object.defineProperty(fileInput, "files", { configurable: true, value: dt.files });
+        fileInput.dispatchEvent(new Event("change", { bubbles: true }));
+      });
+      await Bun.sleep(250);
+
+      const beforeManualSend = await page.evaluate(() => {
+        const sh = document.querySelector(".sheet.compose-sheet") as HTMLElement | null;
+        const ta = sh?.querySelector("textarea") as HTMLTextAreaElement | null;
+        return {
+          sheetStillOpen: Boolean(sh),
+          value: ta?.value ?? "",
+          thumbCount: sh?.querySelectorAll(".thumbs .thumb").length ?? 0,
+        };
+      });
+      const logBeforeSend = (await (await fetch(`${BASE}/api/_demo_log`)).json()) as Array<{ path: string; body: Record<string, unknown> }>;
+      const intakesBeforeSend = logBeforeSend.filter((e) => e.path === "/api/intake");
+      const expectedTwice = "Good. Also cover a declined card, then open a PR. Good. Also cover a declined card, then open a PR.";
+      assert(
+        beforeManualSend.sheetStillOpen && beforeManualSend.value === expectedTwice && beforeManualSend.thumbCount === 1 && intakesBeforeSend.length === 0,
+        `Quick Dispatch appends 2nd dictation + attaches image without auto-submitting (thumbs=${beforeManualSend.thumbCount}, intakes=${intakesBeforeSend.length})`,
+      );
+
+      // Now explicitly click Send -> must post combined text + photo path to /api/intake and close sheet.
+      await clickSelector(page, ".sheet.compose-sheet .csend");
+      await Bun.sleep(300);
+      const logAfterSend = (await (await fetch(`${BASE}/api/_demo_log`)).json()) as Array<{ path: string; body: Record<string, unknown> }>;
+      const intakePhoto = logAfterSend.find((e) => e.path === "/api/intake/photo");
+      const intakePost = logAfterSend.find((e) => e.path === "/api/intake");
+      const sheetClosed = await page.evaluate(() => !document.querySelector(".sheet.compose-sheet"));
+      assert(
+        sheetClosed && Boolean(intakePhoto) && intakePost?.body.text === `${expectedTwice} /tmp/dispatch.png`,
+        `Manual Send posts multi-dictation + photo to /api/intake and closes sheet (text=${JSON.stringify(intakePost?.body.text)})`,
+      );
+    }
   } finally {
     await browser.close().catch(() => {});
     demo.kill();

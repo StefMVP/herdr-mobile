@@ -4,22 +4,15 @@ import { type State, type T, type Space, type Node, type Kind, AGENTS, kindOf, d
 import { startMux, reconnectMux, muxConnStatus, type MeInfo, type MuxConnStatus } from "./mux.ts";
 import {
   KEYBOARD_TRANSITION_TIMEOUT_MS,
-  appendDraftText,
-  canSendCompose,
   createSheetViewportState,
   decideKeyboardToggle,
   isKeyboardTogglePressed,
   reduceSheetViewport,
-  type ComposePhase,
-  type DictationTarget,
-  type MicLookState,
-  type PhotoState,
   type SheetKeyboardPhase,
   type SheetViewportEvent,
   type SheetViewportFrame,
   type ViewportSample,
 } from "./ui-state.ts";
-import type { MicUI } from "./dictation.ts";
 import {
   DEFAULT_INBOX_REPORTS_LIMIT,
   MAX_INBOX_REPORTS_LIMIT,
@@ -641,7 +634,6 @@ function voiceIntakeSheet(opts?: { autoRecord?: boolean }) {
     sheet, post, toast, go, esc,
     icons: { mic: I.mic, spin: I.spin, kbd: I.kbd, retry: I.retry, photo: I.photo },
     canDictate: ME.features.dictate,
-    canApp: ME.features.app,
     onRouted(res) {
       const targetSpaceId = res.space_id
         ?? S.spaces.find((sp) => sp.name === res.space_name)?.id
@@ -1401,236 +1393,39 @@ async function textView(addr: string) {
   div.scrollTop = div.scrollHeight;
 }
 
-type PhotoItem = {
-  id: number;
-  name: string;
-  url: string;
-  state: PhotoState;
-};
-
-let dictationMod: typeof import("./dictation.ts") | null = null;
-const loadDictation = () => dictationMod ? Promise.resolve(dictationMod) : import("./dictation.ts").then((m) => (dictationMod = m));
-
 function compose(addr: string, deliver: (text: string) => Promise<void>, initial = "", onDone?: () => void) {
   const dk = `draft:${addr}`;
-  const target: DictationTarget = { kind: "compose", addr, draftKey: dk };
-  const dictHost = { toast };
-  const files: PhotoItem[] = [];
-  let nextPhotoId = 1;
-  let micState: MicLookState = "idle";
-  let composePhase: ComposePhase = { kind: "editing" };
-  let ui: MicUI | null = null;
-  const draft = [localStorage.getItem(dk) ?? "", initial].filter(Boolean).join(" ");
-  const { el, close, bindKeyboard } = sheet(`<div class="compose">
-    <textarea id="ta" rows="3" placeholder="Message" enterkeyhint="send">${esc(draft)}</textarea>
-    <div class="thumbs" id="th"></div>
-    <div class="recover" id="recov" hidden></div>
-    <div class="cfoot">
-      <div class="crow">
-        <label class="btn ghost cicon" aria-label="Add photo">${I.photo}<input id="file" type="file" accept="image/*" multiple hidden></label>
-        <button class="btn ghost cicon" id="ckbd" type="button" aria-label="Toggle keyboard" aria-pressed="false">${I.kbd}</button>
-        ${ME.features.dictate ? `<button class="micbar" id="cmic" type="button" aria-label="Dictate">${I.mic}<span>Dictate</span></button>` : ""}
-        <button class="btn csend" id="send" type="button">Send</button>
-      </div>
-      <div class="microw" id="ms">
-        <button class="btn mstop" id="mstop" type="button" aria-label="Stop dictation">
-          <span class="mrec"><span class="micdot"></span><span class="mictime" id="mtime">0:00</span><span class="lv" id="mlv">${"<i></i>".repeat(7)}</span><span class="mstat">Stop</span></span>
-          <span class="mbusy">${I.spin}<span>Transcribing…</span></span>
-        </button>
-      </div>
-    </div></div>`, () => {
-    if (ui) {
-      if (micState === "rec") dictationMod?.cancelMic(ui);
-      dictationMod?.detachMic(ui);
-    }
-    for (const f of files) URL.revokeObjectURL(f.url);
-    onDone?.();
-  }, "compose-sheet");
-  const ta = $("#ta", el) as HTMLTextAreaElement;
-  if (initial) localStorage.setItem(dk, draft);
-  const ckbd = $("#ckbd", el) as HTMLButtonElement;
-  bindKeyboard(ta, ckbd, () => micState === "rec" || micState === "busy");
-  const send = $("#send", el) as HTMLButtonElement;
-  const cmic = $("#cmic", el);
-  const thumbs = $("#th", el)!;
-  const recov = $("#recov", el)!;
-
-  const syncSend = () => {
-    const phase = dictationMod?.currentDictationPhase() ?? { kind: "idle" as const };
-    send.disabled = !canSendCompose(composePhase, phase, target, ta.value, files.length)
-      || micState === "rec"
-      || micState === "busy";
-    switch (composePhase.kind) {
-      case "editing": send.textContent = "Send"; break;
-      case "uploading": send.textContent = "Uploading…"; break;
-      case "sending": send.textContent = "Sending…"; break;
-      default: { const _exhaustive: never = composePhase; return _exhaustive; }
-    }
-  };
-
-  const drawRecover = () => {
-    const activeMic = micState === "rec" || micState === "busy";
-    recov.classList.toggle("dim", activeMic);
-    if (activeMic) return;
-    if (micState === "retry" && ui) {
-      recov.hidden = false;
-      recov.innerHTML = `<button class="rchip warn" type="button" data-recov="retry">${I.retry}<span>Retry audio</span></button><button class="rchip" type="button" data-recov="discard">Discard</button>`;
-      return;
-    }
-    recov.hidden = true;
-    recov.innerHTML = "";
-  };
-
-  ta.oninput = () => {
-    localStorage.setItem(dk, ta.value);
-    syncSend();
-    drawRecover();
-  };
-
-  const drawThumbs = () => {
-    thumbs.innerHTML = files.map((f) => {
-      const cls = f.state.kind === "uploading" ? "up" : f.state.kind === "error" ? "err" : "";
-      return `<div class="thumb ${cls}" data-pid="${f.id}">
-        <img src="${f.url}" alt="">${f.state.kind === "uploading" ? `<span class="tspin">${I.spin}</span>` : ""}
-        <button class="x" type="button" data-rm="${f.id}" aria-label="Remove">×</button></div>`;
-    }).join("");
-    syncSend();
-  };
-  thumbs.addEventListener("click", (e) => {
-    const rm = ((e.target as HTMLElement).closest("[data-rm]") as HTMLElement | null)?.dataset.rm;
-    if (!rm) return;
-    const idx = files.findIndex((f) => f.id === Number(rm));
-    if (idx < 0) return;
-    URL.revokeObjectURL(files[idx]!.url);
-    files.splice(idx, 1);
-    drawThumbs();
-  });
-
-  const attachImages = (picked: File[]) => {
-    if (!picked.length) return;
-    for (const f of picked) {
-      const rawName = f.name || `paste-${Date.now()}.png`;
-      const name = rawName.replace(/\.(heic|heif)$/i, ".jpg") || "photo.jpg";
-      const item: PhotoItem = {
-        id: nextPhotoId++,
-        name,
-        url: URL.createObjectURL(f),
-        state: {
-          kind: "uploading",
-          promise: import("./shrink.ts").then(({ shrink }) => shrink(f)).then((data) => post("put", { terminal: addr, name, data })).then((r) => {
-            item.state = { kind: "ready", path: r.path as string };
-            drawThumbs();
-            return r.path as string;
-          }, (err) => {
-            item.state = { kind: "error", message: (err as Error).message || "Upload failed" };
-            drawThumbs();
-            throw err;
-          }),
-        },
-      };
-      files.push(item);
-    }
-    drawThumbs();
-  };
-
-  ta.addEventListener("paste", (e) => {
-    const dt = e.clipboardData;
-    if (!dt) return;
-    const imgs: File[] = [];
-    for (const item of Array.from(dt.items ?? [])) {
-      if (item.kind === "file" && item.type.startsWith("image/")) {
-        const f = item.getAsFile();
-        if (f) imgs.push(f);
-      }
-    }
-    if (!imgs.length) {
-      for (const f of Array.from(dt.files ?? [])) {
-        if (f.type.startsWith("image/")) imgs.push(f);
-      }
-    }
-    if (!imgs.length) return;
-    e.preventDefault();
-    attachImages(imgs);
-  });
-
-  const onText = (text: string) => {
-    ta.value = appendDraftText(ta.value, text);
-    localStorage.setItem(dk, ta.value);
-    ta.scrollTop = ta.scrollHeight;
-    syncSend();
-    drawRecover();
-  };
-
-  recov.addEventListener("click", async (e) => {
-    const act = ((e.target as HTMLElement).closest("[data-recov]") as HTMLElement | null)?.dataset.recov;
-    if (!act) return;
-    if (act === "retry" && ui) { void loadDictation().then((d) => d.retryMicAudio(ui!, onText, dictHost)); return; }
-    if (act === "discard" && ui) { await loadDictation().then((d) => d.discardMicAudio(ui!, dictHost)); }
-  });
-
-  if (cmic) {
-    ui = {
-      sheet: el,
-      btn: cmic,
-      barsHost: $("#mlv", el)!,
-      timeEl: $("#mtime", el)!,
-      stopBtn: $("#mstop", el) as HTMLButtonElement,
-      target,
-      onState(next) {
-        micState = next;
-        syncSend();
-        drawRecover();
-      },
-    };
-    void loadDictation().then((d) => { if (ui && ui.btn.isConnected) d.attachMic(ui, onText, dictHost); });
-    cmic.onclick = () => {
-      if (dictationMod && Date.now() - dictationMod.lastTranscribeEnd() < 400) return;
-      ta.blur();
-      void loadDictation().then((d) => { if (ui && ui.btn.isConnected) void d.startMic(ui, onText, dictHost); });
-    };
-    ui.stopBtn.onclick = () => { dictationMod?.stopRecordingNow(); };
+  if (initial) {
+    const merged = [localStorage.getItem(dk) ?? "", initial].filter(Boolean).join(" ");
+    localStorage.setItem(dk, merged);
   }
-  syncSend();
-  drawRecover();
-
-  // Eagerly shrink + upload all picked photos in parallel while the user types or dictates.
-  ($("#file", el) as HTMLInputElement).onchange = (e) => {
-    const input = e.target as HTMLInputElement;
-    const picked = Array.from(input.files ?? []);
-    input.value = "";
-    attachImages(picked);
-  };
-
-  send.onclick = async () => {
-    if (composePhase.kind !== "editing" || send.disabled) return;
-    const hasPending = files.some((f) => f.state.kind === "uploading");
-    composePhase = hasPending ? { kind: "uploading" } : { kind: "sending" };
-    syncSend();
-    try {
-      const paths = files.length
-        ? await Promise.all(files.map((f) => {
-            switch (f.state.kind) {
-              case "ready": return Promise.resolve(f.state.path);
-              case "uploading": return f.state.promise;
-              case "error": return Promise.reject(new Error(f.state.message));
-              default: { const _exhaustive: never = f.state; return _exhaustive; }
-            }
-          }))
-        : [];
-      composePhase = { kind: "sending" };
-      syncSend();
-      const full = [ta.value.trim(), ...paths].filter(Boolean).join(" ");
-      if (full) {
-        await deliver(full);
-      }
-      localStorage.removeItem(dk);
-      close();
-    } catch (err) {
-      toast(`Could not send: ${(err as Error).message}`);
-      composePhase = { kind: "editing" };
-      syncSend();
-    }
-  };
+  void import("./compose-sheet.ts").then(({ openComposeSheet }) => openComposeSheet({
+    sheet,
+    esc,
+    toast,
+    icons: { mic: I.mic, spin: I.spin, kbd: I.kbd, retry: I.retry, photo: I.photo },
+    canDictate: ME.features.dictate,
+    target: { kind: "compose", addr, draftKey: dk },
+    draft: {
+      load: () => localStorage.getItem(dk) ?? "",
+      save: (text) => {
+        if (text) localStorage.setItem(dk, text);
+        else localStorage.removeItem(dk);
+      },
+      clear: () => localStorage.removeItem(dk),
+    },
+    uploadPhoto: async (name, data) => {
+      const res = await post("put", { terminal: addr, name, data });
+      const path = typeof res?.path === "string" ? res.path : "";
+      if (!path) throw new Error("Upload returned no path");
+      return path;
+    },
+    submit: async (text) => {
+      await deliver(text);
+      return { kind: "sent" };
+    },
+    onClose: onDone,
+  }));
 }
 
 // ---------- reports (lazy chunk) ----------

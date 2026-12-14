@@ -211,9 +211,17 @@ Bun.serve<{ timer?: Timer }>({
       recordDemoAction(p, b);
       return json({ ok: true });
     }
+    if (p === "/api/intake/photo" && req.method === "POST") {
+      const b = await req.json().catch(() => ({})) as Record<string, unknown>;
+      const safeName = String(b.name ?? "demo-photo.jpg").replace(/[^a-zA-Z0-9._-]/g, "_") || "demo-photo.jpg";
+      const outPath = `/tmp/${safeName}`;
+      recordDemoAction(p, { name: safeName, bytes: typeof b.data === "string" ? b.data.length : 0 });
+      return json({ path: outPath });
+    }
     if (p === "/api/dictate") return (await req.arrayBuffer(), await Bun.sleep(600), json({ text: DICTATED }));
     if (p === "/api/intake" && req.method === "POST") {
       const b = await req.json().catch(() => ({})) as Record<string, unknown>;
+      recordDemoAction(p, b);
       const text = String(b.text ?? "").trim();
       const confirmSpace = typeof b.confirm_space === "string" ? b.confirm_space : "";
       if (confirmSpace === "new") {

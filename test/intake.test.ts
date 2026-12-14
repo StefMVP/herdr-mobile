@@ -7,7 +7,7 @@ import {
   type IntakeResult,
   type IntakeRunner,
 } from "../server/intake.ts";
-import { buildConfirmChoices, notifyIntakeRouted, type IntakeReply } from "../web/src/intake.ts";
+import { buildConfirmChoices, classifyIntakeReply, notifyIntakeRouted, type IntakeReply } from "../web/src/intake.ts";
 
 function fakeResult(overrides: Partial<IntakeResult>): IntakeResult {
   return {
@@ -243,4 +243,20 @@ test("notifyIntakeRouted invokes row-glow callback without creating a receipt po
     (globalThis as unknown as { document?: unknown }).document = prevDoc;
   }
   expect(routed).toEqual([reply]);
+});
+
+test("classifyIntakeReply maps completed, needs_confirm, error, and invalid payloads cleanly", () => {
+  const routed = fakeResult({ status: "routed" });
+  expect(classifyIntakeReply(routed)).toEqual({ kind: "completed", reply: routed });
+
+  const confirm = fakeResult({ status: "needs_confirm" });
+  expect(classifyIntakeReply(confirm)).toEqual({ kind: "needs_confirm", reply: confirm });
+
+  const err = fakeResult({ status: "error", error: "no match" });
+  expect(classifyIntakeReply(err)).toEqual({ kind: "error", message: "no match" });
+
+  expect(classifyIntakeReply({ status: "bogus" })).toEqual({
+    kind: "error",
+    message: "Unexpected routing response",
+  });
 });

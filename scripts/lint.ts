@@ -94,15 +94,24 @@ for (const file of listTs("web/src")) {
   }
 }
 
-// 6. Reliable terminal delivery: compose must await delivery before clearing draft, and term reconnect must clear attached.
+// 6. Reliable terminal delivery: compose sheet must await submit before clearing draft, and term reconnect must clear attached.
 {
-  const app = read("web/src/app.ts");
-  const composeIdx = app.indexOf("function compose(");
-  const composeBody = composeIdx >= 0 ? extractBlock(app, composeIdx) : "";
-  const deliverAt = composeBody.indexOf("await deliver(");
-  const clearAt = composeBody.indexOf("localStorage.removeItem(dk)");
-  if (deliverAt < 0 || clearAt < 0 || deliverAt > clearAt) {
-    fail("web/src/app.ts", "compose() must await deliver() before clearing the draft from localStorage");
+  const composeSrc = read("web/src/compose-sheet.ts");
+  const composeIdx = composeSrc.indexOf("export function openComposeSheet(");
+  const composeBody = composeIdx >= 0 ? extractBlock(composeSrc, composeIdx) : "";
+  const submitAt = composeBody.indexOf("await submit(");
+  const clearAt = composeBody.indexOf("draft.clear()");
+  if (submitAt < 0 || clearAt < 0 || submitAt > clearAt) {
+    fail("web/src/compose-sheet.ts", "openComposeSheet() must await submit() before calling draft.clear()");
+  }
+  const onTextIdx = composeBody.indexOf("const onText =");
+  const onTextBody = onTextIdx >= 0 ? extractBlock(composeBody, onTextIdx) : "";
+  if (!onTextBody || /\b(?:submit|dispatch|sendBtn\.click)\s*\(/.test(onTextBody)) {
+    fail("web/src/compose-sheet.ts", "onText() must append dictation to the draft without auto-submitting; user must click Send");
+  }
+  const intakeSrc = read("web/src/intake.ts");
+  if (!intakeSrc.includes("openComposeSheet(") || intakeSrc.includes("<textarea")) {
+    fail("web/src/intake.ts", "Quick Dispatch must reuse openComposeSheet() instead of duplicating compose markup");
   }
   const term = read("web/src/term.ts");
   const recIdx = term.indexOf("onReconnect()");
@@ -140,16 +149,17 @@ for (const file of listTs("web/src")) {
 // 8. Smooth compose open: do not resize xterm behind an open sheet, do not pre-warm mic on pointerdown, and do not auto-focus the textarea.
 {
   const app = read("web/src/app.ts");
-  const composeIdx = app.indexOf("function compose(");
-  const composeBody = composeIdx >= 0 ? extractBlock(app, composeIdx) : "";
+  const composeSrc = read("web/src/compose-sheet.ts");
+  const composeIdx = composeSrc.indexOf("export function openComposeSheet(");
+  const composeBody = composeIdx >= 0 ? extractBlock(composeSrc, composeIdx) : "";
   if (/\bwarmMic\s*\(/.test(composeBody)) {
-    fail("web/src/app.ts", "do not call warmMic() in compose() (causes iOS open hitch and swallows click after permission prompt)");
+    fail("web/src/compose-sheet.ts", "do not call warmMic() in openComposeSheet() (causes iOS open hitch and swallows click after permission prompt)");
   }
-  if (/cmic\.addEventListener\(\s*["']pointerdown["']/.test(composeBody)) {
-    fail("web/src/app.ts", "do not request mic on pointerdown (permission prompt swallows click and forces a second tap)");
+  if (/micBtn\.addEventListener\(\s*["']pointerdown["']/.test(composeBody)) {
+    fail("web/src/compose-sheet.ts", "do not request mic on pointerdown (permission prompt swallows click and forces a second tap)");
   }
   if (/\n  ta\.focus\(/.test(composeBody)) {
-    fail("web/src/app.ts", "do not auto-focus textarea on compose open; let the keyboard button or tap open it");
+    fail("web/src/compose-sheet.ts", "do not auto-focus textarea on compose open; let the keyboard button or tap open it");
   }
   const term = read("web/src/term.ts");
   const vvIdx = term.indexOf("const onVV =");
