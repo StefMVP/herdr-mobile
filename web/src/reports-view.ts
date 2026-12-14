@@ -157,6 +157,8 @@ export function mountFileView(qParams: URLSearchParams, deps: ReportsDeps) {
   } else {
     const f = document.createElement("iframe");
     f.src = src;
+    f.allowFullscreen = true;
+    f.setAttribute("allow", "fullscreen");
     f.setAttribute("sandbox", "allow-scripts allow-popups allow-popups-to-escape-sandbox allow-forms allow-modals allow-downloads");
     f.onload = () => vb.querySelector(".progress")?.remove();
     vb.append(f);

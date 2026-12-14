@@ -7,11 +7,21 @@ import { ReportIndex, pickMain, resolveUnder, rootsFromEnv, type FileEntry, type
 
 export type ReportSource = "local" | "folio";
 
+export type ReportReadOpts = {
+  readonly range?: string | null;
+  readonly method?: string;
+  readonly ifNoneMatch?: string | null;
+  readonly hasPreparedHtml?: (cacheKey: string) => boolean;
+};
+
 export type ReportFileResult =
   | { kind: "redirect"; location: string }
   | { kind: "not_found"; message?: string }
+  | { kind: "not_modified"; etag: string }
+  | { kind: "prepared_hit"; etag: string; cacheKey: string }
   | { kind: "content"; bytes: Uint8Array<ArrayBuffer>; ext: string; name: string; etag: string; cacheKey: string }
-  | { kind: "file"; path: string; size: number; mtimeMs: number; ext: string; name: string; etag: string; cacheKey: string };
+  | { kind: "file"; path: string; size: number; mtimeMs: number; ext: string; name: string; etag: string; cacheKey: string }
+  | { kind: "stream"; response: Response };
 
 export interface ReportProvider {
   readonly source: ReportSource;
@@ -22,7 +32,7 @@ export interface ReportProvider {
   rootById(id: string): Root | undefined;
   refresh(): Promise<void>;
   groupDetail(key: string): Promise<Group | null>;
-  readFile(rootId: string, rel: string, requestPath: string): Promise<ReportFileResult>;
+  readFile(rootId: string, rel: string, requestPath: string, opts?: ReportReadOpts): Promise<ReportFileResult>;
 }
 
 const INDEX_CANDIDATES = ["index.html", "report.html", "README.md", "report.md"] as const;
@@ -129,6 +139,7 @@ export class FolioReportProvider implements ReportProvider {
   private readonly fetchImpl: FetchLike;
   private readonly timeoutMs: number;
   private readonly fileMeta = new Map<string, FolioMeta>();
+  private readonly dirReports = new Map<string, { dirPrefix: string; id: string }[]>();
   private refreshing: Promise<void> | null = null;
 
   constructor({
@@ -176,6 +187,7 @@ export class FolioReportProvider implements ReportProvider {
 
     const groups = new Map<string, Group>();
     const nextMeta = new Map<string, FolioMeta>();
+    const nextDirs = new Map<string, Map<string, string>>();
 
     for (const item of parsed) {
       const root = rootByLabel.get(item.root_label);
@@ -199,6 +211,13 @@ export class FolioReportProvider implements ReportProvider {
       group.mtime = Math.max(group.mtime, mtimeMs);
       group.docs.push(entry);
       nextMeta.set(`${root.id}:${rel}`, { id: item.id, mtimeMs, size: item.size });
+      const dirPrefix = rel.includes("/") ? rel.slice(0, rel.lastIndexOf("/") + 1) : "";
+      let rootDirs = nextDirs.get(root.id);
+      if (!rootDirs) {
+        rootDirs = new Map<string, string>();
+        nextDirs.set(root.id, rootDirs);
+      }
+      if (!rootDirs.has(dirPrefix)) rootDirs.set(dirPrefix, item.id);
     }
 
     const list = [...groups.values()];
@@ -213,6 +232,13 @@ export class FolioReportProvider implements ReportProvider {
     this.groups = list;
     this.fileMeta.clear();
     for (const [k, v] of nextMeta) this.fileMeta.set(k, v);
+    this.dirReports.clear();
+    for (const [rootId, dirMap] of nextDirs) {
+      const sorted = [...dirMap.entries()]
+        .map(([dirPrefix, id]) => ({ dirPrefix, id }))
+        .sort((a, b) => b.dirPrefix.length - a.dirPrefix.length);
+      this.dirReports.set(rootId, sorted);
+    }
     this.scannedAt = Date.now();
     this.scanMs = Math.round(performance.now() - t0);
   }
@@ -221,24 +247,59 @@ export class FolioReportProvider implements ReportProvider {
     return this.groups.find((g) => g.key === key) ?? null;
   }
 
-  async readFile(rootId: string, rel: string, _requestPath: string): Promise<ReportFileResult> {
+  async readFile(rootId: string, rel: string, _requestPath: string, opts?: ReportReadOpts): Promise<ReportFileResult> {
     const cleanRel = rel.replace(/^\/+/, "");
+    if (!cleanRel || cleanRel.includes("\0") || cleanRel.includes("\\") || cleanRel.split("/").some((s) => s === ".." || s === ".")) {
+      return { kind: "not_found", message: "not found" };
+    }
     const meta = this.fileMeta.get(`${rootId}:${cleanRel}`);
-    if (!meta) return { kind: "not_found", message: "not found" };
-    const res = await this.fetchImpl(`${this.baseUrl}/api/reports/${encodeURIComponent(meta.id)}/raw`, {
-      signal: AbortSignal.timeout(this.timeoutMs),
-    });
-    if (!res.ok) return { kind: "not_found", message: "not found" };
-    const bytes = new Uint8Array(await res.arrayBuffer());
-    const ext = extname(cleanRel).toLowerCase() || ".html";
-    return {
-      kind: "content",
-      bytes,
-      ext,
-      name: basename(cleanRel),
-      etag: `"f-${meta.id}-${meta.mtimeMs.toString(36)}"`,
-      cacheKey: `folio:${meta.id}:${meta.mtimeMs}`,
-    };
+    if (meta) {
+      const ext = extname(cleanRel).toLowerCase() || ".html";
+      const etag = `"f-${meta.id}-${meta.mtimeMs.toString(36)}"`;
+      const cacheKey = `folio:${meta.id}:${meta.mtimeMs}`;
+      if (opts?.ifNoneMatch && opts.ifNoneMatch === etag) {
+        return { kind: "not_modified", etag };
+      }
+      if ((ext === ".html" || ext === ".htm") && opts?.hasPreparedHtml?.(cacheKey)) {
+        return { kind: "prepared_hit", etag, cacheKey };
+      }
+      const readTimeoutMs = Math.max(this.timeoutMs, 30_000);
+      const res = await this.fetchImpl(`${this.baseUrl}/api/reports/${encodeURIComponent(meta.id)}/raw`, {
+        signal: AbortSignal.timeout(readTimeoutMs),
+      });
+      if (!res.ok) return { kind: "not_found", message: "not found" };
+      const bytes = new Uint8Array(await res.arrayBuffer());
+      return {
+        kind: "content",
+        bytes,
+        ext,
+        name: basename(cleanRel),
+        etag,
+        cacheKey,
+      };
+    }
+
+    // Sidecar media/asset referenced relative to a report folder: stream via Folio's Range-capable endpoint.
+    const candidates = this.dirReports.get(rootId) ?? [];
+    const method = opts?.method === "HEAD" ? "HEAD" : "GET";
+    const headers: Record<string, string> = {};
+    if (opts?.range) headers.range = opts.range;
+    for (const candidate of candidates) {
+      if (!cleanRel.startsWith(candidate.dirPrefix)) continue;
+      const rest = cleanRel.slice(candidate.dirPrefix.length);
+      if (!rest) continue;
+      const encodedRest = rest.split("/").map(encodeURIComponent).join("/");
+      const res = await this.fetchImpl(`${this.baseUrl}/api/reports/${encodeURIComponent(candidate.id)}/${encodedRest}`, {
+        method,
+        headers,
+      });
+      if (res.status === 404) continue;
+      if (res.ok || res.status === 206 || res.status === 416) {
+        return { kind: "stream", response: res };
+      }
+      return { kind: "not_found", message: "not found" };
+    }
+    return { kind: "not_found", message: "not found" };
   }
 }
 
@@ -297,17 +358,17 @@ export class FallbackReportProvider implements ReportProvider {
     return this.active.groupDetail(key);
   }
 
-  async readFile(rootId: string, rel: string, requestPath: string): Promise<ReportFileResult> {
+  async readFile(rootId: string, rel: string, requestPath: string, opts?: ReportReadOpts): Promise<ReportFileResult> {
     if (this.phase.kind === "primary") {
       try {
-        return await this.primary.readFile(rootId, rel, requestPath);
+        return await this.primary.readFile(rootId, rel, requestPath, opts);
       } catch (error) {
         this.phase = { kind: "fallback", provider: this.fallback, notified: true };
         this.onFallback?.(error);
         return { kind: "not_found", message: "report backend unreachable" };
       }
     }
-    return this.fallback.readFile(rootId, rel, requestPath);
+    return this.fallback.readFile(rootId, rel, requestPath, opts);
   }
 }
 

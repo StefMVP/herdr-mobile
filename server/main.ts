@@ -2,6 +2,13 @@ import { Core, DATA, FOCUS } from "./core.ts";
 import { authConfig, check, sameOriginWrite } from "./auth.ts";
 import { resolveUnder, type Group } from "./reports.ts";
 import { createReportProvider, type ReportFileResult } from "./report-provider.ts";
+import {
+  PreparedHtmlCache,
+  extractInlineVideos,
+  resolveCachedMedia,
+  serveBytesWithRange,
+  serveFileWithRange,
+} from "./report-media.ts";
 import { renderMarkdownPage, prepareHtml } from "./render.ts";
 import { slimState } from "./state.ts";
 import { activityScreens, screenTarget } from "./activity.ts";
@@ -199,10 +206,18 @@ const MIME: Record<string, string> = {
   ".html": "text/html; charset=utf-8", ".htm": "text/html; charset=utf-8", ".md": "text/markdown; charset=utf-8", ".js": "text/javascript", ".mjs": "text/javascript",
   ".css": "text/css", ".json": "application/json", ".svg": "image/svg+xml", ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
   ".gif": "image/gif", ".webp": "image/webp", ".avif": "image/avif", ".pdf": "application/pdf", ".txt": "text/plain; charset=utf-8", ".log": "text/plain; charset=utf-8",
-  ".webmanifest": "application/manifest+json", ".mp4": "video/mp4", ".webm": "video/webm", ".woff2": "font/woff2", ".csv": "text/plain; charset=utf-8",
+  ".webmanifest": "application/manifest+json", ".mp4": "video/mp4", ".m4v": "video/mp4", ".webm": "video/webm", ".mov": "video/quicktime", ".ogv": "video/ogg",
+  ".mp3": "audio/mpeg", ".wav": "audio/wav", ".woff2": "font/woff2", ".csv": "text/plain; charset=utf-8",
 };
 // Reports run as an opaque origin: their scripts work, but they cannot read our API or reach the terminal socket.
 const REPORT_CSP = "sandbox allow-scripts allow-popups allow-popups-to-escape-sandbox allow-forms allow-modals allow-downloads";
+const MEDIA_CACHE_DIR = process.env.HM_MEDIA_CACHE_DIR ?? join(homedir(), ".cache/herdr-mobile/report-media");
+const preparedHtmlCache = new PreparedHtmlCache();
+
+function isPassiveMediaType(contentType: string): boolean {
+  const mime = contentType.split(";")[0]?.trim().toLowerCase() ?? "";
+  return mime.startsWith("video/") || mime.startsWith("audio/") || (mime.startsWith("image/") && mime !== "image/svg+xml");
+}
 
 const DEV = process.env.HM_DEV === "1";
 const distMem = new Map<string, { raw: Uint8Array<ArrayBuffer>; gz: Uint8Array<ArrayBuffer> | null; type: string; cache: string }>();
@@ -254,9 +269,44 @@ async function serveHomeFile(req: Request, url: URL, rel: string) {
   });
 }
 
+async function serveCachedMediaFile(req: Request, rel: string): Promise<Response> {
+  const full = await resolveCachedMedia(MEDIA_CACHE_DIR, rel);
+  if (!full) return new Response("not found", { status: 404 });
+  const st = await stat(full).catch(() => null);
+  if (!st?.isFile()) return new Response("not found", { status: 404 });
+  const type = MIME[extname(full).toLowerCase()] ?? "application/octet-stream";
+  return serveFileWithRange(req, full, st.size, {
+    "content-type": type,
+    "cache-control": "private, max-age=86400, immutable",
+    "x-content-type-options": "nosniff",
+  });
+}
+
 async function respondReportContent(req: Request, url: URL, result: ReportFileResult): Promise<Response> {
   if (result.kind === "not_found") return new Response(result.message ?? "not found", { status: 404 });
   if (result.kind === "redirect") return Response.redirect(result.location, 302);
+  if (result.kind === "not_modified") return new Response(null, { status: 304, headers: { etag: result.etag } });
+  if (result.kind === "prepared_hit") {
+    const cached = preparedHtmlCache.get(result.cacheKey);
+    if (cached !== undefined) {
+      const base = { etag: result.etag, "cache-control": "private, no-cache", "content-security-policy": REPORT_CSP };
+      return send(req, cached, "text/html; charset=utf-8", base, `html:${result.cacheKey}`);
+    }
+    return new Response("not found", { status: 404 });
+  }
+  if (result.kind === "stream") {
+    const upstream = result.response;
+    const headers = new Headers({ "x-content-type-options": "nosniff" });
+    for (const key of ["content-type", "content-length", "content-range", "accept-ranges", "etag", "cache-control", "last-modified"]) {
+      const value = upstream.headers.get(key);
+      if (value) headers.set(key, value);
+    }
+    const contentType = headers.get("content-type") ?? "application/octet-stream";
+    if (!isPassiveMediaType(contentType)) {
+      headers.set("content-security-policy", REPORT_CSP);
+    }
+    return new Response(req.method === "HEAD" ? null : upstream.body, { status: upstream.status, headers });
+  }
   if (req.headers.get("if-none-match") === result.etag) return new Response(null, { status: 304, headers: { etag: result.etag } });
   const base = { etag: result.etag, "cache-control": "private, no-cache", "content-security-policy": REPORT_CSP };
   const readText = async () => result.kind === "content" ? new TextDecoder().decode(result.bytes) : await Bun.file(result.path).text();
@@ -266,20 +316,40 @@ async function respondReportContent(req: Request, url: URL, result: ReportFileRe
     return send(req, html, "text/html; charset=utf-8", base, `md:${theme}:${result.cacheKey}`);
   }
   if ((result.ext === ".html" || result.ext === ".htm") && !url.searchParams.has("raw")) {
-    return send(req, prepareHtml(await readText(), HOME_FILES ? HOME.path : ""), "text/html; charset=utf-8", base, `html:${result.cacheKey}`);
+    let prepared = preparedHtmlCache.get(result.cacheKey);
+    if (prepared === undefined) {
+      const extracted = await extractInlineVideos({ html: await readText(), cacheDir: MEDIA_CACHE_DIR });
+      prepared = prepareHtml(extracted.html, HOME_FILES ? HOME.path : "");
+      preparedHtmlCache.set(result.cacheKey, prepared);
+    }
+    return send(req, prepared, "text/html; charset=utf-8", base, `html:${result.cacheKey}`);
   }
   const type = MIME[result.ext] ?? "application/octet-stream";
+  const binaryHeaders: Record<string, string> = isPassiveMediaType(type)
+    ? { etag: result.etag, "cache-control": "private, no-cache", "x-content-type-options": "nosniff", "content-type": type }
+    : { ...base, "x-content-type-options": "nosniff", "content-type": type };
   if (result.kind === "content") {
     if (TEXT.test(type) && result.bytes.length < 16 << 20) return send(req, result.bytes, type, base, `raw:${result.cacheKey}`);
-    return new Response(result.bytes, { headers: { ...base, "content-type": type } });
+    return serveBytesWithRange(req, result.bytes, binaryHeaders);
   }
   if (TEXT.test(type) && result.size < 16 << 20) return send(req, new Uint8Array(await Bun.file(result.path).arrayBuffer()), type, base, `raw:${result.cacheKey}`);
-  return new Response(Bun.file(result.path), { headers: { ...base, "content-type": type } });
+  return serveFileWithRange(req, result.path, result.size, binaryHeaders);
 }
 
 async function serveReportFile(req: Request, url: URL, rootId: string, rel: string) {
+  if (rootId === "_media") return serveCachedMediaFile(req, rel);
   if (rootId === "h") return serveHomeFile(req, url, rel);
-  return respondReportContent(req, url, await reports.readFile(rootId, rel, url.pathname));
+  const rawRequested = url.searchParams.has("raw");
+  return respondReportContent(
+    req,
+    url,
+    await reports.readFile(rootId, rel, url.pathname, {
+      range: req.headers.get("range"),
+      method: req.method,
+      ifNoneMatch: req.headers.get("if-none-match"),
+      hasPreparedHtml: rawRequested ? undefined : (cacheKey) => preparedHtmlCache.get(cacheKey) !== undefined,
+    }),
+  );
 }
 
 function slimGroup(g: Group) {

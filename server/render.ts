@@ -37,6 +37,10 @@ export function prepareHtml(html: string, home = ""): string {
     const h = home.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     html = html.replace(new RegExp(`(["'(])(?:file://)?${h}/`, "g"), "$1/f/h/");
   }
+  // Ensure inline playback on iOS Safari while keeping fullscreen controls available.
+  if (/<video\b/i.test(html)) {
+    html = html.replace(/<video\b(?![^>]*\bplaysinline\b)/gi, "<video playsinline");
+  }
   const hasViewport = /<meta[^>]+name=["']?viewport/i.test(html);
   const add = (hasViewport ? "" : `<meta name="viewport" content="width=device-width,initial-scale=1">`) + FIT;
   if (/<head[^>]*>/i.test(html)) return html.replace(/<head[^>]*>/i, (m) => m + add);

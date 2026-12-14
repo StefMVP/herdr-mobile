@@ -95,6 +95,25 @@ test("FolioReportProvider delegates listing and raw HTML serving over HTTP and F
           headers: { "content-type": "text/html; charset=utf-8" },
         });
       }
+      if (url.pathname === "/api/reports/rep-2/media/clip.mp4") {
+        const payload = new Uint8Array([0, 1, 2, 3, 4, 5, 6, 7]);
+        const range = req.headers.get("range");
+        if (range === "bytes=2-5") {
+          return new Response(payload.subarray(2, 6), {
+            status: 206,
+            headers: {
+              "content-type": "video/mp4",
+              "accept-ranges": "bytes",
+              "content-range": "bytes 2-5/8",
+              "content-length": "4",
+            },
+          });
+        }
+        return new Response(payload, {
+          status: 200,
+          headers: { "content-type": "video/mp4", "accept-ranges": "bytes", "content-length": "8" },
+        });
+      }
       return new Response("not found", { status: 404 });
     },
   });
@@ -123,7 +142,34 @@ test("FolioReportProvider delegates listing and raw HTML serving over HTTP and F
     expect(raw.kind).toBe("content");
     if (raw.kind === "content") {
       expect(new TextDecoder().decode(raw.bytes)).toContain("<h1>OK</h1>");
+      // Prepared-HTML cache hit skips re-fetching raw HTML from Folio.
+      const hit = await provider.readFile("f0", "arch-map.html", "/f/f0/arch-map.html", {
+        hasPreparedHtml: (k) => k === raw.cacheKey,
+      });
+      expect(hit).toEqual({ kind: "prepared_hit", etag: raw.etag, cacheKey: raw.cacheKey });
+      // Matching If-None-Match returns not_modified immediately.
+      const notMod = await provider.readFile("f0", "arch-map.html", "/f/f0/arch-map.html", {
+        ifNoneMatch: raw.etag,
+      });
+      expect(notMod).toEqual({ kind: "not_modified", etag: raw.etag });
     }
+
+    // Sidecar video asset under perf/ streams via Folio's /api/reports/{id}/{*asset} with Range forwarding.
+    const sidecar = await provider.readFile("f1", "perf/media/clip.mp4", "/f/f1/perf/media/clip.mp4", {
+      range: "bytes=2-5",
+      method: "GET",
+    });
+    expect(sidecar.kind).toBe("stream");
+    if (sidecar.kind === "stream") {
+      expect(sidecar.response.status).toBe(206);
+      expect(sidecar.response.headers.get("content-range")).toBe("bytes 2-5/8");
+      expect(new Uint8Array(await sidecar.response.arrayBuffer())).toEqual(new Uint8Array([2, 3, 4, 5]));
+    }
+    // Path traversal is blocked before hitting Folio.
+    expect(await provider.readFile("f1", "perf/../../etc/passwd", "/f/f1/perf/../../etc/passwd")).toEqual({
+      kind: "not_found",
+      message: "not found",
+    });
 
     const detail = await provider.groupDetail(provider.groups[1].key);
     expect(detail?.docs.length).toBe(1);
