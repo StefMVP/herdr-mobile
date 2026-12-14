@@ -657,6 +657,137 @@ async function run() {
         `Manual Send posts multi-dictation + photo to /api/intake and closes sheet (text=${JSON.stringify(intakePost?.body.text)})`,
       );
     }
+
+    // 6. Report Video Share UX: single-video direct share, NotAllowedError -> synchronous tap #2, multi-video sheet, and desktop download fallback.
+    await page.goto(`${BASE}/view?r=0&p=perf%2Findex.html&t=Checkout%20speed`);
+    await page.waitForSelector("#share-video:not([hidden])", { timeout: 8000 } as any);
+    await injectIosSafeArea(page);
+
+    // 6a. Direct navigator.share({ files }) works on first tap.
+    await page.evaluate(() => {
+      const log: Array<{ name: string; type: string; size: number; title: string; sync: boolean }> = [];
+      (window as any).__shareLog = log;
+      (window as any).__inClick = false;
+      Object.defineProperty(navigator, "canShare", {
+        configurable: true,
+        value: (data?: ShareData) => Boolean(data?.files?.length),
+      });
+      Object.defineProperty(navigator, "share", {
+        configurable: true,
+        value: (data: ShareData) => {
+          const f = data.files?.[0];
+          log.push({
+            name: f?.name ?? "",
+            type: f?.type ?? "",
+            size: f?.size ?? 0,
+            title: data.title ?? "",
+            sync: Boolean((window as any).__inClick),
+          });
+          return Promise.resolve();
+        },
+      });
+    });
+    await clickSelector(page, "#share-video");
+    await Bun.sleep(250);
+    const directShareRes = await page.evaluate(() => (window as any).__shareLog);
+    assert(
+      directShareRes.length === 1 && directShareRes[0].name === "checkout-speed-demo.mp4" && directShareRes[0].type === "video/mp4" && directShareRes[0].size > 0,
+      `Single-video Share calls navigator.share({ files }) with MP4 File (${JSON.stringify(directShareRes[0])})`,
+    );
+
+    // 6b. NotAllowedError (expired iOS user activation after download) shows ready banner and tap #2 calls navigator.share synchronously!
+    await page.goto(`${BASE}/view?r=0&p=perf%2Findex.html&t=Checkout%20speed`);
+    await page.waitForSelector("#share-video:not([hidden])", { timeout: 8000 } as any);
+    await page.evaluate(() => {
+      let calls = 0;
+      const events: Array<{ call: number; sync: boolean; name: string }> = [];
+      (window as any).__shareEvents = events;
+      (window as any).__syncClick = false;
+      Object.defineProperty(navigator, "canShare", {
+        configurable: true,
+        value: (data?: ShareData) => Boolean(data?.files?.length),
+      });
+      Object.defineProperty(navigator, "share", {
+        configurable: true,
+        value: (data: ShareData) => {
+          calls++;
+          const f = data.files?.[0];
+          events.push({ call: calls, sync: Boolean((window as any).__syncClick), name: f?.name ?? "" });
+          if (calls === 1) {
+            const err = new Error("Not allowed");
+            err.name = "NotAllowedError";
+            return Promise.reject(err);
+          }
+          return Promise.resolve();
+        },
+      });
+    });
+    await clickSelector(page, "#share-video");
+    await page.waitForSelector("#share-ready-btn", { timeout: 5000 } as any);
+    const readyText = await page.evaluate(() => document.querySelector("#share-ready-btn")?.textContent?.trim() ?? "");
+    assert(readyText.includes("Tap to share") && readyText.includes("ready"), `NotAllowedError displays ready-to-share button (${readyText})`);
+
+    await page.evaluate(() => {
+      const btn = document.querySelector("#share-ready-btn") as HTMLButtonElement;
+      (window as any).__syncClick = true;
+      btn.click();
+      (window as any).__syncClick = false;
+    });
+    await Bun.sleep(100);
+    const tap2Res = await page.evaluate(() => ({
+      events: (window as any).__shareEvents,
+      readyHidden: (document.querySelector("#share-ready") as HTMLElement | null)?.hidden ?? true,
+    }));
+    assert(
+      tap2Res.events.length === 2 && tap2Res.events[1].sync === true && Boolean(tap2Res.readyHidden),
+      `Tap #2 invokes navigator.share synchronously inside click handler and dismisses ready bar (${JSON.stringify(tap2Res.events[1])})`,
+    );
+
+    // 6c. Multi-video report opens bottom sheet with all videos + Share buttons + Save links.
+    await page.goto(`${BASE}/view?r=0&p=invoices%2Findex.html&t=Invoice%20samples`);
+    await page.waitForSelector("#share-video:not([hidden])", { timeout: 8000 } as any);
+    await clickSelector(page, "#share-video");
+    await page.waitForSelector(".vshare-sheet", { timeout: 5000 } as any);
+    const multiSheet = await page.evaluate(() => ({
+      rows: document.querySelectorAll(".vshare-sheet .vshare-row").length,
+      shareBtns: document.querySelectorAll(".vshare-sheet .vshare-btn").length,
+      saveLinks: Array.from(document.querySelectorAll(".vshare-sheet .vsave-link")).map((a) => ({
+        href: a.getAttribute("href"),
+        download: a.getAttribute("download"),
+      })),
+    }));
+    assert(
+      multiSheet.rows === 2 && multiSheet.shareBtns === 2 && multiSheet.saveLinks.length === 2 && multiSheet.saveLinks[0].download === "before-fix.mp4",
+      `Multi-video sheet lists all videos with Share buttons and Save links (${multiSheet.rows} rows)`,
+    );
+
+    // 6d. Desktop fallback (!navigator.canShare) triggers <a download> + toast cleanly.
+    await page.goto(`${BASE}/view?r=0&p=perf%2Findex.html&t=Checkout%20speed`);
+    await page.waitForSelector("#share-video:not([hidden])", { timeout: 8000 } as any);
+    await page.evaluate(() => {
+      const downloads: Array<{ href: string; download: string }> = [];
+      (window as any).__downloads = downloads;
+      Object.defineProperty(navigator, "canShare", { configurable: true, value: undefined });
+      Object.defineProperty(navigator, "share", { configurable: true, value: undefined });
+      const origClick = HTMLAnchorElement.prototype.click;
+      HTMLAnchorElement.prototype.click = function (this: HTMLAnchorElement) {
+        if (this.hasAttribute("download")) {
+          downloads.push({ href: this.getAttribute("href") ?? "", download: this.getAttribute("download") ?? "" });
+          return;
+        }
+        return origClick.call(this);
+      };
+    });
+    await clickSelector(page, "#share-video");
+    await Bun.sleep(150);
+    const desktopRes = await page.evaluate(() => ({
+      downloads: (window as any).__downloads,
+      toastText: document.querySelector(".toast")?.textContent ?? "",
+    }));
+    assert(
+      desktopRes.downloads.length === 1 && desktopRes.downloads[0].href.includes("?share=1") && desktopRes.downloads[0].download === "checkout-speed-demo.mp4" && desktopRes.toastText.includes("Downloading"),
+      `Desktop fallback triggers <a download> with ?share=1 and toast (${JSON.stringify(desktopRes)})`,
+    );
   } finally {
     await browser.close().catch(() => {});
     demo.kill();

@@ -99,6 +99,12 @@ test("FolioReportProvider delegates listing and raw HTML serving over HTTP and F
         );
       }
       if (url.pathname === "/api/reports/_media/0123456789abcdef01234567.mp4") {
+        if (url.searchParams.get("share") === "1") {
+          return new Response(new Uint8Array([42, 43, 44]), {
+            status: 200,
+            headers: { "content-type": "video/mp4", "x-folio-share": "1" },
+          });
+        }
         const payload = new Uint8Array([9, 8, 7, 6, 5, 4]);
         if (req.headers.get("range") === "bytes=0-1") {
           return new Response(payload.subarray(0, 2), {
@@ -113,7 +119,39 @@ test("FolioReportProvider delegates listing and raw HTML serving over HTTP and F
         }
         return new Response(payload, { status: 200, headers: { "content-type": "video/mp4" } });
       }
+      if (url.pathname === "/api/reports/rep-1/videos") {
+        return Response.json({
+          videos: [
+            {
+              url: "/api/reports/_media/0123456789abcdef01234567.mp4",
+              share_url: "/api/reports/_media/0123456789abcdef01234567.mp4?share=1",
+              label: "Inline Walkthrough",
+              filename: "inline-walkthrough.mp4",
+              size_bytes: 1024,
+            },
+          ],
+        });
+      }
+      if (url.pathname === "/api/reports/rep-2/videos") {
+        return Response.json({
+          videos: [
+            {
+              url: "/api/reports/rep-2/media/clip.mp4",
+              share_url: "/api/reports/rep-2/media/clip.mp4?share=1",
+              label: "Perf Clip",
+              filename: "perf-clip.webm",
+              size: 2048,
+            },
+          ],
+        });
+      }
       if (url.pathname === "/api/reports/rep-2/media/clip.mp4") {
+        if (url.searchParams.get("share") === "1") {
+          return new Response(new Uint8Array([55, 56]), {
+            status: 200,
+            headers: { "content-type": "video/mp4", "x-folio-share": "1" },
+          });
+        }
         const payload = new Uint8Array([0, 1, 2, 3, 4, 5, 6, 7]);
         const range = req.headers.get("range");
         if (range === "bytes=2-5") {
@@ -203,6 +241,51 @@ test("FolioReportProvider delegates listing and raw HTML serving over HTTP and F
       expect(sidecar.response.headers.get("content-range")).toBe("bytes 2-5/8");
       expect(new Uint8Array(await sidecar.response.arrayBuffer())).toEqual(new Uint8Array([2, 3, 4, 5]));
     }
+
+    // ?share=1 forwards to Folio for both _folio_media and sidecar assets.
+    const mediaShare = await provider.readFile(
+      "_folio_media",
+      "0123456789abcdef01234567.mp4",
+      "/f/_folio_media/0123456789abcdef01234567.mp4",
+      { method: "GET", share: true },
+    );
+    expect(mediaShare.kind).toBe("stream");
+    if (mediaShare.kind === "stream") {
+      expect(mediaShare.response.headers.get("x-folio-share")).toBe("1");
+      expect(new Uint8Array(await mediaShare.response.arrayBuffer())).toEqual(new Uint8Array([42, 43, 44]));
+    }
+    const sidecarShare = await provider.readFile("f1", "perf/media/clip.mp4", "/f/f1/perf/media/clip.mp4", {
+      method: "GET",
+      share: true,
+    });
+    expect(sidecarShare.kind).toBe("stream");
+    if (sidecarShare.kind === "stream") {
+      expect(sidecarShare.response.headers.get("x-folio-share")).toBe("1");
+      expect(new Uint8Array(await sidecarShare.response.arrayBuffer())).toEqual(new Uint8Array([55, 56]));
+    }
+
+    // listVideos rewrites Folio _media and sidecar URLs into /f/... paths.
+    const rep1Videos = await provider.listVideos("f0", "arch-map.html");
+    expect(rep1Videos).toEqual([
+      {
+        url: "/f/_folio_media/0123456789abcdef01234567.mp4",
+        share_url: "/f/_folio_media/0123456789abcdef01234567.mp4?share=1",
+        label: "Inline Walkthrough",
+        filename: "inline-walkthrough.mp4",
+        size: 1024,
+      },
+    ]);
+    const rep2Videos = await provider.listVideos("f1", "perf/report.html");
+    expect(rep2Videos).toEqual([
+      {
+        url: "/f/f1/perf/media/clip.mp4",
+        share_url: "/f/f1/perf/media/clip.mp4?share=1",
+        label: "Perf Clip",
+        filename: "perf-clip.mp4",
+        size: 2048,
+      },
+    ]);
+    expect(await provider.listVideos("f0", "missing.html")).toBeNull();
     // Path traversal is blocked before hitting Folio.
     expect(await provider.readFile("f1", "perf/../../etc/passwd", "/f/f1/perf/../../etc/passwd")).toEqual({
       kind: "not_found",

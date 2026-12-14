@@ -4,6 +4,7 @@
 import { stat } from "node:fs/promises";
 import { basename, extname, join } from "node:path";
 import { ReportIndex, pickMain, resolveUnder, rootsFromEnv, type FileEntry, type Group, type Root } from "./reports.ts";
+import { appendShareQuery, normalizeShareFilename, type ReportVideoItem } from "./report-media.ts";
 
 export type ReportSource = "local" | "folio";
 
@@ -12,6 +13,7 @@ export type ReportReadOpts = {
   readonly method?: string;
   readonly ifNoneMatch?: string | null;
   readonly hasPreparedHtml?: (cacheKey: string) => boolean;
+  readonly share?: boolean;
 };
 
 export type ReportFileResult =
@@ -33,6 +35,7 @@ export interface ReportProvider {
   refresh(): Promise<void>;
   groupDetail(key: string): Promise<Group | null>;
   readFile(rootId: string, rel: string, requestPath: string, opts?: ReportReadOpts): Promise<ReportFileResult>;
+  listVideos(rootId: string, rel: string): Promise<ReportVideoItem[] | null>;
 }
 
 const INDEX_CANDIDATES = ["index.html", "report.html", "README.md", "report.md"] as const;
@@ -58,8 +61,12 @@ export class LocalReportProvider implements ReportProvider {
     return this.index.refresh();
   }
 
-  groupDetail(key: string): Promise<Group | null> {
+  async groupDetail(key: string): Promise<Group | null> {
     return this.index.groupDetail(key);
+  }
+
+  async listVideos(_rootId: string, _rel: string): Promise<ReportVideoItem[] | null> {
+    return null;
   }
 
   async readFile(rootId: string, rel: string, requestPath: string): Promise<ReportFileResult> {
@@ -250,6 +257,83 @@ export class FolioReportProvider implements ReportProvider {
     return this.groups.find((g) => g.key === key) ?? null;
   }
 
+  async listVideos(rootId: string, rel: string): Promise<ReportVideoItem[] | null> {
+    const cleanRel = rel.replace(/^\/+/, "");
+    if (!cleanRel || cleanRel.includes("\0") || cleanRel.includes("\\") || cleanRel.split("/").some((s) => s === ".." || s === ".")) {
+      return null;
+    }
+    const meta = this.fileMeta.get(`${rootId}:${cleanRel}`);
+    if (!meta) return null;
+    let res: Response;
+    try {
+      res = await this.fetchImpl(`${this.baseUrl}/api/reports/${encodeURIComponent(meta.id)}/videos`, {
+        headers: { accept: "application/json" },
+        signal: AbortSignal.timeout(this.timeoutMs),
+      });
+    } catch {
+      return null;
+    }
+    if (!res.ok) return null;
+    let payload: unknown;
+    try {
+      payload = await res.json();
+    } catch {
+      return null;
+    }
+    const rawList = Array.isArray(payload)
+      ? payload
+      : (payload && typeof payload === "object" && Array.isArray((payload as Record<string, unknown>).videos)
+        ? (payload as Record<string, unknown>).videos as unknown[]
+        : null);
+    if (!rawList) return null;
+
+    const dirPrefix = cleanRel.includes("/") ? cleanRel.slice(0, cleanRel.lastIndexOf("/") + 1) : "";
+    const encodedDirPrefix = dirPrefix
+      ? `${dirPrefix.split("/").filter(Boolean).map(encodeURIComponent).join("/")}/`
+      : "";
+    const encodedRoot = encodeURIComponent(rootId);
+    const idPrefixRaw = `/api/reports/${meta.id}/`;
+    const idPrefixEnc = `/api/reports/${encodeURIComponent(meta.id)}/`;
+
+    const rewriteUrl = (rawUrl: string): string => {
+      const qIdx = rawUrl.indexOf("?");
+      const pathPart = qIdx >= 0 ? rawUrl.slice(0, qIdx) : rawUrl;
+      const queryPart = qIdx >= 0 ? rawUrl.slice(qIdx) : "";
+      if (pathPart.startsWith("/api/reports/_media/")) {
+        const file = pathPart.slice("/api/reports/_media/".length);
+        return `/f/_folio_media/${file}${queryPart}`;
+      }
+      if (pathPart.startsWith(idPrefixRaw)) {
+        const asset = pathPart.slice(idPrefixRaw.length);
+        return `/f/${encodedRoot}/${encodedDirPrefix}${asset}${queryPart}`;
+      }
+      if (pathPart.startsWith(idPrefixEnc)) {
+        const asset = pathPart.slice(idPrefixEnc.length);
+        return `/f/${encodedRoot}/${encodedDirPrefix}${asset}${queryPart}`;
+      }
+      return rawUrl;
+    };
+
+    const out: ReportVideoItem[] = [];
+    for (const item of rawList) {
+      if (!item || typeof item !== "object") continue;
+      const o = item as Record<string, unknown>;
+      const rawUrl = typeof o.url === "string" ? o.url.trim() : "";
+      if (!rawUrl) continue;
+      const url = rewriteUrl(rawUrl);
+      const rawShareUrl = typeof o.share_url === "string" ? o.share_url.trim() : "";
+      const share_url = rawShareUrl ? rewriteUrl(rawShareUrl) : appendShareQuery(url);
+      const idx = out.length + 1;
+      const label = typeof o.label === "string" && o.label.trim() ? o.label.trim() : `Video ${idx}`;
+      const rawFilename = typeof o.filename === "string" && o.filename.trim() ? o.filename.trim() : label;
+      const filename = normalizeShareFilename(rawFilename, idx);
+      const rawSize = o.size_bytes ?? o.size;
+      const size = typeof rawSize === "number" && Number.isFinite(rawSize) && rawSize >= 0 ? rawSize : null;
+      out.push({ url, share_url, label, filename, size });
+    }
+    return out;
+  }
+
   async readFile(rootId: string, rel: string, _requestPath: string, opts?: ReportReadOpts): Promise<ReportFileResult> {
     const cleanRel = rel.replace(/^\/+/, "");
     if (!cleanRel || cleanRel.includes("\0") || cleanRel.includes("\\") || cleanRel.split("/").some((s) => s === ".." || s === ".")) {
@@ -260,10 +344,10 @@ export class FolioReportProvider implements ReportProvider {
       const method = opts?.method === "HEAD" ? "HEAD" : "GET";
       const headers: Record<string, string> = {};
       if (opts?.range) headers.range = opts.range;
-      const res = await this.fetchImpl(`${this.baseUrl}/api/reports/_media/${encodeURIComponent(cleanRel)}`, {
-        method,
-        headers,
-      });
+      const qs = opts?.share ? "?share=1" : "";
+      const init: RequestInit = { method, headers };
+      if (opts?.share) init.signal = AbortSignal.timeout(Math.max(this.timeoutMs, 90_000));
+      const res = await this.fetchImpl(`${this.baseUrl}/api/reports/_media/${encodeURIComponent(cleanRel)}${qs}`, init);
       if (res.ok || res.status === 206 || res.status === 416) {
         return { kind: "stream", response: res };
       }
@@ -312,10 +396,10 @@ export class FolioReportProvider implements ReportProvider {
       const rest = cleanRel.slice(candidate.dirPrefix.length);
       if (!rest) continue;
       const encodedRest = rest.split("/").map(encodeURIComponent).join("/");
-      const res = await this.fetchImpl(`${this.baseUrl}/api/reports/${encodeURIComponent(candidate.id)}/${encodedRest}`, {
-        method,
-        headers,
-      });
+      const qs = opts?.share ? "?share=1" : "";
+      const init: RequestInit = { method, headers };
+      if (opts?.share) init.signal = AbortSignal.timeout(Math.max(this.timeoutMs, 90_000));
+      const res = await this.fetchImpl(`${this.baseUrl}/api/reports/${encodeURIComponent(candidate.id)}/${encodedRest}${qs}`, init);
       if (res.status === 404) continue;
       if (res.ok || res.status === 206 || res.status === 416) {
         return { kind: "stream", response: res };
@@ -379,6 +463,17 @@ export class FallbackReportProvider implements ReportProvider {
 
   groupDetail(key: string): Promise<Group | null> {
     return this.active.groupDetail(key);
+  }
+
+  async listVideos(rootId: string, rel: string): Promise<ReportVideoItem[] | null> {
+    if (this.phase.kind === "primary") {
+      try {
+        return await this.primary.listVideos(rootId, rel);
+      } catch {
+        return null;
+      }
+    }
+    return this.fallback.listVideos(rootId, rel);
   }
 
   async readFile(rootId: string, rel: string, requestPath: string, opts?: ReportReadOpts): Promise<ReportFileResult> {

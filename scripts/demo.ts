@@ -141,6 +141,44 @@ Bun.serve<{ timer?: Timer }>({
     if (p === "/api/me") return json(demoMe);
     if (p === "/api/diag") return json({ now: Date.now(), uptimeSec: 120, wsClients: 1, coreUp: true, logPolicy: { maxFiles: 3, maxBytes: 2 * 1024 * 1024, maxAgeDays: 7 }, events: [{ at: Date.now() - 4000, ev: "ws.open", conn: 1, device: "phone" }, { at: Date.now() - 1200, ev: "ws.attach", conn: 1, term: "t1", ms: 3.4, history: 400, ok: true }] });
     if (p === "/api/reports") return json(reports);
+    if (p === "/api/reports/videos") {
+      const u = new URL(req.url);
+      const rel = u.searchParams.get("p") ?? "";
+      if (rel === "perf/index.html") {
+        return json({
+          videos: [
+            {
+              url: "/f/0/perf/checkout-demo.mp4",
+              share_url: "/f/0/perf/checkout-demo.mp4?share=1",
+              label: "Checkout Speed Demo",
+              filename: "checkout-speed-demo.mp4",
+              size: 1_800_000,
+            },
+          ],
+        });
+      }
+      if (rel === "invoices/index.html") {
+        return json({
+          videos: [
+            {
+              url: "/f/0/invoices/before.mp4",
+              share_url: "/f/0/invoices/before.mp4?share=1",
+              label: "Before Fix",
+              filename: "before-fix.mp4",
+              size: 1_200_000,
+            },
+            {
+              url: "/f/0/invoices/after.mp4",
+              share_url: "/f/0/invoices/after.mp4?share=1",
+              label: "After Fix",
+              filename: "after-fix.mp4",
+              size: 2_400_000,
+            },
+          ],
+        });
+      }
+      return json({ videos: [] });
+    }
     if (p === "/api/folders") return json({
       recent: [{ path: "/home/user/code/storefront", name: "storefront" }, { path: "/home/user/code/ios-app", name: "ios-app" }],
       projects: [{ path: "/home/user/code/billing-api", name: "billing-api" }, { path: "/home/user/code/docs-site", name: "docs-site" }],
@@ -248,7 +286,18 @@ Bun.serve<{ timer?: Timer }>({
       return json({ status: "routed", action: "append_existing", space_id: "s1", space_name: "storefront", folder: "/home/user/code/storefront", lead_terminal: "t1", client: null, confidence: 0.94, reason: "Matched storefront", router_source: "llm", alternatives: [], undo_hint: null });
     }
     if (req.method === "POST") return json({ ok: true });
-    if (p.startsWith("/f/")) return new Response(REPORT, { headers: { "content-type": "text/html" } });
+    if (p.startsWith("/f/")) {
+      if (p.endsWith(".mp4")) {
+        const fakeMp4 = Uint8Array.from([
+          0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70,
+          0x69, 0x73, 0x6f, 0x6d, 0x00, 0x00, 0x02, 0x00,
+          0x69, 0x73, 0x6f, 0x6d, 0x6d, 0x70, 0x34, 0x31,
+          0x00, 0x00, 0x00, 0x08, 0x6d, 0x64, 0x61, 0x74,
+        ]);
+        return new Response(fakeMp4, { headers: { "content-type": "video/mp4", "accept-ranges": "bytes" } });
+      }
+      return new Response(REPORT, { headers: { "content-type": "text/html" } });
+    }
     const file = Bun.file(join(DIST, p === "/" ? "index.html" : p.slice(1)));
     return (await file.exists()) && !p.includes("..") ? new Response(file) : new Response(Bun.file(join(DIST, "index.html")));
   },

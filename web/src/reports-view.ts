@@ -4,13 +4,22 @@ import { ago, type Space } from "./model.ts";
 export type GroupRow = { k: string; n: string; r: string; m: number; main: { p: string; k: string; t?: string } | null; d: number; i: number };
 export type ReportsData = { scannedAt: number; roots: { id: string; label: string; path: string }[]; groups: GroupRow[] };
 
+export type ReportVideo = {
+  url: string;
+  share_url: string;
+  label: string;
+  filename: string;
+  size: number | null;
+};
+
 export type ReportsDeps = {
   app: HTMLElement;
   esc: (s: unknown) => string;
   toast: (text: string) => void;
   back: (fallback: string) => void;
   themeName: () => "dark" | "light";
-  icons: { search: string; spin: string; back: string; open: string };
+  sheet: (html: string, onClose?: () => void, cls?: string) => { el: HTMLElement; close: () => void };
+  icons: { search: string; spin: string; back: string; open: string; share: string };
 };
 
 let rcache: { at: number; etag: string; data: ReportsData } | null = (() => {
@@ -139,8 +148,45 @@ export function mountGroupView(main: HTMLElement, key: string, deps: ReportsDeps
   });
 }
 
+const DIRECT_VIDEO_EXTS = new Set(["mp4", "mov", "m4v", "webm"]);
+
+function formatReadyMb(bytes: number): string {
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  if (bytes >= 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+  return `${bytes} B`;
+}
+
+function canShareFiles(file?: File): boolean {
+  if (typeof navigator.share !== "function" || typeof navigator.canShare !== "function") return false;
+  try {
+    const sample = file ?? new File([], "video.mp4", { type: "video/mp4" });
+    return navigator.canShare({ files: [sample] });
+  } catch {
+    return false;
+  }
+}
+
+function triggerDownload(href: string, filename: string, toast: (text: string) => void) {
+  const a = document.createElement("a");
+  a.href = href;
+  a.download = filename;
+  a.style.display = "none";
+  document.body.append(a);
+  a.click();
+  a.remove();
+  toast(`Downloading ${filename}`);
+}
+
+function isAbortError(err: unknown): boolean {
+  return err instanceof Error && err.name === "AbortError";
+}
+
+function isNotAllowedError(err: unknown): boolean {
+  return err instanceof Error && err.name === "NotAllowedError";
+}
+
 export function mountFileView(qParams: URLSearchParams, deps: ReportsDeps) {
-  const { app, esc, back, themeName, icons } = deps;
+  const { app, esc, toast, back, themeName, sheet, icons } = deps;
   const root = qParams.get("r") ?? "", p = qParams.get("p") ?? "";
   const ext = (p.split(".").pop() ?? "").toLowerCase();
   const src = `/f/${encodeURIComponent(root)}/${p.split("/").map(encodeURIComponent).join("/")}${ext === "md" ? `?theme=${themeName()}` : ""}`;
@@ -148,12 +194,21 @@ export function mountFileView(qParams: URLSearchParams, deps: ReportsDeps) {
   if (ext === "pdf") { location.href = src; return; }
   app.innerHTML = `<div class="view"><div class="thead"><button class="ib" id="bk" aria-label="Back">${icons.back}</button>
     <div class="ttl"><b>${esc(qParams.get("t") || name)}</b><small>${esc(p.split("/").slice(0, -1).join("/") || name)}</small></div>
-    <a class="ib" href="${src}" target="_blank" rel="noopener" aria-label="Open alone">${icons.open}</a></div><div class="vb" id="vb"><div class="progress"></div></div></div>`;
+    <button class="ib" id="share-video" type="button" aria-label="Share video" hidden>${icons.share}</button>
+    <a class="ib" href="${src}" target="_blank" rel="noopener" aria-label="Open alone">${icons.open}</a></div>
+    <div class="share-ready" id="share-ready" hidden></div>
+    <div class="vb" id="vb"><div class="progress"></div></div></div>`;
   (document.querySelector("#bk") as HTMLElement).onclick = () => back("/reports");
   const vb = document.querySelector("#vb") as HTMLElement;
+  const shareBtn = document.querySelector("#share-video") as HTMLButtonElement;
+  const readyBar = document.querySelector("#share-ready") as HTMLElement;
+
   if (["png", "jpg", "jpeg", "gif", "webp", "svg", "avif"].includes(ext)) {
     vb.insertAdjacentHTML("beforeend", `<div class="imgview"><img src="${src}" alt=""></div>`);
     (vb.querySelector("img") as HTMLElement).addEventListener("load", () => vb.querySelector(".progress")?.remove());
+  } else if (DIRECT_VIDEO_EXTS.has(ext)) {
+    vb.insertAdjacentHTML("beforeend", `<div class="vidview"><video controls playsinline src="${src}"></video></div>`);
+    (vb.querySelector("video") as HTMLElement).addEventListener("loadedmetadata", () => vb.querySelector(".progress")?.remove());
   } else {
     const f = document.createElement("iframe");
     f.src = src;
@@ -162,5 +217,188 @@ export function mountFileView(qParams: URLSearchParams, deps: ReportsDeps) {
     f.setAttribute("sandbox", "allow-scripts allow-popups allow-popups-to-escape-sandbox allow-forms allow-modals allow-downloads");
     f.onload = () => vb.querySelector(".progress")?.remove();
     vb.append(f);
+  }
+
+  const fileCache = new Map<string, File>();
+  let videos: ReportVideo[] = [];
+  let busy = false;
+
+  const hideReadyBar = () => {
+    readyBar.hidden = true;
+    readyBar.innerHTML = "";
+  };
+
+  const showReadyBar = (video: ReportVideo, file: File) => {
+    readyBar.hidden = false;
+    readyBar.innerHTML = `<button type="button" class="share-ready-btn" id="share-ready-btn">${icons.share}<span>Tap to share (${esc(formatReadyMb(file.size))} ready)</span></button><button type="button" class="share-ready-x" aria-label="Dismiss">&times;</button>`;
+    const tapBtn = readyBar.querySelector("#share-ready-btn") as HTMLButtonElement;
+    const dismissBtn = readyBar.querySelector(".share-ready-x") as HTMLButtonElement;
+    dismissBtn.onclick = hideReadyBar;
+    tapBtn.onclick = () => {
+      // Synchronous inside click handler to preserve iOS user activation.
+      const cached = fileCache.get(video.share_url) ?? file;
+      if (canShareFiles(cached)) {
+        navigator.share({ files: [cached], title: video.label }).then(
+          () => { hideReadyBar(); },
+          (err) => {
+            if (isAbortError(err)) { hideReadyBar(); return; }
+            if (!isNotAllowedError(err)) toast("Could not share video");
+          },
+        );
+      } else {
+        hideReadyBar();
+        triggerDownload(video.share_url, video.filename, toast);
+      }
+    };
+  };
+
+  const setHeaderBusy = (on: boolean) => {
+    busy = on;
+    shareBtn.disabled = on;
+    shareBtn.classList.toggle("busy", on);
+    shareBtn.innerHTML = on ? icons.spin : icons.share;
+    shareBtn.setAttribute("aria-label", on ? "Preparing…" : "Share video");
+  };
+
+  const shareVideo = (
+    video: ReportVideo,
+    hooks?: {
+      onBusy?: (on: boolean) => void;
+      onNotAllowed?: (file: File) => void;
+      onDone?: () => void;
+    },
+  ) => {
+    const cached = fileCache.get(video.share_url);
+    if (cached) {
+      if (canShareFiles(cached)) {
+        // Call navigator.share synchronously inside the click handler.
+        navigator.share({ files: [cached], title: video.label }).then(
+          () => { hideReadyBar(); hooks?.onDone?.(); },
+          (err) => {
+            if (isAbortError(err)) return;
+            if (isNotAllowedError(err)) {
+              if (hooks?.onNotAllowed) hooks.onNotAllowed(cached);
+              else showReadyBar(video, cached);
+              return;
+            }
+            toast("Could not share video");
+          },
+        );
+      } else {
+        triggerDownload(video.share_url, video.filename, toast);
+        hooks?.onDone?.();
+      }
+      return;
+    }
+
+    if (!canShareFiles()) {
+      triggerDownload(video.share_url, video.filename, toast);
+      hooks?.onDone?.();
+      return;
+    }
+
+    if (busy) return;
+    const setBusy = hooks?.onBusy ?? setHeaderBusy;
+    setBusy(true);
+    fetch(video.share_url)
+      .then((res) => {
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        return res.blob();
+      })
+      .then((blob) => {
+        const file = new File([blob], video.filename, { type: "video/mp4" });
+        fileCache.set(video.share_url, file);
+        setBusy(false);
+        if (!canShareFiles(file)) {
+          triggerDownload(video.share_url, video.filename, toast);
+          hooks?.onDone?.();
+          return;
+        }
+        return navigator.share({ files: [file], title: video.label }).then(
+          () => { hideReadyBar(); hooks?.onDone?.(); },
+          (err) => {
+            if (isAbortError(err)) return;
+            if (isNotAllowedError(err)) {
+              if (hooks?.onNotAllowed) hooks.onNotAllowed(file);
+              else showReadyBar(video, file);
+              return;
+            }
+            toast("Could not share video");
+          },
+        );
+      })
+      .catch(() => {
+        setBusy(false);
+        toast("Could not prepare video");
+      });
+  };
+
+  const openMultiVideoSheet = () => {
+    const rows = videos.map((v, idx) => {
+      const sz = v.size != null ? size(v.size) : "MP4";
+      const cached = fileCache.get(v.share_url);
+      const btnText = cached ? `Share (${formatReadyMb(cached.size)})` : "Share";
+      return `<div class="vshare-row" data-idx="${idx}">
+        <div class="vshare-info"><b>${esc(v.label)}</b><small>${esc(v.filename)} · ${esc(sz)}</small></div>
+        <div class="vshare-acts">
+          <button type="button" class="vshare-btn" data-share-idx="${idx}">${esc(btnText)}</button>
+          <a class="vsave-link" href="${esc(v.share_url)}" download="${esc(v.filename)}">Save</a>
+        </div>
+      </div>`;
+    }).join("");
+    const { el, close } = sheet(`<h2>Share videos</h2><div class="group vshare-list">${rows}</div>`, undefined, "vshare-sheet");
+    el.addEventListener("click", (e) => {
+      const btn = (e.target as HTMLElement).closest("[data-share-idx]") as HTMLButtonElement | null;
+      if (!btn) return;
+      const idx = Number(btn.dataset.shareIdx);
+      const video = videos[idx];
+      if (!video) return;
+      shareVideo(video, {
+        onBusy: (on) => {
+          busy = on;
+          btn.disabled = on;
+          btn.textContent = on ? "Preparing…" : "Share";
+        },
+        onNotAllowed: (file) => {
+          btn.classList.add("ready");
+          btn.textContent = `Tap to share (${formatReadyMb(file.size)} ready)`;
+        },
+        onDone: () => close(),
+      });
+    });
+  };
+
+  const enableShare = (list: ReportVideo[]) => {
+    if (!shareBtn.isConnected) return;
+    videos = list;
+    shareBtn.hidden = videos.length === 0;
+  };
+
+  shareBtn.onclick = () => {
+    if (!videos.length) return;
+    if (videos.length === 1) {
+      shareVideo(videos[0]!);
+    } else {
+      openMultiVideoSheet();
+    }
+  };
+
+  if (DIRECT_VIDEO_EXTS.has(ext)) {
+    const stem = name.replace(/\.[^.]+$/, "");
+    enableShare([{
+      url: src,
+      share_url: `${src}?share=1`,
+      label: qParams.get("t") || name,
+      filename: `${stem || "video"}.mp4`,
+      size: null,
+    }]);
+  } else if (ext === "html" || ext === "htm") {
+    fetch(`/api/reports/videos?r=${encodeURIComponent(root)}&p=${encodeURIComponent(p)}`)
+      .then((r) => (r.ok ? r.json() : null))
+      .then((payload: { videos?: ReportVideo[] } | null) => {
+        if (!payload || !Array.isArray(payload.videos) || !payload.videos.length) return;
+        enableShare(payload.videos);
+      })
+      .catch(() => {});
   }
 }

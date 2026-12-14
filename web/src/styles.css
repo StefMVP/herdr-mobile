@@ -286,6 +286,29 @@ svg { display: block; }
 .view .vb { flex: 1; display: flex; flex-direction: column; min-height: 0; position: relative; }
 .imgview { flex: 1; overflow: auto; display: flex; align-items: flex-start; justify-content: center; background: #000; }
 .imgview img { max-width: 100%; height: auto; }
+.vidview { flex: 1; display: flex; align-items: center; justify-content: center; background: #000; min-height: 0; }
+.vidview video { max-width: 100%; max-height: 100%; width: 100%; }
+.thead .ib[hidden] { display: none; }
+.thead .ib.busy { opacity: .7; pointer-events: none; }
+.share-ready { display: flex; align-items: center; gap: 8px; padding: 8px 12px; background: var(--card); border-bottom: 1px solid var(--line); flex: none; }
+.share-ready[hidden] { display: none; }
+.share-ready-btn { flex: 1; min-height: 44px; padding: 0 14px; border-radius: 12px; background: var(--accent); color: var(--on-accent); font-size: 14px; font-weight: 600; display: inline-flex; align-items: center; justify-content: center; gap: 8px; }
+.share-ready-btn:active { opacity: .9; }
+.share-ready-btn svg { width: 18px; height: 18px; flex: none; }
+.share-ready-x { width: 44px; height: 44px; border-radius: 12px; background: var(--card2); color: var(--mut); font-size: 20px; display: grid; place-items: center; flex: none; }
+.share-ready-x:active { background: var(--press); }
+.vshare-row { position: relative; display: flex; align-items: center; gap: 10px; min-height: 58px; padding: 10px 14px; background: var(--card); }
+.vshare-row + .vshare-row::before { content: ""; position: absolute; top: 0; left: 14px; right: 14px; border-top: 1px solid var(--line); }
+.vshare-info { flex: 1; min-width: 0; }
+.vshare-info b { display: block; font-size: 15px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.vshare-info small { display: block; font-size: 12.5px; color: var(--mut); margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.vshare-acts { display: flex; align-items: center; gap: 6px; flex: none; }
+.vshare-btn { min-height: 38px; padding: 0 13px; border-radius: 12px; background: var(--accent); color: var(--on-accent); font-size: 13.5px; font-weight: 600; white-space: nowrap; }
+.vshare-btn:active { opacity: .9; }
+.vshare-btn:disabled { opacity: .6; pointer-events: none; }
+.vshare-btn.ready { background: var(--ok); color: #0b1f12; }
+.vsave-link { min-height: 38px; padding: 0 11px; border-radius: 12px; background: var(--card2); color: var(--fg); font-size: 13.5px; font-weight: 600; display: inline-flex; align-items: center; justify-content: center; white-space: nowrap; }
+.vsave-link:active { background: var(--press); }
 .grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 3px; border-radius: 22px; overflow: hidden; }
 .grid a { aspect-ratio: 1; background: var(--card2); }
 .grid img { width: 100%; height: 100%; object-fit: cover; }

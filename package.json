@@ -10,7 +10,7 @@
     "lint": "bun scripts/lint.ts",
     "verify:keyboard": "bun scripts/verify-ios-keyboard.ts",
     "verify:ux": "bun scripts/verify-mobile-ux.ts",
-    "verify:video": "bun scripts/verify-report-video.ts",
+    "verify:video": "design verify-video",
     "check": "tsc --noEmit && bun scripts/lint.ts && bun test"
   },
   "dependencies": {

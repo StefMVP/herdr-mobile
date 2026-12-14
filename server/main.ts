@@ -4,10 +4,17 @@ import { resolveUnder, type Group } from "./reports.ts";
 import { createReportProvider, type ReportFileResult } from "./report-provider.ts";
 import {
   PreparedHtmlCache,
+  appendShareQuery,
+  ensureShareMp4,
   extractInlineVideos,
+  extractReportVideosFromHtml,
+  isVideoExtension,
+  normalizeShareFilename,
+  parseShareMaxBytes,
   resolveCachedMedia,
   serveBytesWithRange,
   serveFileWithRange,
+  type ReportVideoItem,
 } from "./report-media.ts";
 import { renderMarkdownPage, prepareHtml } from "./render.ts";
 import { slimState } from "./state.ts";
@@ -212,6 +219,7 @@ const MIME: Record<string, string> = {
 // Reports run as an opaque origin: their scripts work, but they cannot read our API or reach the terminal socket.
 const REPORT_CSP = "sandbox allow-scripts allow-popups allow-popups-to-escape-sandbox allow-forms allow-modals allow-downloads";
 const MEDIA_CACHE_DIR = process.env.HM_MEDIA_CACHE_DIR ?? join(homedir(), ".cache/herdr-mobile/report-media");
+const SHARE_MAX_BYTES = parseShareMaxBytes(process.env);
 const preparedHtmlCache = new PreparedHtmlCache();
 
 function isPassiveMediaType(contentType: string): boolean {
@@ -269,12 +277,26 @@ async function serveHomeFile(req: Request, url: URL, rel: string) {
   });
 }
 
-async function serveCachedMediaFile(req: Request, rel: string): Promise<Response> {
+async function serveCachedMediaFile(req: Request, rel: string, share = false): Promise<Response> {
   const full = await resolveCachedMedia(MEDIA_CACHE_DIR, rel);
   if (!full) return new Response("not found", { status: 404 });
   const st = await stat(full).catch(() => null);
   if (!st?.isFile()) return new Response("not found", { status: 404 });
-  const type = MIME[extname(full).toLowerCase()] ?? "application/octet-stream";
+  const ext = extname(full).toLowerCase();
+  if (share && isVideoExtension(ext)) {
+    try {
+      const shared = await ensureShareMp4({ sourcePath: full, cacheDir: MEDIA_CACHE_DIR, maxBytes: SHARE_MAX_BYTES });
+      return serveFileWithRange(req, shared.path, shared.size, {
+        "content-type": "video/mp4",
+        "cache-control": "private, max-age=86400, immutable",
+        "x-content-type-options": "nosniff",
+      });
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      return new Response(`share transcode failed: ${msg}`, { status: 500 });
+    }
+  }
+  const type = MIME[ext] ?? "application/octet-stream";
   return serveFileWithRange(req, full, st.size, {
     "content-type": type,
     "cache-control": "private, max-age=86400, immutable",
@@ -297,7 +319,7 @@ async function respondReportContent(req: Request, url: URL, result: ReportFileRe
   if (result.kind === "stream") {
     const upstream = result.response;
     const headers = new Headers({ "x-content-type-options": "nosniff" });
-    for (const key of ["content-type", "content-length", "content-range", "accept-ranges", "etag", "cache-control", "last-modified"]) {
+    for (const key of ["content-type", "content-length", "content-range", "accept-ranges", "etag", "cache-control", "last-modified", "content-disposition"]) {
       const value = upstream.headers.get(key);
       if (value) headers.set(key, value);
     }
@@ -332,12 +354,25 @@ async function respondReportContent(req: Request, url: URL, result: ReportFileRe
     if (TEXT.test(type) && result.bytes.length < 16 << 20) return send(req, result.bytes, type, base, `raw:${result.cacheKey}`);
     return serveBytesWithRange(req, result.bytes, binaryHeaders);
   }
+  if (url.searchParams.get("share") === "1" && isVideoExtension(result.ext)) {
+    try {
+      const shared = await ensureShareMp4({ sourcePath: result.path, cacheDir: MEDIA_CACHE_DIR, maxBytes: SHARE_MAX_BYTES });
+      return serveFileWithRange(req, shared.path, shared.size, {
+        ...binaryHeaders,
+        "content-type": "video/mp4",
+      });
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      return new Response(`share transcode failed: ${msg}`, { status: 500 });
+    }
+  }
   if (TEXT.test(type) && result.size < 16 << 20) return send(req, new Uint8Array(await Bun.file(result.path).arrayBuffer()), type, base, `raw:${result.cacheKey}`);
   return serveFileWithRange(req, result.path, result.size, binaryHeaders);
 }
 
 async function serveReportFile(req: Request, url: URL, rootId: string, rel: string) {
-  if (rootId === "_media") return serveCachedMediaFile(req, rel);
+  const share = url.searchParams.get("share") === "1";
+  if (rootId === "_media") return serveCachedMediaFile(req, rel, share);
   if (rootId === "h") return serveHomeFile(req, url, rel);
   const rawRequested = url.searchParams.has("raw");
   return respondReportContent(
@@ -348,6 +383,98 @@ async function serveReportFile(req: Request, url: URL, rootId: string, rel: stri
       method: req.method,
       ifNoneMatch: req.headers.get("if-none-match"),
       hasPreparedHtml: rawRequested ? undefined : (cacheKey) => preparedHtmlCache.get(cacheKey) !== undefined,
+      share,
+    }),
+  );
+}
+
+async function resolveLocalVideoSize(assetUrl: string): Promise<number | null> {
+  const pathOnly = assetUrl.split("?")[0] ?? "";
+  if (pathOnly.startsWith("/f/_media/")) {
+    const file = decodeURIComponent(pathOnly.slice("/f/_media/".length));
+    const full = await resolveCachedMedia(MEDIA_CACHE_DIR, file);
+    if (!full) return null;
+    const st = await stat(full).catch(() => null);
+    return st?.isFile() ? st.size : null;
+  }
+  if (pathOnly.startsWith("/f/")) {
+    const [, , rootId, ...rest] = pathOnly.split("/");
+    if (!rootId || !rest.length) return null;
+    const rel = decodeURIComponent(rest.join("/"));
+    const root = rootId === "h" ? (HOME_FILES ? HOME : undefined) : reports.rootById(rootId);
+    if (!root || !root.path) return null;
+    const full = await resolveUnder(root, rel);
+    if (!full) return null;
+    const st = await stat(full).catch(() => null);
+    return st?.isFile() ? st.size : null;
+  }
+  return null;
+}
+
+async function listReportVideos(rootId: string, rel: string): Promise<ReportVideoItem[]> {
+  if (!rootId || !rel) return [];
+  if (!reports.scannedAt) await reports.refresh();
+  const cleanRel = rel.replace(/^\/+/, "");
+  const ext = extname(cleanRel).toLowerCase();
+  const encodedRel = cleanRel.split("/").map(encodeURIComponent).join("/");
+  if (isVideoExtension(ext)) {
+    const url = `/f/${encodeURIComponent(rootId)}/${encodedRel}`;
+    const size = await resolveLocalVideoSize(url);
+    const label = basename(cleanRel, ext).replace(/[-_]+/g, " ").trim() || "Video";
+    return [{
+      url,
+      share_url: appendShareQuery(url),
+      label,
+      filename: normalizeShareFilename(cleanRel, 1),
+      size,
+    }];
+  }
+
+  const fromProvider = await reports.listVideos(rootId, cleanRel);
+  if (fromProvider !== null) return fromProvider;
+
+  // Fallback: read prepared HTML locally (or from Folio raw) and extract <video>/<source> elements.
+  let prepared: string | undefined;
+  if (rootId === "h") {
+    if (!HOME_FILES || cleanRel.split("/").some((part) => part.startsWith("."))) return [];
+    const full = await resolveUnder(HOME, cleanRel);
+    if (!full) return [];
+    const st = await stat(full).catch(() => null);
+    if (!st?.isFile()) return [];
+    const cacheKey = `${full}:${st.mtimeMs}`;
+    prepared = preparedHtmlCache.get(cacheKey);
+    if (prepared === undefined) {
+      const extracted = await extractInlineVideos({ html: await Bun.file(full).text(), cacheDir: MEDIA_CACHE_DIR });
+      prepared = prepareHtml(extracted.html, HOME.path);
+      preparedHtmlCache.set(cacheKey, prepared);
+    }
+  } else {
+    const result = await reports.readFile(rootId, cleanRel, `/f/${encodeURIComponent(rootId)}/${encodedRel}`, {
+      hasPreparedHtml: (cacheKey) => preparedHtmlCache.get(cacheKey) !== undefined,
+    });
+    if (result.kind === "prepared_hit") {
+      prepared = preparedHtmlCache.get(result.cacheKey);
+    } else if (result.kind === "content" || result.kind === "file") {
+      if (result.ext !== ".html" && result.ext !== ".htm") return [];
+      prepared = preparedHtmlCache.get(result.cacheKey);
+      if (prepared === undefined) {
+        const htmlText = result.kind === "content" ? new TextDecoder().decode(result.bytes) : await Bun.file(result.path).text();
+        const extracted = await extractInlineVideos({ html: htmlText, cacheDir: MEDIA_CACHE_DIR });
+        prepared = prepareHtml(extracted.html, HOME_FILES ? HOME.path : "");
+        preparedHtmlCache.set(result.cacheKey, prepared);
+      }
+    }
+  }
+  if (!prepared) return [];
+
+  const dirPrefix = cleanRel.includes("/") ? cleanRel.slice(0, cleanRel.lastIndexOf("/") + 1) : "";
+  const encodedDir = dirPrefix ? `${dirPrefix.split("/").filter(Boolean).map(encodeURIComponent).join("/")}/` : "";
+  const baseDirUrl = `/f/${encodeURIComponent(rootId)}/${encodedDir}`;
+  const items = extractReportVideosFromHtml(prepared, baseDirUrl);
+  return Promise.all(
+    items.map(async (item) => {
+      const size = item.size ?? (await resolveLocalVideoSize(item.url));
+      return { ...item, size };
     }),
   );
 }
@@ -578,6 +705,12 @@ const server = Bun.serve<MuxWsData>({
       const g = await reports.groupDetail(url.searchParams.get("k") ?? "");
       if (!g) return json(req, { error: "not found" }, 404);
       return json(req, { ...slimGroup(g), path: reports.rootById(g.root)!.path, docs: g.docs.slice(0, 300).map((f) => ({ p: f.p, k: f.kind, t: f.title, s: f.size, m: f.mtime })), images: g.images.map((f) => ({ p: f.p, s: f.size, m: f.mtime })) });
+    }
+    if (p === "/api/reports/videos") {
+      const r = url.searchParams.get("r") ?? "";
+      const rel = url.searchParams.get("p") ?? "";
+      const videos = await listReportVideos(r, rel);
+      return finish(json(req, { videos }));
     }
     if (p === "/api/read") {
       const t = url.searchParams.get("t") ?? "";

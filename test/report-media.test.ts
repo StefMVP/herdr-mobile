@@ -4,7 +4,9 @@ import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import {
   PreparedHtmlCache,
+  ensureShareMp4,
   extractInlineVideos,
+  extractReportVideosFromHtml,
   parseByteRange,
   resolveCachedMedia,
   serveBytesWithRange,
@@ -195,4 +197,92 @@ test("extractInlineVideos extracts large raster data:image/* URIs above threshol
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("ensureShareMp4 passes through iOS-safe MP4s and atomically transcodes + deduplicates others", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "hm-share-mp4-"));
+  try {
+    const safeMp4 = join(dir, "safe.mp4");
+    const webmSrc = join(dir, "clip.webm");
+    await Bun.write(safeMp4, FAKE_MP4);
+    await Bun.write(webmSrc, new Uint8Array([1, 2, 3, 4, 5]));
+
+    let transcodeCalls = 0;
+    // 1. Passthrough when already .mp4, <= maxBytes, and iOS-safe.
+    const pass = await ensureShareMp4({
+      sourcePath: safeMp4,
+      cacheDir: dir,
+      maxBytes: 1024,
+      probeIosSafe: async () => true,
+      transcode: async () => { transcodeCalls++; },
+    });
+    expect(pass).toEqual({ path: safeMp4, size: FAKE_MP4.length, transcoded: false });
+    expect(transcodeCalls).toBe(0);
+
+    // 2. Non-MP4 transcodes once atomically into <cacheDir>/share/ with in-flight deduplication.
+    const [r1, r2] = await Promise.all([
+      ensureShareMp4({
+        sourcePath: webmSrc,
+        cacheDir: dir,
+        maxBytes: 1024,
+        transcode: async (_src, tmpDst) => {
+          transcodeCalls++;
+          await Bun.sleep(20);
+          await Bun.write(tmpDst, FAKE_MP4);
+        },
+      }),
+      ensureShareMp4({
+        sourcePath: webmSrc,
+        cacheDir: dir,
+        maxBytes: 1024,
+        transcode: async (_src, tmpDst) => {
+          transcodeCalls++;
+          await Bun.sleep(20);
+          await Bun.write(tmpDst, FAKE_MP4);
+        },
+      }),
+    ]);
+    expect(transcodeCalls).toBe(1);
+    expect(r1.transcoded).toBe(true);
+    expect(r1.path).toBe(r2.path);
+    expect(r1.path).toContain(join(dir, "share"));
+    expect(r1.size).toBe(FAKE_MP4.length);
+
+    // 3. Subsequent call hits disk cache without re-transcoding.
+    const r3 = await ensureShareMp4({
+      sourcePath: webmSrc,
+      cacheDir: dir,
+      maxBytes: 1024,
+      transcode: async () => { transcodeCalls++; },
+    });
+    expect(transcodeCalls).toBe(1);
+    expect(r3.path).toBe(r1.path);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("extractReportVideosFromHtml extracts deduplicated video URLs, labels, filenames, and share_url", () => {
+  const html = [
+    `<figure><video controls src="/f/_media/0123456789abcdef01234567.mp4"></video><figcaption>Checkout Demo</figcaption></figure>`,
+    `<video aria-label="Cart Flow" controls><source src="media/cart_flow.webm" type="video/webm"></video>`,
+    `<video src="/f/_media/0123456789abcdef01234567.mp4"></video>`,
+  ].join("\n");
+  const videos = extractReportVideosFromHtml(html, "/f/0/perf/");
+  expect(videos).toEqual([
+    {
+      url: "/f/_media/0123456789abcdef01234567.mp4",
+      share_url: "/f/_media/0123456789abcdef01234567.mp4?share=1",
+      label: "Checkout Demo",
+      filename: "Checkout-Demo.mp4",
+      size: null,
+    },
+    {
+      url: "/f/0/perf/media/cart_flow.webm",
+      share_url: "/f/0/perf/media/cart_flow.webm?share=1",
+      label: "Cart Flow",
+      filename: "Cart-Flow.mp4",
+      size: null,
+    },
+  ]);
 });

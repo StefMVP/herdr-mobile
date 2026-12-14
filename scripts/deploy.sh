@@ -24,4 +24,24 @@ started=$(systemctl --user show herdr-mobile -p ExecMainStartTimestamp --value)
 [ "$(date -d "$started" +%s)" -ge "$(stat -c %Y web/dist/index.html)" ] || { echo "deploy: the service started before the build" >&2; exit 1; }
 systemctl --user is-active -q herdr-mobile || { echo "deploy: the service is not active" >&2; exit 1; }
 bun scripts/smoke.ts --since "$(date -d "$started" +%s%3N)" || { echo "deploy: terminal streams do not work" >&2; exit 1; }
+if command -v design >/dev/null 2>&1 && design verify-video --help >/dev/null 2>&1; then
+  video_report=$(curl -sf "http://127.0.0.1:$port/api/reports" 2>/dev/null | bun -e '
+    const base = `http://127.0.0.1:'"$port"'`;
+    const d = JSON.parse(await Bun.stdin.text());
+    for (const g of (d.groups ?? []).slice(0, 25)) {
+      if (g.main?.k !== "html") continue;
+      const r = g.k.slice(0, g.k.indexOf(":"));
+      const vr = await fetch(`${base}/api/reports/videos?r=${encodeURIComponent(r)}&p=${encodeURIComponent(g.main.p)}`).catch(() => null);
+      if (!vr || !vr.ok) continue;
+      const vd = await vr.json().catch(() => null);
+      if (Array.isArray(vd?.videos) && vd.videos.length > 0) {
+        console.log(`${base}/view?r=${encodeURIComponent(r)}&p=${encodeURIComponent(g.main.p)}`);
+        break;
+      }
+    }
+  ' 2>/dev/null || true)
+  if [ -n "$video_report" ]; then
+    design verify-video --skip-playback "$video_report" || { echo "deploy: video report check failed" >&2; exit 1; }
+  fi
+fi
 echo "deployed $(git log -1 --format='%h %s') ($(grep -o 'app\.[a-z0-9]*\.js' web/dist/index.html), sw $(grep -o 'VERSION = "[^"]*"' web/dist/sw.js))"
