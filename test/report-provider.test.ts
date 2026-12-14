@@ -91,9 +91,27 @@ test("FolioReportProvider delegates listing and raw HTML serving over HTTP and F
         });
       }
       if (url.pathname === "/api/reports/rep-1/raw") {
-        return new Response("<html><title>Architecture Map</title><h1>OK</h1></html>", {
-          headers: { "content-type": "text/html; charset=utf-8" },
-        });
+        return new Response(
+          '<html><title>Architecture Map</title><h1>OK</h1><video playsinline controls src="/api/reports/_media/0123456789abcdef01234567.mp4"></video></html>',
+          {
+            headers: { "content-type": "text/html; charset=utf-8" },
+          },
+        );
+      }
+      if (url.pathname === "/api/reports/_media/0123456789abcdef01234567.mp4") {
+        const payload = new Uint8Array([9, 8, 7, 6, 5, 4]);
+        if (req.headers.get("range") === "bytes=0-1") {
+          return new Response(payload.subarray(0, 2), {
+            status: 206,
+            headers: {
+              "content-type": "video/mp4",
+              "accept-ranges": "bytes",
+              "content-range": "bytes 0-1/6",
+              "content-length": "2",
+            },
+          });
+        }
+        return new Response(payload, { status: 200, headers: { "content-type": "video/mp4" } });
       }
       if (url.pathname === "/api/reports/rep-2/media/clip.mp4") {
         const payload = new Uint8Array([0, 1, 2, 3, 4, 5, 6, 7]);
@@ -141,7 +159,9 @@ test("FolioReportProvider delegates listing and raw HTML serving over HTTP and F
     const raw = await provider.readFile("f0", "arch-map.html", "/f/f0/arch-map.html");
     expect(raw.kind).toBe("content");
     if (raw.kind === "content") {
-      expect(new TextDecoder().decode(raw.bytes)).toContain("<h1>OK</h1>");
+      const decoded = new TextDecoder().decode(raw.bytes);
+      expect(decoded).toContain("<h1>OK</h1>");
+      expect(decoded).toContain('src="/f/_folio_media/0123456789abcdef01234567.mp4"');
       // Prepared-HTML cache hit skips re-fetching raw HTML from Folio.
       const hit = await provider.readFile("f0", "arch-map.html", "/f/f0/arch-map.html", {
         hasPreparedHtml: (k) => k === raw.cacheKey,
@@ -153,6 +173,24 @@ test("FolioReportProvider delegates listing and raw HTML serving over HTTP and F
       });
       expect(notMod).toEqual({ kind: "not_modified", etag: raw.etag });
     }
+
+    // Folio-extracted _media asset streams through /f/_folio_media/<hash>.mp4 with Range forwarding.
+    const folioMedia = await provider.readFile(
+      "_folio_media",
+      "0123456789abcdef01234567.mp4",
+      "/f/_folio_media/0123456789abcdef01234567.mp4",
+      { range: "bytes=0-1", method: "GET" },
+    );
+    expect(folioMedia.kind).toBe("stream");
+    if (folioMedia.kind === "stream") {
+      expect(folioMedia.response.status).toBe(206);
+      expect(folioMedia.response.headers.get("content-range")).toBe("bytes 0-1/6");
+      expect(new Uint8Array(await folioMedia.response.arrayBuffer())).toEqual(new Uint8Array([9, 8]));
+    }
+    expect(await provider.readFile("_folio_media", "not-a-hash.mp4", "/f/_folio_media/not-a-hash.mp4")).toEqual({
+      kind: "not_found",
+      message: "not found",
+    });
 
     // Sidecar video asset under perf/ streams via Folio's /api/reports/{id}/{*asset} with Range forwarding.
     const sidecar = await provider.readFile("f1", "perf/media/clip.mp4", "/f/f1/perf/media/clip.mp4", {

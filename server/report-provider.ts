@@ -126,7 +126,10 @@ export function parseFolioReports(raw: unknown): FolioReportItem[] | null {
 
 export type FetchLike = (input: string, init?: RequestInit) => Promise<Response>;
 
-type FolioMeta = { id: string; mtimeMs: number; size: number };
+const FOLIO_MEDIA_FILE_RE = /^[0-9a-f]{24}\.(?:mp4|webm|mov|ogv|png|jpg|webp|gif|avif)$/;
+const FOLIO_MEDIA_PREFIX_RE = /(["'(])\/api\/reports\/_media\//g;
+
+export type FolioMeta = { id: string; mtimeMs: number; size: number };
 
 export class FolioReportProvider implements ReportProvider {
   readonly source: ReportSource = "folio";
@@ -252,6 +255,20 @@ export class FolioReportProvider implements ReportProvider {
     if (!cleanRel || cleanRel.includes("\0") || cleanRel.includes("\\") || cleanRel.split("/").some((s) => s === ".." || s === ".")) {
       return { kind: "not_found", message: "not found" };
     }
+    if (rootId === "_folio_media") {
+      if (!FOLIO_MEDIA_FILE_RE.test(cleanRel)) return { kind: "not_found", message: "not found" };
+      const method = opts?.method === "HEAD" ? "HEAD" : "GET";
+      const headers: Record<string, string> = {};
+      if (opts?.range) headers.range = opts.range;
+      const res = await this.fetchImpl(`${this.baseUrl}/api/reports/_media/${encodeURIComponent(cleanRel)}`, {
+        method,
+        headers,
+      });
+      if (res.ok || res.status === 206 || res.status === 416) {
+        return { kind: "stream", response: res };
+      }
+      return { kind: "not_found", message: "not found" };
+    }
     const meta = this.fileMeta.get(`${rootId}:${cleanRel}`);
     if (meta) {
       const ext = extname(cleanRel).toLowerCase() || ".html";
@@ -268,7 +285,13 @@ export class FolioReportProvider implements ReportProvider {
         signal: AbortSignal.timeout(readTimeoutMs),
       });
       if (!res.ok) return { kind: "not_found", message: "not found" };
-      const bytes = new Uint8Array(await res.arrayBuffer());
+      let bytes = new Uint8Array(await res.arrayBuffer());
+      if (ext === ".html" || ext === ".htm") {
+        const html = new TextDecoder().decode(bytes);
+        if (html.includes("/api/reports/_media/")) {
+          bytes = new TextEncoder().encode(html.replace(FOLIO_MEDIA_PREFIX_RE, "$1/f/_folio_media/"));
+        }
+      }
       return {
         kind: "content",
         bytes,
