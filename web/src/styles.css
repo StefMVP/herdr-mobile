@@ -502,22 +502,6 @@ svg { display: block; }
 .rd-mic { width: 48px; height: 48px; border-radius: 24px; display: grid; place-items: center; background: var(--accent); color: var(--on-accent); flex: none; }
 .rd-mic:active { transform: scale(.96); }
 .rd-mic svg { width: 21px; height: 21px; }
-.intake-dock { position: fixed; z-index: 45; left: 12px; right: 12px; bottom: calc(var(--bot) + 84px); max-width: 536px; margin: 0 auto; animation: fade .14s ease-out; }
-.intake-card { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 12px 10px 14px; border-radius: 18px; background: var(--card); border: 1px solid var(--line); box-shadow: 0 8px 24px rgba(0,0,0,.18); }
-.intake-card.confirm { flex-direction: column; align-items: stretch; gap: 10px; padding: 12px 14px; }
-.intake-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-.intake-line { font-size: 14px; font-weight: 600; color: var(--fg); min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.intake-acts { display: flex; align-items: center; gap: 6px; flex: none; }
-.intake-pill { min-width: 68px; height: 44px; padding: 0 14px; border-radius: 22px; background: var(--card2); color: var(--fg); font-size: 14px; font-weight: 600; display: inline-flex; align-items: center; justify-content: center; }
-.intake-pill:active { background: var(--press); }
-.intake-pill.primary { background: var(--accent); color: var(--on-accent); }
-.intake-x { width: 44px; height: 44px; border-radius: 22px; display: grid; place-items: center; font-size: 20px; color: var(--mut); background: var(--card2); flex: none; }
-.intake-x:active { background: var(--press); }
-.intake-choices { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
-.intake-choice { min-height: 48px; padding: 8px 12px; border-radius: 14px; background: var(--card2); border: 1px solid var(--line); text-align: left; display: flex; flex-direction: column; justify-content: center; gap: 2px; min-width: 0; }
-.intake-choice:active { background: var(--press); }
-.intake-choice b { font-size: 14px; font-weight: 600; color: var(--fg); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.intake-choice span { font-size: 12px; color: var(--mut); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .search.hide + .seg.full { margin-top: 0; }
 .round.danger { color: var(--red); }
 .bar .round.danger { margin-left: 0; }

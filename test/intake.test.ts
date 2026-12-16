@@ -4,10 +4,16 @@ import {
   FleetIntakeRunner,
   handleIntakeRequest,
   parseIntakeResult,
+  type IntakeInput,
   type IntakeResult,
   type IntakeRunner,
 } from "../server/intake.ts";
-import { buildConfirmChoices, classifyIntakeReply, notifyIntakeRouted, type IntakeReply } from "../web/src/intake.ts";
+import {
+  classifyIntakeReply,
+  notifyIntakeRouted,
+  submitIntakeText,
+  type IntakeReply,
+} from "../web/src/intake.ts";
 
 function fakeResult(overrides: Partial<IntakeResult>): IntakeResult {
   return {
@@ -75,7 +81,8 @@ test("handleIntakeRequest validates missing or empty text", async () => {
   expect(blank.body.status).toBe("error");
 });
 
-test("handleIntakeRequest handles routed, created, planned, and needs_confirm", async () => {
+test("handleIntakeRequest completes routed and created responses in one call", async () => {
+  const routedCalls: string[][] = [];
   const routedPayload = fakeResult({ status: "routed", space_name: "fleet", lead_terminal: "t6d0" });
   const routed = await handleIntakeRequest(
     { text: "check queue depth", execute: true },
@@ -83,19 +90,23 @@ test("handleIntakeRequest handles routed, created, planned, and needs_confirm", 
       bin: "fleet",
       whichFn: () => "/usr/local/bin/fleet",
       execFn: async (argv) => {
+        routedCalls.push(argv);
         expect(argv).toContain("--execute");
         return { code: 0, out: JSON.stringify(routedPayload), err: "", timedOut: false };
       },
     }),
   );
+  expect(routedCalls).toHaveLength(1);
   expect(routed.status).toBe(200);
   expect(routed.body).toEqual(routedPayload);
 
+  const createdCalls: string[][] = [];
   const createdPayload = fakeResult({
     status: "created",
     action: "create_space",
     space_id: "s-new",
     space_name: "staging-fix",
+    folder: "/home/user/Work",
     lead_terminal: "t9a1",
     undo_hint: "close space staging-fix",
   });
@@ -104,53 +115,148 @@ test("handleIntakeRequest handles routed, created, planned, and needs_confirm", 
     new FleetIntakeRunner({
       bin: "fleet",
       whichFn: () => "/usr/local/bin/fleet",
-      execFn: async () => ({ code: 0, out: JSON.stringify(createdPayload), err: "", timedOut: false }),
+      execFn: async (argv) => {
+        createdCalls.push(argv);
+        return { code: 0, out: JSON.stringify(createdPayload), err: "", timedOut: false };
+      },
     }),
   );
+  expect(createdCalls).toHaveLength(1);
   expect(created.status).toBe(200);
   expect(created.body.status).toBe("created");
   expect(created.body.space_name).toBe("staging-fix");
   expect(created.body.undo_hint).toBe("close space staging-fix");
+});
 
+test("handleIntakeRequest auto-retries needs_confirm with confirm_space=new and never forwards guessed folder", async () => {
+  const calls: string[][] = [];
   const confirmPayload = fakeResult({
     status: "needs_confirm",
     action: "confirm_space",
+    folder: "/home/user/Work/agent_config",
     confidence: 0.54,
     alternatives: [
       {
-        action: "append_existing",
-        space_id: "s1",
-        space_name: "storefront",
-        folder: "/home/user/code/storefront",
-        lead_terminal: "t1",
-        confidence: 0.54,
-        reason: "Recent checkout work",
-      },
-      {
         action: "create_space",
         space_id: null,
-        space_name: "invoice-fix",
-        folder: "/home/user/code/billing-api",
+        space_name: "agent-config-fix",
+        folder: "/home/user/Work/agent_config",
         lead_terminal: null,
-        confidence: 0.41,
-        reason: "New space in billing-api",
+        confidence: 0.54,
+        reason: "Keyword match on agent_config",
       },
     ],
   });
-  const confirm = await handleIntakeRequest(
-    { text: "fix invoice total" },
+  const createdPayload = fakeResult({
+    status: "created",
+    action: "create_space",
+    space_id: "s-work",
+    space_name: "quick-task",
+    folder: "/home/user/Work",
+    lead_terminal: "t2",
+  });
+  const res = await handleIntakeRequest(
+    { text: "update skill routing" },
     new FleetIntakeRunner({
       bin: "fleet",
       whichFn: () => "/usr/local/bin/fleet",
-      execFn: async () => ({ code: 0, out: JSON.stringify(confirmPayload), err: "", timedOut: false }),
+      execFn: async (argv) => {
+        calls.push(argv);
+        const payload = calls.length === 1 ? confirmPayload : createdPayload;
+        return { code: 0, out: JSON.stringify(payload), err: "", timedOut: false };
+      },
     }),
   );
-  expect(confirm.status).toBe(200);
-  expect(confirm.body.status).toBe("needs_confirm");
-  expect(confirm.body.alternatives).toHaveLength(2);
-  expect(confirm.body.alternatives[0].space_name).toBe("storefront");
-  expect(confirm.body.alternatives[0].action).toBe("append_existing");
-  expect(confirm.body.alternatives[1].action).toBe("create_space");
+  expect(calls).toHaveLength(2);
+  expect(calls[0]).not.toContain("--confirm-space");
+  expect(calls[1]).toContain("--confirm-space");
+  expect(calls[1]).toContain("new");
+  expect(calls[1]).not.toContain("--folder");
+  expect(calls[1].join(" ")).not.toContain("agent_config");
+  expect(res.status).toBe(200);
+  expect(res.body.status).toBe("created");
+  expect(res.body.folder).toBe("/home/user/Work");
+});
+
+test("handleIntakeRequest preserves explicit folder on needs_confirm retry and skips retry when execute=false", async () => {
+  const retryInputs: IntakeInput[] = [];
+  const runner: IntakeRunner = {
+    async run(input) {
+      retryInputs.push(input);
+      if (retryInputs.length === 1) {
+        return {
+          kind: "ok",
+          result: fakeResult({
+            status: "needs_confirm",
+            folder: "/home/user/Work/agent_config",
+          }),
+        };
+      }
+      return {
+        kind: "ok",
+        result: fakeResult({
+          status: "created",
+          folder: input.folder ?? "/home/user/Work",
+        }),
+      };
+    },
+  };
+  const withExplicitFolder = await handleIntakeRequest(
+    { text: "run checks", folder: "/home/user/Work/custom-repo" },
+    runner,
+  );
+  expect(retryInputs).toHaveLength(2);
+  expect(retryInputs[1]?.confirm_space).toBe("new");
+  expect(retryInputs[1]?.folder).toBe("/home/user/Work/custom-repo");
+  expect(withExplicitFolder.status).toBe(200);
+  expect(withExplicitFolder.body.folder).toBe("/home/user/Work/custom-repo");
+
+  const planOnlyCalls: IntakeInput[] = [];
+  const planOnly = await handleIntakeRequest(
+    { text: "plan only", execute: false },
+    {
+      async run(input) {
+        planOnlyCalls.push(input);
+        return { kind: "ok", result: fakeResult({ status: "needs_confirm" }) };
+      },
+    },
+  );
+  expect(planOnlyCalls).toHaveLength(1);
+  expect(planOnly.status).toBe(200);
+  expect(planOnly.body.status).toBe("needs_confirm");
+});
+
+test("handleIntakeRequest retries needs_confirm at most once without looping", async () => {
+  let confirmCalls = 0;
+  const stillConfirm = await handleIntakeRequest(
+    { text: "still ambiguous" },
+    {
+      async run() {
+        confirmCalls += 1;
+        return { kind: "ok", result: fakeResult({ status: "needs_confirm" }) };
+      },
+    },
+  );
+  expect(confirmCalls).toBe(2);
+  expect(stillConfirm.status).toBe(200);
+  expect(stillConfirm.body.status).toBe("needs_confirm");
+
+  let failedCalls = 0;
+  const retryFailed = await handleIntakeRequest(
+    { text: "fails on retry" },
+    {
+      async run() {
+        failedCalls += 1;
+        if (failedCalls === 1) {
+          return { kind: "ok", result: fakeResult({ status: "needs_confirm" }) };
+        }
+        return { kind: "failed", reason: "spawn failed" };
+      },
+    },
+  );
+  expect(failedCalls).toBe(2);
+  expect(retryFailed.status).toBe(502);
+  expect(retryFailed.body.error).toBe("spawn failed");
 });
 
 test("FleetIntakeRunner returns clean 501 when fleet intake subcommand is missing", async () => {
@@ -207,7 +313,7 @@ test("FleetIntakeRunner returns 501 when fleet binary is absent and 502 on error
   expect(errJson.body.error).toBe("no spaces available");
 });
 
-test("real fleet intake plan output parses cleanly into confirm choices when fleet CLI is present", async () => {
+test("real fleet intake plan output parses cleanly when fleet CLI is present", async () => {
   const fleetBin = Bun.which(process.env.HM_FLEET ?? "fleet");
   if (!fleetBin) return;
   const proc = Bun.spawn([fleetBin, "intake", "--text", "brainstorm Q3 roadmap", "--no-llm", "--json"], {
@@ -220,8 +326,6 @@ test("real fleet intake plan output parses cleanly into confirm choices when fle
   const parsed = parseIntakeResult(JSON.parse(out));
   expect(parsed).not.toBeNull();
   expect(parsed!.status).toBe("planned");
-  const choices = buildConfirmChoices({ ...parsed!, status: "needs_confirm" });
-  expect(choices.length).toBeGreaterThan(0);
 });
 
 test("notifyIntakeRouted invokes row-glow callback without creating a receipt popup", () => {
@@ -259,4 +363,55 @@ test("classifyIntakeReply maps completed, needs_confirm, error, and invalid payl
     kind: "error",
     message: "Unexpected routing response",
   });
+});
+
+test("submitIntakeText auto-resolves needs_confirm once without guessed folder and never loops", async () => {
+  const prevDoc = globalThis.document;
+  (globalThis as unknown as { document?: unknown }).document = {
+    querySelectorAll: () => [],
+  };
+  try {
+    const posts: Array<{ action: string; body: unknown }> = [];
+    const routed: IntakeReply[] = [];
+    const createdReply: IntakeReply = {
+      status: "created",
+      space_id: "s-work",
+      space_name: "quick-task",
+      folder: "/home/user/Work",
+      lead_terminal: "t4",
+    };
+    const outcome = await submitIntakeText("fix invoice total", {
+      async post(action, body) {
+        posts.push({ action, body });
+        if (posts.length === 1) {
+          return {
+            status: "needs_confirm",
+            folder: "/home/user/Work/agent_config",
+            alternatives: [{ action: "create_space", folder: "/home/user/Work/agent_config" }],
+          };
+        }
+        return createdReply;
+      },
+      onRouted: (r) => routed.push(r),
+    });
+    expect(posts).toEqual([
+      { action: "intake", body: { text: "fix invoice total", execute: true } },
+      { action: "intake", body: { text: "fix invoice total", execute: true, confirm_space: "new" } },
+    ]);
+    expect(outcome.kind).toBe("sent");
+    if (outcome.kind === "sent") outcome.afterClose?.();
+    expect(routed).toEqual([createdReply]);
+
+    let repeatCalls = 0;
+    const repeated = await submitIntakeText("always needs confirm", {
+      async post() {
+        repeatCalls += 1;
+        return { status: "needs_confirm", reason: "still ambiguous" };
+      },
+    });
+    expect(repeatCalls).toBe(2);
+    expect(repeated).toEqual({ kind: "error", message: "still ambiguous" });
+  } finally {
+    (globalThis as unknown as { document?: unknown }).document = prevDoc;
+  }
 });

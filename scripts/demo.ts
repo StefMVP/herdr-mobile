@@ -263,7 +263,7 @@ Bun.serve<{ timer?: Timer }>({
       const text = String(b.text ?? "").trim();
       const confirmSpace = typeof b.confirm_space === "string" ? b.confirm_space : "";
       if (confirmSpace === "new") {
-        const folder = typeof b.folder === "string" && b.folder ? b.folder : "/home/user/code/billing-api";
+        const folder = typeof b.folder === "string" && b.folder ? b.folder : "/home/user/Work";
         return json({ status: "created", action: "create_space", space_id: "s2", space_name: "invoice-fix", folder, lead_terminal: "t4", client: null, confidence: 1.0, reason: "Confirmed new space", router_source: "confirm", alternatives: [], undo_hint: "Close invoice-fix" });
       }
       if (confirmSpace) {

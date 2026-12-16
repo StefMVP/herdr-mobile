@@ -268,7 +268,18 @@ export async function handleIntakeRequest(
   if (!parsed.ok) {
     return { status: 400, body: makeErrorResult(parsed.error) };
   }
-  const outcome = await runner.run(parsed.input);
+  let outcome = await runner.run(parsed.input);
+  if (
+    outcome.kind === "ok"
+    && outcome.result.status === ("needs_confirm" satisfies IntakeStatus)
+    && parsed.input.execute !== false
+    && !parsed.input.confirm_space
+  ) {
+    outcome = await runner.run({
+      ...parsed.input,
+      confirm_space: "new",
+    });
+  }
   switch (outcome.kind) {
     case "ok": {
       const httpStatus = outcome.result.status === ("error" satisfies IntakeStatus) ? 502 : 200;

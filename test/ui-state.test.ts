@@ -12,7 +12,6 @@ import {
   type DictationPhase,
   type DictationTarget,
 } from "../web/src/ui-state.ts";
-import { buildConfirmChoices } from "../web/src/intake.ts";
 
 test("computeSheetViewport pins cleanly above open keyboard and rejects stale post-close offsetTop", () => {
   // Normal closed keyboard on iPhone 15/16/17.
@@ -149,33 +148,4 @@ test("dictation phase maps cleanly per target and blocks send only while active 
   expect(appendDraftText("check logs", "and restart")).toBe("check logs and restart");
   expect(appendDraftText("", "fresh note")).toBe("fresh note");
   expect(appendDraftText("keep me", "   ")).toBe("keep me");
-});
-
-test("buildConfirmChoices handles existing spaces, create_space alternatives, and primary fallback", () => {
-  // Mixed existing + create_space alternatives.
-  const mixed = buildConfirmChoices({
-    status: "needs_confirm",
-    alternatives: [
-      { action: "append_existing", space_id: "s1", space_name: "storefront", folder: "/work/storefront", lead_terminal: "t1", confidence: 0.61 },
-      { action: "create_space", space_id: null, space_name: "checkout-fix", folder: "/work/storefront", confidence: 0.50 },
-    ],
-  });
-  expect(mixed).toEqual([
-    { kind: "existing", label: "storefront", detail: "t1 · 61%", confirmSpace: "s1" },
-    { kind: "create", label: "New: checkout-fix", detail: "in storefront · 50%", folder: "/work/storefront" },
-  ]);
-
-  // Empty alternatives falls back to primary create_space suggestion.
-  const fallback = buildConfirmChoices({
-    status: "needs_confirm",
-    action: "create_space",
-    space_id: null,
-    space_name: "roadmap-ideas",
-    folder: "/work",
-    confidence: 0.4,
-    alternatives: [],
-  });
-  expect(fallback).toEqual([
-    { kind: "create", label: "New: roadmap-ideas", detail: "in work · 40%", folder: "/work" },
-  ]);
 });
